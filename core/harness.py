@@ -173,6 +173,8 @@ class Harness:
         | None = None,
         disabled_hooks: Sequence[str] | None = None,
         include_default_hooks: bool | None = None,
+        include_tool_docs: bool | None = None,
+        include_inspection_tools: bool | None = None,
         permission_mode: str | None = None,
         checkpoints: bool | None = None,
         confirm_handler: Callable[[str, str], bool] | None = None,
@@ -239,6 +241,8 @@ class Harness:
             hooks=config_hook_arg,
             disabled_hooks=disabled_hooks,
             include_default_hooks=include_default_hooks,
+            include_tool_docs=include_tool_docs,
+            include_inspection_tools=include_inspection_tools,
             permission_mode=permission_mode,
             checkpoints=checkpoints,
             docker_memory=docker_memory,
@@ -273,6 +277,8 @@ class Harness:
         self.step_retry_delay = cfg.step_retry_delay
         self.bash_timeout = cfg.bash_timeout
         self.subagent_max_steps = cfg.subagent_max_steps
+        self.include_tool_docs = cfg.include_tool_docs
+        self.include_inspection_tools = cfg.include_inspection_tools
         self.permission_mode = cfg.permission_mode
         self.checkpoints_enabled = cfg.checkpoints
         self.confirm_handler = confirm_handler
@@ -320,6 +326,7 @@ class Harness:
         )
         self.active_loop: AgentLoop | None = None
         self.active_env: Environment | None = None
+        self._initial_git_head: str | None = None
         self.checkpoint_manager: CheckpointManager | None = None
 
     def _evaluate(self, env: Environment, tracer: Tracer) -> EvalResult | None:
@@ -846,15 +853,24 @@ class Harness:
                 agents_instructions=effective_agents,
                 skills_index=effective_skills,
                 default_max_steps=self.subagent_max_steps,
+                include_tool_docs=self.include_tool_docs,
             )
 
         # 1. Base tools (unless disabled or explicit custom_tools override)
         if not self.disable_default_tools and not self.custom_tools:
             registry.register(BashTool(env, timeout=effective_bash_timeout))
             registry.register(ReadFileTool(env))
-            registry.register(GrepTool(env))
-            registry.register(GlobTool(env))
-            registry.register(GitReadTool(env))
+            preset_tools = (
+                set(self.preset.tools)
+                if self.preset is not None and self.preset.tools is not None
+                else set()
+            )
+            if self.include_inspection_tools or "grep" in preset_tools:
+                registry.register(GrepTool(env))
+            if self.include_inspection_tools or "glob" in preset_tools:
+                registry.register(GlobTool(env))
+            if self.include_inspection_tools or "git_read" in preset_tools:
+                registry.register(GitReadTool(env))
             registry.register(WriteFileTool(env))
             registry.register(EditFileTool(env))
             registry.register(_make_subagent_tool(self._discover_subagents(config_ws)))
@@ -936,7 +952,7 @@ class Harness:
         )
         return build_system_prompt(
             base_prompt,
-            tool_docs=tool_registry.to_system_prompt_snippet(),
+            tool_docs=tool_registry.to_system_prompt_snippet() if self.include_tool_docs else "",
             workspace=workspace,
             sandboxed=use_sandbox,
             agents_instructions=effective_agents,
@@ -1008,6 +1024,7 @@ class Harness:
             extra_allowed_reads=skill_read_paths,
         )
         self.active_env = env
+        self._initial_git_head = env.get_git_head()
         agents_instructions = self._load_agents_instructions(config_ws)
         skills = (
             preloaded_skills
@@ -1179,8 +1196,8 @@ class Harness:
             total_duration = time.time() - run_start
             total_steps = len(tracer.steps)
 
+            patch_diff = env.get_git_patch(base_ref=self._initial_git_head)
             eval_result = self._evaluate(env, tracer)
-            patch_diff = env.get_git_patch()
             patch_path = self._write_patch(patch_diff, run_dir)
 
             c_stats = self.get_cache_stats()
@@ -1425,10 +1442,11 @@ class Harness:
                 env.confirm_handler = previous_confirm_handler
             if self.checkpoint_manager is not None:
                 self.checkpoint_manager.cleanup()
+            patch_diff = env.get_git_patch(base_ref=self._initial_git_head)
             env.teardown()
             _, md_path = tracer.finalize(
                 finish_reason="session_ended",
-                patch_diff=env.get_git_patch(),
+                patch_diff=patch_diff,
                 telemetry=self.get_cache_stats(),
             )
             print(f"\nComplete session trace saved to:\n   {md_path}\n")

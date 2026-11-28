@@ -1244,7 +1244,7 @@ class TestSubagentInteractiveAndTUI(unittest.TestCase):
             )
             code, out = tool.execute(agent="reviewer", task="Review code", max_steps=2)
             self.assertEqual(code, 1)
-            self.assertEqual(seen_tools, [2, 2, 0])
+            self.assertEqual(seen_tools, [4, 4, 0])
             self.assertIn("max_steps_exceeded in 2 step(s)", out)
             self.assertIn("Synthesized partial findings", out)
 

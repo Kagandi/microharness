@@ -213,9 +213,24 @@ class Environment:
         """Returns True if the environment is ready for command execution."""
         return True
 
-    def get_git_patch(self) -> str | None:
+    def get_git_head(self) -> str | None:
+        """Returns the current HEAD commit SHA (or empty tree OID for unborn repos) in a git repo."""
+        code, in_tree = self.execute_bash("git rev-parse --is-inside-work-tree")
+        if code != 0 or in_tree.strip() != "true":
+            return None
+        head_code, out = self.execute_bash("git rev-parse --verify HEAD")
+        if head_code == 0 and out.strip():
+            return out.strip()
+        empty_code, empty_oid = self.execute_bash("git hash-object -t tree /dev/null")
+        if empty_code == 0 and empty_oid.strip():
+            return empty_oid.strip()
+        return None
+
+    def get_git_patch(self, base_ref: str | None = None) -> str | None:
         """Captures git diff of the workspace if it is a git repository.
 
+        When ``base_ref`` is provided, diffs the working tree against that ref so
+        commits created during execution are preserved alongside uncommitted edits.
         Safely represents untracked files using intent-to-add without destroying
         pre-existing staged changes.
         """
@@ -231,9 +246,14 @@ class Environment:
             quoted_untracked = " ".join(shlex.quote(f) for f in untracked)
             self.execute_bash(f"git add -N -- {quoted_untracked}")
 
-        code, diff_out = self.execute_bash("git diff HEAD")
-        if code != 0 or not diff_out.strip():
-            code, diff_out = self.execute_bash("git diff")
+        diff_out = ""
+        diff_code = 1
+        if base_ref:
+            diff_code, diff_out = self.execute_bash(f"git diff {shlex.quote(base_ref)}")
+        if diff_code != 0:
+            diff_code, diff_out = self.execute_bash("git diff HEAD")
+            if diff_code != 0 or not diff_out.strip():
+                diff_code, diff_out = self.execute_bash("git diff")
 
         # Only reset the specific untracked files we added with intent-to-add
         if untracked:
@@ -609,7 +629,10 @@ class ReadOnlyEnvironment(Environment):
     ) -> tuple[int, str]:
         raise PermissionError("Workspace is read-only; write operations are not permitted.")
 
-    def get_git_patch(self) -> str | None:
+    def get_git_head(self) -> str | None:
+        return self._inner.get_git_head()
+
+    def get_git_patch(self, base_ref: str | None = None) -> str | None:
         return None
 
     def execute_bash(self, command: str, timeout: float = 30.0) -> tuple[int, str]:
@@ -735,10 +758,13 @@ class GuardedEnvironment(Environment):
             raise PermissionError(reason)
         return self._inner.edit_file(rel_path, old_str, new_str, edits=edits)
 
-    def get_git_patch(self) -> str | None:
+    def get_git_head(self) -> str | None:
+        return self._inner.get_git_head()
+
+    def get_git_patch(self, base_ref: str | None = None) -> str | None:
         if self._mode == "read-only":
             return None
-        return self._inner.get_git_patch()
+        return self._inner.get_git_patch(base_ref=base_ref)
 
     def execute_bash(self, command: str, timeout: float = 30.0) -> tuple[int, str]:
         if self._mode == "read-only":

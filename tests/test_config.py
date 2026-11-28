@@ -136,6 +136,8 @@ class TestHarnessConfigCascade(unittest.TestCase):
         self.assertEqual(cfg.hooks, ())
         self.assertEqual(cfg.disabled_hooks, ())
         self.assertEqual(cfg.include_default_hooks, True)
+        self.assertEqual(cfg.include_tool_docs, True)
+        self.assertEqual(cfg.include_inspection_tools, False)
         self.assertEqual(cfg.permission_mode, "auto")
         self.assertEqual(cfg.checkpoints, True)
         self.assertIsNone(cfg.docker_memory)
@@ -388,6 +390,36 @@ class TestHarnessConfigCascade(unittest.TestCase):
             self._resolve(HarnessConfig(), project_cfg={"hooks": {"bad_event": []}})
         with self.assertRaises(ValueError):
             self._resolve(HarnessConfig(), project_cfg={"disabled_hooks": [123]})
+
+    def test_include_tool_docs_cascade(self):
+        """Invariant: include_tool_docs respects explicit > project > global > default(True)."""
+        cfg_project = self._resolve(
+            HarnessConfig(),
+            global_cfg={"include_tool_docs": True},
+            project_cfg={"include_tool_docs": "false"},
+        )
+        self.assertEqual(cfg_project.include_tool_docs, False)
+
+        cfg_explicit = self._resolve(
+            HarnessConfig(include_tool_docs=True),
+            project_cfg={"include_tool_docs": False},
+        )
+        self.assertEqual(cfg_explicit.include_tool_docs, True)
+
+    def test_include_inspection_tools_cascade(self):
+        """Invariant: include_inspection_tools defaults to False and respects explicit > project > global."""
+        cfg_project = self._resolve(
+            HarnessConfig(),
+            global_cfg={"include_inspection_tools": False},
+            project_cfg={"include_inspection_tools": "true"},
+        )
+        self.assertEqual(cfg_project.include_inspection_tools, True)
+
+        cfg_explicit = self._resolve(
+            HarnessConfig(include_inspection_tools=False),
+            project_cfg={"include_inspection_tools": True},
+        )
+        self.assertEqual(cfg_explicit.include_inspection_tools, False)
 
 
 class TestProjectToolTrust(unittest.TestCase):
