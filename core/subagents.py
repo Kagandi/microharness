@@ -50,6 +50,9 @@ from core.skills import _description_from_frontmatter, _first_heading, _split_fr
 from core.tools import (
     BashTool,
     EditFileTool,
+    GitReadTool,
+    GlobTool,
+    GrepTool,
     ReadFileTool,
     Tool,
     ToolRegistry,
@@ -662,6 +665,7 @@ class SubagentTool:
         agents_instructions: str = "",
         skills_index: str = "",
         default_max_steps: int | None = DEFAULT_SUBAGENT_MAX_STEPS,
+        include_tool_docs: bool = True,
         on_file_modified: Callable[[str], None] | None = None,
         on_step: Callable[[str, StepTrace], None] | None = None,
     ):
@@ -687,6 +691,7 @@ class SubagentTool:
         ):
             raise ValueError("default_max_steps must be a positive integer or None.")
         self.default_max_steps = default_max_steps
+        self.include_tool_docs = include_tool_docs
         self.on_file_modified = on_file_modified
         self.on_step = on_step
         self._write_lock = threading.Lock()
@@ -867,6 +872,18 @@ class SubagentTool:
             if spec.tools is not None and name not in spec.tools:
                 continue
             child_registry.register(self._bind_tool_to_env(tool, child_env))
+        if spec.tools is not None:
+            inspection_factories: dict[str, Callable[[Environment], Tool]] = {
+                "grep": GrepTool,
+                "glob": GlobTool,
+                "git_read": GitReadTool,
+            }
+            for name in spec.tools:
+                if name in child_registry:
+                    continue
+                factory = inspection_factories.get(name)
+                if factory is not None:
+                    child_registry.register(factory(child_env))
         return child_registry
 
     def _record_usage(
@@ -976,7 +993,7 @@ class SubagentTool:
         child_registry = self._build_child_registry(spec, child_env)
         child_system_prompt = build_system_prompt(
             spec.system_prompt,
-            tool_docs=child_registry.to_system_prompt_snippet(),
+            tool_docs=child_registry.to_system_prompt_snippet() if self.include_tool_docs else "",
             workspace=child_env.workspace_dir,
             sandboxed=self.sandboxed,
             agents_instructions=self.agents_instructions,

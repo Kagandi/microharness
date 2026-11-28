@@ -422,6 +422,60 @@ class TestEnvironment(unittest.TestCase):
         self.assertIn("A  staged.txt", status_lines)
         self.assertIn("?? untracked.txt", status_lines)
 
+    def test_get_git_head_and_base_ref_patch_captures_commits(self):
+        # Non-git workspace returns None cleanly
+        self.assertIsNone(self.env.get_git_head())
+        self.assertIsNone(self.env.get_git_patch(base_ref="HEAD"))
+
+        self.env.execute_bash("git init")
+        self.env.execute_bash("git config user.name 'Test'")
+        self.env.execute_bash("git config user.email 'test@test.com'")
+
+        # Unborn HEAD returns empty-tree OID so first commits are still captured
+        unborn_ref = self.env.get_git_head()
+        self.assertIsNotNone(unborn_ref)
+        assert unborn_ref is not None
+        self.assertEqual(len(unborn_ref), 40)
+
+        self.env.write_file("app.py", "v = 1\n")
+        self.env.execute_bash("git add app.py && git commit -m 'base'")
+
+        unborn_patch = self.env.get_git_patch(base_ref=unborn_ref)
+        self.assertIsNotNone(unborn_patch)
+        assert unborn_patch is not None
+        self.assertIn("+v = 1", unborn_patch)
+
+        base_sha = self.env.get_git_head()
+        self.assertIsNotNone(base_sha)
+        assert base_sha is not None
+        self.assertNotEqual(base_sha, unborn_ref)
+        self.assertEqual(len(base_sha), 40)
+
+        # Agent commits a change and also creates an untracked file
+        self.env.write_file("app.py", "v = 2\n")
+        self.env.execute_bash("git add app.py && git commit -m 'agent commit'")
+        self.env.write_file("extra.py", "extra = True\n")
+
+        # Default HEAD diff omits the committed change, whereas base_ref preserves both
+        head_only = self.env.get_git_patch()
+        self.assertIsNotNone(head_only)
+        assert head_only is not None
+        self.assertNotIn("+v = 2", head_only)
+        self.assertIn("extra = True", head_only)
+
+        full_patch = self.env.get_git_patch(base_ref=base_sha)
+        self.assertIsNotNone(full_patch)
+        assert full_patch is not None
+        self.assertIn("-v = 1", full_patch)
+        self.assertIn("+v = 2", full_patch)
+        self.assertIn("extra = True", full_patch)
+
+        # Invalid base_ref falls back cleanly to working-tree diff
+        fallback = self.env.get_git_patch(base_ref="nonexistent_ref_xyz")
+        self.assertIsNotNone(fallback)
+        assert fallback is not None
+        self.assertIn("extra = True", fallback)
+
     def test_docker_sh_fallback_argv_index(self):
         from unittest.mock import MagicMock, patch
 
@@ -875,7 +929,9 @@ class TestReadOnlyEnvironment(unittest.TestCase):
             (self.inner.workspace_dir / "sample.txt").read_text(encoding="utf-8"),
             "alpha\nbeta\ngamma\n",
         )
+        self.assertEqual(self.ro.get_git_head(), self.inner.get_git_head())
         self.assertIsNone(self.ro.get_git_patch())
+        self.assertIsNone(self.ro.get_git_patch(base_ref="HEAD"))
 
         # teardown on wrapper must not destroy parent's workspace
         self.ro.teardown()
@@ -1025,7 +1081,9 @@ class TestDockerResourceLimitsAndGuardedEnvironment(unittest.TestCase):
         code_ro, out_ro = guarded.execute_bash("rm new.txt")
         self.assertEqual(code_ro, 1)
         self.assertIn("Read-only environment blocked bash command", out_ro)
+        self.assertEqual(guarded.get_git_head(), self.inner.get_git_head())
         self.assertIsNone(guarded.get_git_patch())
+        self.assertIsNone(guarded.get_git_patch(base_ref="HEAD"))
 
         # Ask mode without confirm_handler fails closed
         no_handler = GuardedEnvironment(self.inner, mode="ask", confirm_handler=None)

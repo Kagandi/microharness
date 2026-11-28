@@ -339,6 +339,18 @@ def _add_sandbox_arguments(parser: argparse.ArgumentParser) -> None:
         help="Disable outbound network tool plugins (such as web_fetch)",
     )
     parser.add_argument(
+        "--no-tool-docs",
+        action="store_true",
+        default=None,
+        help="Omit redundant prose tool descriptions from the system prompt when native tool schemas are used",
+    )
+    parser.add_argument(
+        "--inspection-tools",
+        action="store_true",
+        default=None,
+        help="Also expose read-only grep, glob, and git_read tools to the main agent",
+    )
+    parser.add_argument(
         "--trust-project-tools",
         action="store_true",
         default=None,
@@ -534,6 +546,8 @@ class CliContext:
     docker_image: str = "python:3.11"
     docker_network: str | None = None
     allow_network_tools: bool | None = None
+    include_tool_docs: bool | None = None
+    include_inspection_tools: bool | None = None
     bash_timeout: float | None = None
     trust_project_tools: bool = False
     verbose: bool = True
@@ -566,6 +580,8 @@ class CliContext:
             docker_image=self.docker_image,
             docker_network=self.docker_network,
             allow_network_tools=self.allow_network_tools,
+            include_tool_docs=self.include_tool_docs,
+            include_inspection_tools=self.include_inspection_tools,
             bash_timeout=self.bash_timeout,
             evaluator=evaluator,
             cache_ttl=self.cache_ttl,
@@ -596,6 +612,8 @@ def create_benchmark_harness_factory(
     docker_network: str | None = None,
     allow_network_tools: bool = False,
     bash_timeout: float | None = None,
+    include_tool_docs: bool | None = None,
+    include_inspection_tools: bool | None = None,
 ) -> Callable[[Evaluator], Harness]:
     """Creates a harness factory for benchmark suites that resets ResettableModel between tasks."""
     context = CliContext(
@@ -608,6 +626,8 @@ def create_benchmark_harness_factory(
         docker_image=docker_image or "python:3.11",
         docker_network=docker_network,
         allow_network_tools=allow_network_tools,
+        include_tool_docs=include_tool_docs,
+        include_inspection_tools=include_inspection_tools,
         bash_timeout=bash_timeout,
         trust_project_tools=trust_project_tools,
         verbose=verbose,
@@ -891,6 +911,10 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         getattr(args, "docker_network", None)
     ) or _normalize_optional_str(config.get("docker_network"))
     allow_network_tools: bool | None = False if getattr(args, "no_network_tools", None) else None
+    include_tool_docs: bool | None = False if getattr(args, "no_tool_docs", None) else None
+    include_inspection_tools: bool | None = (
+        True if getattr(args, "inspection_tools", None) else None
+    )
     raw_bash_timeout = getattr(args, "bash_timeout", None)
     bash_timeout = (
         float(raw_bash_timeout)
@@ -929,6 +953,8 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         docker_image=args.docker_image or config.get("docker_image", "python:3.11"),
         docker_network=docker_network,
         allow_network_tools=allow_network_tools,
+        include_tool_docs=include_tool_docs,
+        include_inspection_tools=include_inspection_tools,
         bash_timeout=bash_timeout,
         trust_project_tools=trust_project_tools,
         model_spec=_startup_model_spec(args, config, registry),

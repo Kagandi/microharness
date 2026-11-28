@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from core.config import ConfigLayers, HarnessConfig
+from core.environment import Environment
 from core.harness import Harness
 from core.interactive import SKIP, CommandContext, CommandRouter, NullUI, TurnState
 from core.memory import Memory
@@ -566,6 +567,123 @@ Fast dev prompt.
         self.assertIn("Active Preset: Developer Preset 1 (dev-1) [global]", joined)
         self.assertIn("dev-1 (Developer Preset 1)", joined)
         self.assertIn("🤖 Agent Preset: Developer Preset 1 (dev-1) [global]", joined)
+
+    def test_preset_include_tool_docs_false_omits_prose_catalogue_across_subagents(self):
+        """Invariant: include_tool_docs: false strips prose tool docs for main and child prompts while keeping schemas."""
+        from core.prompts import TOOL_CATALOGUE_ANCHOR
+
+        preset_dir = self.global_dir / "presets" / "lean-agent"
+        _write(
+            preset_dir / "agent.md",
+            "---\n"
+            "name: Lean Agent\n"
+            "description: Minimal prompt agent\n"
+            "include_tool_docs: false\n"
+            "tools: [bash, read_file, subagent]\n"
+            "---\n"
+            "Lean system prompt.\n",
+        )
+        _write(
+            preset_dir / "subagents" / "helper.md",
+            "---\n"
+            "name: helper\n"
+            "description: Lean helper\n"
+            "tools: [read_file]\n"
+            "---\n"
+            "Helper system prompt.\n",
+        )
+
+        captured_calls: list[tuple[str, list[str]]] = []
+
+        class RecordingModel:
+            def generate(self, messages, tools):
+                sys_prompt = messages[0].content
+                tool_names = [t["function"]["name"] for t in tools]
+                captured_calls.append((sys_prompt, tool_names))
+                if len(captured_calls) == 1:
+                    return (
+                        "Delegate to helper",
+                        [
+                            ToolCall(
+                                id="call_sub",
+                                name="subagent",
+                                arguments={"agent": "helper", "task": "Inspect files"},
+                            )
+                        ],
+                    )
+                return "Done.", []
+
+        harness = Harness(
+            model=RecordingModel(),
+            workspace_dir=self.workspace,
+            global_dir=self.global_dir,
+            runs_dir=self.root / "runs",
+            preset="lean-agent",
+            verbose=False,
+        )
+        result = harness.run(Task(id="lean_1", instruction="Check repo", max_steps=4))
+        self.assertTrue(result.passed)
+        self.assertEqual(len(captured_calls), 3)
+
+        main_prompt, main_tools = captured_calls[0]
+        child_prompt, child_tools = captured_calls[1]
+        self.assertIn("Lean system prompt.", main_prompt)
+        self.assertNotIn(TOOL_CATALOGUE_ANCHOR, main_prompt)
+        self.assertNotIn("bash(command: string", main_prompt)
+        self.assertEqual(main_tools, ["bash", "read_file", "subagent"])
+
+        self.assertIn("Helper system prompt.", child_prompt)
+        self.assertNotIn(TOOL_CATALOGUE_ANCHOR, child_prompt)
+        self.assertNotIn("read_file(path: string", child_prompt)
+        self.assertEqual(child_tools, ["read_file"])
+
+    def test_preset_explicit_inspection_tools_and_subagent_isolation(self):
+        """Invariant: presets can opt into grep/glob/git_read via tools or include_inspection_tools while default main stays lean."""
+        preset_explicit = self.global_dir / "presets" / "grep-only"
+        _write(
+            preset_explicit / "agent.md",
+            "---\n"
+            "name: Grep Only\n"
+            "description: Requests grep explicitly\n"
+            "tools: [bash, read_file, grep]\n"
+            "---\n"
+            "Use grep.\n",
+        )
+        harness_grep = Harness(
+            model=MockModel([("ok", [])]),
+            workspace_dir=self.workspace,
+            global_dir=self.global_dir,
+            runs_dir=self.root / "runs",
+            preset="grep-only",
+            verbose=False,
+        )
+        env = Environment(workspace_dir=self.workspace, logs_dir=self.root / "logs")
+        reg_grep = harness_grep._init_tools(env)
+        self.assertEqual(set(reg_grep._tools.keys()), {"bash", "read_file", "grep"})
+
+        preset_flag = self.global_dir / "presets" / "with-inspection"
+        _write(
+            preset_flag / "agent.md",
+            "---\n"
+            "name: With Inspection\n"
+            "description: Enables all inspection tools via frontmatter\n"
+            "include_inspection_tools: true\n"
+            "include_builtin_subagents: false\n"
+            "---\n"
+            "Inspect carefully.\n",
+        )
+        harness_all = Harness(
+            model=MockModel([("ok", [])]),
+            workspace_dir=self.workspace,
+            global_dir=self.global_dir,
+            runs_dir=self.root / "runs",
+            preset="with-inspection",
+            verbose=False,
+        )
+        reg_all = harness_all._init_tools(env)
+        self.assertIn("grep", reg_all)
+        self.assertIn("glob", reg_all)
+        self.assertIn("git_read", reg_all)
 
 
 if __name__ == "__main__":

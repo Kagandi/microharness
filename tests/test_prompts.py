@@ -102,6 +102,8 @@ class TestBuildSystemPrompt(unittest.TestCase):
     def test_default_system_prompt_is_non_empty(self):
         """Invariant: the shipped default prompt states the agent's working guidelines."""
         self.assertIn("autonomous software engineering assistant", DEFAULT_SYSTEM_PROMPT)
+        self.assertIn("Keep changes clean", DEFAULT_SYSTEM_PROMPT)
+        self.assertIn("remove any temporary files", DEFAULT_SYSTEM_PROMPT)
         self.assertIn("Run tests to verify", DEFAULT_SYSTEM_PROMPT)
 
     def test_require_finish_tool_replaces_default_stop_instruction(self):

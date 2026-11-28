@@ -52,6 +52,8 @@ _FRONTMATTER_BOOL_KEYS: frozenset[str] = frozenset(
         "allow_network_tools",
         "disable_default_tools",
         "include_default_hooks",
+        "include_tool_docs",
+        "include_inspection_tools",
         "checkpoints",
     }
 )

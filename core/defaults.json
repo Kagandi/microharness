@@ -10,6 +10,8 @@
   "subagent_max_steps": null,
   "docker_image": "python:3.11",
   "permission_mode": "auto",
+  "include_tool_docs": true,
+  "include_inspection_tools": false,
   "model_timeout": 90.0,
   "model_metadata_timeout": 1.5,
   "http_retry_max_attempts": 6,

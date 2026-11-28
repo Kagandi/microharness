@@ -324,6 +324,8 @@ class HarnessConfig:
     hooks: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None
     disabled_hooks: Sequence[str] | None = None
     include_default_hooks: bool | None = None
+    include_tool_docs: bool | None = None
+    include_inspection_tools: bool | None = None
     permission_mode: str | None = None
     checkpoints: bool | None = None
     docker_memory: str | None = None
@@ -458,6 +460,18 @@ class HarnessConfig:
             include_default_hooks=c.pick(
                 "include_default_hooks", self.include_default_hooks, _coerce_bool, True
             ),
+            include_tool_docs=c.pick(
+                "include_tool_docs",
+                self.include_tool_docs,
+                _coerce_bool,
+                defaults["include_tool_docs"],
+            ),
+            include_inspection_tools=c.pick(
+                "include_inspection_tools",
+                self.include_inspection_tools,
+                _coerce_bool,
+                defaults["include_inspection_tools"],
+            ),
             permission_mode=permission_mode,
             checkpoints=c.pick("checkpoints", self.checkpoints, _coerce_bool, True),
             docker_memory=docker_memory,
@@ -490,6 +504,8 @@ class ResolvedConfig:
     hooks: tuple[dict[str, Any], ...] = ()
     disabled_hooks: tuple[str, ...] = ()
     include_default_hooks: bool = True
+    include_tool_docs: bool = True
+    include_inspection_tools: bool = False
     permission_mode: str = "auto"
     checkpoints: bool = True
     docker_memory: str | None = None

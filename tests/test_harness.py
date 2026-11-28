@@ -17,6 +17,7 @@ from core.harness import (
 from core.loop import AgentLoop
 from core.memory import Memory
 from core.model import MockModel
+from core.prompts import TOOL_CATALOGUE_ANCHOR
 from core.tools import EditFileTool, ToolRegistry, WriteFileTool
 from core.types import Message, Task, ToolCall
 
@@ -1704,23 +1705,41 @@ class TestHarnessIntegration(unittest.TestCase):
         step2_out = trace_data["steps"][1]["tool_results"][0]["output"]
         self.assertEqual(step2_out, "additive_ok\n")
 
-        # Verify registered tools in tool registry include default 8 + extra tool
+        # Verify registered tools in tool registry omit read-only inspection tools by default
         env = Environment(workspace_dir=Path(result.workspace_path), logs_dir=Path(self.runs_dir))
         registry = harness._init_tools(env)
         registered = list(registry._tools.keys())
-        self.assertEqual(len(registered), 9)
-        for expected in (
-            "bash",
-            "read_file",
-            "grep",
-            "glob",
-            "git_read",
-            "write_file",
-            "edit_file",
-            "subagent",
-            "custom_inspect",
-        ):
-            self.assertIn(expected, registered)
+        self.assertEqual(
+            set(registered),
+            {"bash", "read_file", "write_file", "edit_file", "subagent", "custom_inspect"},
+        )
+        for omitted in ("grep", "glob", "git_read"):
+            self.assertNotIn(omitted, registered)
+
+        # Explicitly enabling include_inspection_tools restores grep, glob, and git_read
+        harness_with_inspection = Harness(
+            model=mock_model,
+            extra_tools=[CustomInspectorTool()],
+            runs_dir=self.runs_dir,
+            auto_discover_tools=False,
+            include_inspection_tools=True,
+            verbose=False,
+        )
+        full_registry = harness_with_inspection._init_tools(env)
+        self.assertEqual(
+            set(full_registry._tools.keys()),
+            {
+                "bash",
+                "read_file",
+                "grep",
+                "glob",
+                "git_read",
+                "write_file",
+                "edit_file",
+                "subagent",
+                "custom_inspect",
+            },
+        )
 
     def test_harness_auto_discovers_tool_plugins_from_workspace_and_executes(self):
         """Invariant: Harness auto-discovers tool plugins from project .microharness/tools/ and executes them."""
@@ -3079,6 +3098,8 @@ class TestFinishToolAndContinuation(unittest.TestCase):
                 "--docker-network",
                 "none",
                 "--no-network-tools",
+                "--no-tool-docs",
+                "--inspection-tools",
                 "--bash-timeout",
                 "180",
                 "--dir",
@@ -3090,7 +3111,12 @@ class TestFinishToolAndContinuation(unittest.TestCase):
         ctx = _resolve_cli_context(args)
         self.assertEqual(ctx.docker_network, "none")
         self.assertFalse(ctx.allow_network_tools)
+        self.assertFalse(ctx.include_tool_docs)
+        self.assertTrue(ctx.include_inspection_tools)
         self.assertEqual(ctx.bash_timeout, 180.0)
+        built = ctx.harness()
+        self.assertFalse(built.include_tool_docs)
+        self.assertTrue(built.include_inspection_tools)
 
         captured_tasks: list[Task] = []
         fake_task = Task(
@@ -3825,6 +3851,109 @@ class TestSandboxedProjectDiscovery(unittest.TestCase):
             self.assertNotIn(str(self.project_dir), mem2.system_prompt)
         finally:
             env2.teardown()
+
+    def test_run_captures_patch_before_evaluator_mutation_and_across_commits(self):
+        """Invariant: Harness.run captures agent commits and uncommitted changes before evaluator resets or test writes."""
+        from core.types import EvalResult
+
+        project_dir = Path(tempfile.mkdtemp(prefix="harness_patch_")).resolve()
+        subprocess.run(["git", "init"], cwd=project_dir, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=project_dir, check=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@test.com"], cwd=project_dir, check=True
+        )
+        (project_dir / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.py"], cwd=project_dir, check=True)
+        subprocess.run(
+            ["git", "commit", "-m", "base"],
+            cwd=project_dir,
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+
+        class MutatingEvaluator:
+            def evaluate(self, env, steps):
+                # Simulate benchmark evaluators (e.g. Harbor) resetting HEAD and creating test files
+                env.execute_bash("git reset --hard HEAD~1 >/dev/null 2>&1 || true")
+                env.write_file("verifier_only.py", "VERIFIER = True\n")
+                return EvalResult(passed=True, score=1.0, feedback="verified")
+
+        script = [
+            (
+                "Update value and commit",
+                [
+                    ToolCall(
+                        id="c1",
+                        name="bash",
+                        arguments={
+                            "command": (
+                                "python3 -c \"from pathlib import Path; Path('app.py').write_text('VALUE = 2\\n')\" "
+                                "&& git add app.py && git commit -m 'agent fix'"
+                            )
+                        },
+                    )
+                ],
+            ),
+            ("Done", []),
+        ]
+        harness = Harness(
+            model=MockModel(script),
+            workspace_dir=project_dir,
+            runs_dir=self.runs_dir,
+            evaluator=MutatingEvaluator(),
+            include_tool_docs=False,
+            verbose=False,
+        )
+        result = harness.run(Task(id="patch_order", instruction="Fix VALUE"))
+        self.assertTrue(result.passed)
+        self.assertIsNotNone(result.patch_path)
+        assert result.patch_path is not None
+        patch_text = Path(result.patch_path).read_text(encoding="utf-8")
+        self.assertIn("-VALUE = 1", patch_text)
+        self.assertIn("+VALUE = 2", patch_text)
+        self.assertNotIn("VERIFIER = True", patch_text)
+
+        trace_data = json.loads(Path(result.trace_path).read_text(encoding="utf-8"))
+        self.assertEqual(trace_data["patch_diff"], patch_text)
+        sys_prompt = trace_data["steps"][0]["prompt_messages"][0]["content"]
+        self.assertNotIn(TOOL_CATALOGUE_ANCHOR, sys_prompt)
+
+    def test_default_harness_omits_inspection_tools_on_main_but_provides_them_to_reviewer(self):
+        """Invariant: main agent omits grep/glob/git_read by default while read-only reviewer still receives them."""
+        seen_tools_per_call: list[list[str]] = []
+
+        class RecordingDelegationModel:
+            def generate(self, messages, tools):
+                names = [t["function"]["name"] for t in tools]
+                seen_tools_per_call.append(names)
+                if len(seen_tools_per_call) == 1:
+                    return (
+                        "Delegate review",
+                        [
+                            ToolCall(
+                                id="call_rev",
+                                name="subagent",
+                                arguments={"agent": "reviewer", "task": "Inspect files"},
+                            )
+                        ],
+                    )
+                return "Done.", []
+
+        harness = Harness(
+            model=RecordingDelegationModel(),
+            workspace_dir=Path(tempfile.mkdtemp(prefix="subagent_inspect_")).resolve(),
+            runs_dir=self.runs_dir,
+            auto_discover_tools=False,
+            verbose=False,
+        )
+        result = harness.run(Task(id="ro_subagent_tools", instruction="Review repo", max_steps=4))
+        self.assertTrue(result.passed)
+        self.assertEqual(len(seen_tools_per_call), 3)
+
+        main_tools, reviewer_tools, _ = seen_tools_per_call
+        for omitted in ("grep", "glob", "git_read"):
+            self.assertNotIn(omitted, main_tools)
+        self.assertEqual(set(reviewer_tools), {"read_file", "grep", "glob", "git_read"})
 
 
 if __name__ == "__main__":
