@@ -4,6 +4,12 @@ All notable changes to `microharness` are documented here and in [`CHANGELOG.md`
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-11-29
+
+### Added
+- **Benchmark docs exporter (`microharness experiments export`):** Added `select_experiment_runs`, `load_experiment_tasks`, `format_experiments_markdown`, and `update_markdown_results_block` in `benchmarks/experiments.py` (plus CLI `microharness experiments export --write ...`) to render sanitized run summaries and per-task matrices without exposing local paths.
+- **DeepSWE-mini benchmark results (`docs/benchmarks.md`):** Published DeepSWE-mini benchmark tables (`exp-hy4-skilled-v0123`, `exp-hy4-solo-v0123`, and `deepseek-flash-suite`) between `BENCHMARK_RESULTS` markers for one-command future updates.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added
