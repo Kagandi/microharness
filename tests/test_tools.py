@@ -1470,6 +1470,44 @@ class TestReadOnlyInspectionTools(unittest.TestCase):
         self.assertEqual(res.exit_code, 0)
         self.assertEqual(Path(self.temp_dir, "legacy.py").read_text(encoding="utf-8"), "x = 2\n")
 
+    def test_deferred_tools_hidden_from_schemas_and_snippet_but_dispatchable(self):
+        from core.tools import ToolRegistry
+
+        class HiddenTool:
+            name = "hidden_tool"
+            description = "Should stay deferred"
+            parameters = {
+                "type": "object",
+                "properties": {"x": {"type": "string"}},
+                "required": ["x"],
+            }
+
+            def execute(self, x: str):
+                return 0, f"hidden:{x}"
+
+        reg = ToolRegistry(self.env)
+        reg.register(ReadFileTool(self.env))
+        reg.register(HiddenTool(), deferred=True)
+
+        self.assertIn("hidden_tool", reg)
+        self.assertTrue(reg.is_deferred("hidden_tool"))
+        self.assertFalse(reg.is_deferred("read_file"))
+        self.assertEqual(list(reg.active_tools().keys()), ["read_file"])
+        self.assertEqual(list(reg.deferred_tools().keys()), ["hidden_tool"])
+        self.assertEqual([s["function"]["name"] for s in reg.to_openai_schemas()], ["read_file"])
+        self.assertNotIn("hidden_tool", reg.to_system_prompt_snippet())
+
+        res = reg.dispatch(
+            ToolCall(id="d1", name="hidden_tool", arguments={"x": "ok"}), step_index=1
+        )
+        self.assertEqual(res.exit_code, 0)
+        self.assertEqual(res.output, "hidden:ok")
+
+        # Filtering keeps deferred invariant consistent
+        reg.filter_names(["read_file"])
+        self.assertNotIn("hidden_tool", reg)
+        self.assertEqual(reg.deferred_tools(), {})
+
 
 if __name__ == "__main__":
     unittest.main()

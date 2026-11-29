@@ -247,7 +247,34 @@ Export an explicit list of pre-instantiated tool instances:
 tools = [ToolOne(), ToolTwo()]
 ```
 
-### 7. Agent Config Presets (`presets/<name>/`) — Portable Agent Bundles
+### 7. Bundled MCP Support (`plugins/mcp.py` & `ToolProvider`)
+`microharness` ships a zero-dependency, lazy-loaded Model Context Protocol (MCP) plugin (`plugins/mcp.py`) implementing `core.protocols.ToolProvider`:
+
+```jsonc
+{
+  "mcp_mode": "progressive", // "progressive" (default), "direct", or "code_mode"
+  "mcp_servers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "env:GITHUB_TOKEN" },
+      "description": "GitHub issues, PRs, and repositories"
+    },
+    "remote-docs": {
+      "url": "https://docs.example.com/mcp",
+      "headers": { "Authorization": "Bearer env:DOCS_TOKEN" }
+    }
+  }
+}
+```
+
+* **Progressive & Code Mode by Design**: `"progressive"` injects only a 1-line-per-server index and exposes `mcp_search` + `mcp_call`. `--mcp-mode code_mode` exposes Python `code_mode` backed by an authenticated loopback bridge and defers `mcp_call` so the model can batch/filter `tools.call(...)` and `mcp.search(...)`/`mcp.call(...)` calls in one script without JS/Wasm dependencies. Pass `--mcp-mode direct` (or `"mode": "direct"` per server) to register `mcp__<server>__<tool>` directly.
+* **Optional & Swappable**: Never imported unless `mcp_servers` is configured. Disable with `--no-mcp` / `enable_mcp=False`, or pass custom `ToolProvider` instances via `Harness(tool_providers=[...])`.
+* **Trust & Permissions**: Non-global MCP servers (e.g. `.microharness/config.json` or path presets) require `--trust-project-tools` (or `"trust_project_tools": true` in `~/.microharness/config.json`), remote HTTP/SSE servers respect `--no-network-tools`, and mutating tools (`readOnlyHint != true`) obey `ask` / `read-only` permission modes.
+
+See [docs/mcp.md](docs/mcp.md) for all server options, transports (`stdio`, Streamable HTTP, `/sse`), secret references (`env:VAR`), and Code Mode details.
+
+### 8. Agent Config Presets (`presets/<name>/`) — Portable Agent Bundles
 Bundle a full runnable agent configuration into a single directory (`~/.microharness/presets/<name>/` or `.microharness/presets/<name>/`):
 * **`agent.md`** (or `AGENT.md`): YAML frontmatter (`name`, `description`, `model`, `reasoning_effort`, `tools` allow-list, `isolated`, `include_builtin_subagents`, etc.) plus the base system prompt body.
 * **Optional Subdirectories**: `config.json`, `subagents/`, `tools/`, `skills/`, and `commands/` scoped to that preset (with per-subagent `model` / `effort` overrides for heterogeneous multi-model teams).
@@ -496,6 +523,7 @@ microharness/
 ├── SPEC.md             # Detailed specification & design rationale
 ├── README.md           # Quickstart and overview
 ├── docs/               # Guides and reference documentation
+│   ├── mcp.md          # MCP servers, transports & Python Code Mode guide
 │   └── presets.md      # Agent config presets reference
 ├── AGENTS.md           # Project conventions for agents
 ├── .microharness/      # Clean project-level configuration namespace
@@ -513,11 +541,14 @@ microharness/
 │   ├── experiments.py  # Central CSV experiment tracking & historical backfill
 │   ├── pier_agent.py   # Datacurve Pier framework agent adapter (MicroharnessAgent)
 │   └── runner.py       # Benchmark orchestrator, scorecard table & incremental JSON report export
+├── plugins/
+│   └── mcp.py          # Zero-dependency stdlib MCP client (stdio, Streamable HTTP & SSE)
 ├── core/
 │   ├── types.py        # Clean dataclasses (Message, ToolCall, Task, Trajectory, RunResult)
 │   ├── prompts.py      # System prompt templates & prompt assembly
 │   ├── environment.py  # Workspace & bash runner (supports in-place and sandbox)
 │   ├── tools.py        # Pluggable tool protocol & built-ins (bash, read_file, write_file)
+│   ├── code_mode.py    # Python Code Mode & authenticated loopback tool bridge
 │   ├── memory.py       # Context manager & 80% high-water mark compaction
 │   ├── protocols.py    # Model protocol, capability protocols (cache, deadline, cancel) & cancellation
 │   ├── usage.py        # Token normalization, per-model telemetry & run-level totals
@@ -541,6 +572,8 @@ microharness/
 └── tests/
     ├── test_auth_store.py  # Global auth.json storage, permissions & masking tests
     ├── test_benchmarks.py  # Mini-SWE baseline failure, anti-cheating & reference tests
+    ├── test_code_mode.py   # Python Code Mode bridge, auth & Docker/read-only boundary tests
+    ├── test_mcp.py         # MCP stdio/HTTP/SSE transports, search ranking & security tests
     ├── test_harbor.py      # Harbor task parsing, Docker image validation & evaluator tests
     ├── test_environment.py # Path sandboxing & bash timeout tests
     ├── test_tools.py       # Tools, truncation & disk spillover tests

@@ -357,6 +357,18 @@ def _add_sandbox_arguments(parser: argparse.ArgumentParser) -> None:
         help="Allow executing custom tool plugins defined in the project workspace (default: false)",
     )
     parser.add_argument(
+        "--no-mcp",
+        action="store_true",
+        default=None,
+        help="Disable MCP server connections for this run",
+    )
+    parser.add_argument(
+        "--mcp-mode",
+        choices=["progressive", "direct", "code_mode"],
+        default=None,
+        help="MCP tool exposure mode: 'progressive' (default), 'direct', or 'code_mode'",
+    )
+    parser.add_argument(
         "--permission-mode",
         choices=["auto", "ask", "read-only"],
         default=None,
@@ -550,6 +562,8 @@ class CliContext:
     include_inspection_tools: bool | None = None
     bash_timeout: float | None = None
     trust_project_tools: bool = False
+    enable_mcp: bool | None = None
+    mcp_mode: str | None = None
     verbose: bool = True
     args: argparse.Namespace | None = None
     config: dict[str, Any] = field(default_factory=dict)
@@ -587,6 +601,8 @@ class CliContext:
             cache_ttl=self.cache_ttl,
             reasoning_effort=self.reasoning_effort,
             trust_project_tools=self.trust_project_tools,
+            enable_mcp=self.enable_mcp,
+            mcp_mode=self.mcp_mode,
             verbose=self.verbose,
             permission_mode=self.permission_mode,
             docker_memory=self.docker_memory,
@@ -911,6 +927,8 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         getattr(args, "docker_network", None)
     ) or _normalize_optional_str(config.get("docker_network"))
     allow_network_tools: bool | None = False if getattr(args, "no_network_tools", None) else None
+    enable_mcp: bool | None = False if getattr(args, "no_mcp", None) else None
+    mcp_mode = _normalize_optional_str(getattr(args, "mcp_mode", None))
     include_tool_docs: bool | None = False if getattr(args, "no_tool_docs", None) else None
     include_inspection_tools: bool | None = (
         True if getattr(args, "inspection_tools", None) else None
@@ -957,6 +975,8 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         include_inspection_tools=include_inspection_tools,
         bash_timeout=bash_timeout,
         trust_project_tools=trust_project_tools,
+        enable_mcp=enable_mcp,
+        mcp_mode=mcp_mode,
         model_spec=_startup_model_spec(args, config, registry),
         permission_mode=permission_mode,
         docker_memory=docker_memory,
@@ -1357,6 +1377,8 @@ def main(argv: list[str] | None = None) -> None:
         cache_ttl=context.cache_ttl,
         reasoning_effort=context.reasoning_effort,
         trust_project_tools=context.trust_project_tools,
+        enable_mcp=context.enable_mcp,
+        mcp_mode=context.mcp_mode,
         permission_mode=context.permission_mode,
         docker_memory=context.docker_memory,
         docker_cpus=context.docker_cpus,

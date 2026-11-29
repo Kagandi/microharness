@@ -8,7 +8,7 @@ therefore means adding one small protocol here, never editing the harness.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, Protocol, runtime_checkable
 
 from core.types import Message, ToolCall
@@ -122,3 +122,18 @@ class ContextWindowAwareModel(Model, Protocol):
     """Supports querying the model's live context window size."""
 
     def get_context_window(self) -> int | None: ...
+
+
+@runtime_checkable
+class ToolProvider(Protocol):
+    """Lifecycle-aware provider of tools and optional prompt summary."""
+
+    name: str
+
+    def startup(self, env: Any) -> None: ...
+
+    def get_tools(self) -> Sequence[Any]: ...
+
+    def prompt_summary(self) -> str: ...
+
+    def teardown(self) -> None: ...

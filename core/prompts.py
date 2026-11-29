@@ -8,6 +8,7 @@ place rather than at each call site.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 DEFAULT_SYSTEM_PROMPT = """You are an autonomous software engineering assistant.
@@ -83,6 +84,7 @@ def build_system_prompt(
     agents_instructions: str = "",
     skills_index: str = "",
     subagents_index: str = "",
+    provider_summaries: Sequence[str] = (),
     require_finish_tool: bool = False,
 ) -> str:
     """Assembles the full system prompt from its optional sections.
@@ -115,7 +117,7 @@ def build_system_prompt(
             "Inspect existing files and git history to understand the codebase before making changes."
         )
 
-    for extra in (agents_instructions, skills_index, subagents_index):
+    for extra in (agents_instructions, skills_index, subagents_index, *provider_summaries):
         if extra:
             sections.append(extra)
 

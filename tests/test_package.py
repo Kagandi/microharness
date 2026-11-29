@@ -9,8 +9,8 @@ class TestPackageExports(unittest.TestCase):
     def test_package_metadata(self):
         import core
 
-        self.assertEqual(microharness.__version__, "0.1.23")
-        self.assertEqual(core.__version__, "0.1.23")
+        self.assertEqual(microharness.__version__, "0.2.0")
+        self.assertEqual(core.__version__, "0.2.0")
         self.assertEqual(
             microharness.__all__, ["Harness", "Task", "ToolCall", "RunResult", "__version__"]
         )

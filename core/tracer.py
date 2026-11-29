@@ -139,6 +139,14 @@ def _format_subagent_action(args: Any) -> str:
     return f"● Subagent [{agent}]"
 
 
+def _format_code_mode_action(args: Any) -> str:
+    if not isinstance(args, dict):
+        return f"● CodeMode ({args})"
+    code = str(args.get("code") or "")
+    lines = len(code.splitlines()) if code else 0
+    return f"● CodeMode ({lines} lines)"
+
+
 ActionFormatter = Callable[[Any], str]
 # The global registry of tool summaries, mutable via register/unregister.
 _ACTION_FORMATTERS: dict[str, ActionFormatter] = {
@@ -151,6 +159,7 @@ _ACTION_FORMATTERS: dict[str, ActionFormatter] = {
     "edit_file": _format_edit_file_action,
     "finish": _format_finish_action,
     "subagent": _format_subagent_action,
+    "code_mode": _format_code_mode_action,
 }
 
 

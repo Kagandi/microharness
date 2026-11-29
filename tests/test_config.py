@@ -605,6 +605,20 @@ class TestDeclarativeDefaults(unittest.TestCase):
         self.assertEqual(DEFAULT_MAX_HOOK_OUTPUT_CHARS, raw["max_hook_output_chars"])
         self.assertEqual(DEFAULT_MAX_EMPTY_NUDGES, raw["max_empty_nudges"])
         self.assertEqual(SEARCH_LIMIT, raw["session_search_limit"])
+        from core.code_mode import DEFAULT_CODE_MODE_MAX_TIMEOUT, DEFAULT_CODE_MODE_TIMEOUT
+        from plugins.mcp import (
+            DEFAULT_MCP_CALL_TIMEOUT,
+            DEFAULT_MCP_MAX_SEARCH_RESULTS,
+            DEFAULT_MCP_STARTUP_TIMEOUT,
+            DEFAULT_MCP_TEARDOWN_TIMEOUT,
+        )
+
+        self.assertEqual(DEFAULT_MCP_STARTUP_TIMEOUT, raw["mcp_startup_timeout"])
+        self.assertEqual(DEFAULT_MCP_CALL_TIMEOUT, raw["mcp_call_timeout"])
+        self.assertEqual(DEFAULT_MCP_TEARDOWN_TIMEOUT, raw["mcp_teardown_timeout"])
+        self.assertEqual(DEFAULT_MCP_MAX_SEARCH_RESULTS, raw["mcp_max_search_results"])
+        self.assertEqual(DEFAULT_CODE_MODE_TIMEOUT, raw["code_mode_timeout"])
+        self.assertEqual(DEFAULT_CODE_MODE_MAX_TIMEOUT, raw["code_mode_max_timeout"])
         mem = Memory(system_prompt="s", user_prompt="u")
         self.assertEqual(mem.max_context_tokens, 262144)
         self.assertEqual(mem.trigger_ratio, 0.80)
@@ -615,6 +629,87 @@ class TestDeclarativeDefaults(unittest.TestCase):
 
         with self.assertRaises(KeyError):
             get_default("nonexistent_setting_key")
+
+    def test_mcp_config_layering_suppression_and_mode_validation(self):
+        from core.config import ConfigLayers, HarnessConfig, normalize_mcp_mode
+
+        layers = ConfigLayers.of(
+            global_config={
+                "mcp_servers": {
+                    "srv_a": {"command": "echo", "args": ["a"]},
+                    "srv_b": {"command": "echo", "args": ["b"]},
+                }
+            },
+            project_config={
+                "mcp_servers": {
+                    "srv_a": {"enabled": False},
+                    "srv_c": {"command": "echo", "args": ["c"]},
+                }
+            },
+        )
+        resolved = HarnessConfig().resolve(layers)
+        self.assertTrue(resolved.enable_mcp)
+        self.assertEqual(resolved.mcp_mode, "progressive")
+        self.assertEqual(set(resolved.mcp_servers.keys()), {"srv_b", "srv_c"})
+        self.assertEqual(resolved.mcp_servers["srv_b"]["scope"], "global")
+        self.assertEqual(resolved.mcp_servers["srv_c"]["scope"], "project")
+
+        self.assertEqual(normalize_mcp_mode("DIRECT"), "direct")
+        self.assertEqual(normalize_mcp_mode("code_mode"), "code_mode")
+        with self.assertRaises(ValueError):
+            normalize_mcp_mode("invalid_mode")
+
+        # Cross-transport override cleanly drops previous transport fields
+        cross_layers = ConfigLayers.of(
+            global_config={
+                "mcp_servers": {
+                    "srv": {"command": "npx", "args": ["a"]},
+                    "srv_cmd": {"url": "http://127.0.0.1:8000/sse", "transport": "sse"},
+                }
+            },
+            project_config={
+                "mcp_servers": {
+                    "srv": {"url": "https://example.com/mcp"},
+                    "srv_cmd": {"command": "python3", "args": ["srv.py"]},
+                }
+            },
+        )
+        cross_resolved = HarnessConfig().resolve(cross_layers)
+        self.assertEqual(cross_resolved.mcp_servers["srv"]["url"], "https://example.com/mcp")
+        self.assertNotIn("command", cross_resolved.mcp_servers["srv"])
+        self.assertNotIn("args", cross_resolved.mcp_servers["srv"])
+        self.assertEqual(cross_resolved.mcp_servers["srv_cmd"]["command"], "python3")
+        self.assertNotIn("url", cross_resolved.mcp_servers["srv_cmd"])
+        self.assertNotIn("transport", cross_resolved.mcp_servers["srv_cmd"])
+
+        # Standard Claude/Cursor camelCase 'mcpServers' alias and 'disabled' flag
+        alias_layers = ConfigLayers.of(
+            global_config={
+                "mcpServers": {
+                    "chrome-devtools": {
+                        "command": "npx",
+                        "args": ["-y", "chrome-devtools-mcp@latest"],
+                    },
+                    "off_srv": {"command": "echo", "disabled": True},
+                }
+            },
+            project_config={
+                "mcp_servers": {
+                    "chrome-devtools": {"args": ["-y", "chrome-devtools-mcp@pinned"]},
+                }
+            },
+        )
+        alias_resolved = HarnessConfig().resolve(alias_layers)
+        self.assertEqual(set(alias_resolved.mcp_servers.keys()), {"chrome-devtools"})
+        self.assertEqual(
+            alias_resolved.mcp_servers["chrome-devtools"]["args"],
+            ["-y", "chrome-devtools-mcp@pinned"],
+        )
+        self.assertEqual(alias_resolved.mcp_servers["chrome-devtools"]["scope"], "project")
+
+        # mcp_mode='code_mode' resolves cleanly as the single switch
+        mcp_cm = HarnessConfig(mcp_mode="code_mode").resolve(ConfigLayers.of({}, {}))
+        self.assertEqual(mcp_cm.mcp_mode, "code_mode")
 
 
 if __name__ == "__main__":

@@ -51,6 +51,8 @@ DISABLED_VALUES: frozenset[str] = frozenset(
 
 REASONING_CHOICES: frozenset[str] = frozenset({"low", "medium", "high", "xhigh", "max"})
 
+MCP_MODES: frozenset[str] = frozenset({"progressive", "direct", "code_mode"})
+
 PROJECT_TRUST_NOTICE = (
     "Project config attempted to enable 'trust_project_tools'. "
     "Project tools can only be trusted via CLI flag (--trust-project-tools) "
@@ -328,6 +330,9 @@ class HarnessConfig:
     include_inspection_tools: bool | None = None
     permission_mode: str | None = None
     checkpoints: bool | None = None
+    enable_mcp: bool | None = None
+    mcp_mode: str | None = None
+    mcp_servers: Mapping[str, Mapping[str, Any]] | None = None
     docker_memory: str | None = None
     docker_cpus: float | None = None
     docker_pids_limit: int | None = None
@@ -401,6 +406,15 @@ class HarnessConfig:
             require_truthy=True,
         )
         permission_mode = normalize_permission_mode(raw_permission)
+        raw_mcp_mode = c.pick(
+            "mcp_mode",
+            self.mcp_mode,
+            str,
+            defaults["mcp_mode"],
+            require_truthy=True,
+        )
+        mcp_mode = normalize_mcp_mode(raw_mcp_mode)
+        mcp_servers = resolve_mcp_server_configs(layers, explicit=self.mcp_servers)
 
         raw_memory = c.pick("docker_memory", self.docker_memory, str, None, require_truthy=True)
         docker_memory = raw_memory.strip() if isinstance(raw_memory, str) else None
@@ -474,6 +488,14 @@ class HarnessConfig:
             ),
             permission_mode=permission_mode,
             checkpoints=c.pick("checkpoints", self.checkpoints, _coerce_bool, True),
+            enable_mcp=c.pick(
+                "enable_mcp",
+                self.enable_mcp,
+                _coerce_bool,
+                defaults["enable_mcp"],
+            ),
+            mcp_mode=mcp_mode,
+            mcp_servers=mcp_servers,
             docker_memory=docker_memory,
             docker_cpus=docker_cpus,
             docker_pids_limit=docker_pids_limit,
@@ -508,9 +530,102 @@ class ResolvedConfig:
     include_inspection_tools: bool = False
     permission_mode: str = "auto"
     checkpoints: bool = True
+    enable_mcp: bool = True
+    mcp_mode: str = "progressive"
+    mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
     docker_memory: str | None = None
     docker_cpus: float | None = None
     docker_pids_limit: int | None = None
+
+
+def _extract_mcp_servers_layer(config: Mapping[str, Any], scope: str) -> Any:
+    """Reads ``mcp_servers`` (and standard ``mcpServers`` alias) from one config layer."""
+    has_snake = "mcp_servers" in config
+    has_camel = "mcpServers" in config
+    if not has_snake and not has_camel:
+        return None
+    snake_val = config.get("mcp_servers")
+    camel_val = config.get("mcpServers")
+    if has_camel and camel_val is not None and not isinstance(camel_val, Mapping):
+        raise ValueError(f"Unsupported mcpServers value in {scope} config: expected object.")
+    if has_snake and snake_val is not None and not isinstance(snake_val, Mapping):
+        raise ValueError(f"Unsupported mcp_servers value in {scope} config: expected object.")
+    if isinstance(camel_val, Mapping) and isinstance(snake_val, Mapping):
+        return {**camel_val, **snake_val}
+    return snake_val if snake_val is not None else camel_val
+
+
+def resolve_mcp_server_configs(
+    layers: ConfigLayers,
+    *,
+    explicit: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Merges ``mcp_servers`` / ``mcpServers`` across global -> preset -> project -> explicit layers.
+
+    Each resulting server entry records its winning ``scope`` (``'global'``,
+    ``'preset'``/``'path'``, ``'project'``, or ``'explicit'``) so trust gates
+    can distinguish project-defined commands from user-owned config. Entries
+    with ``enabled: false`` or ``disabled: true`` are removed after layer merging.
+    """
+    merged: dict[str, dict[str, Any]] = {}
+    layer_sources: list[tuple[Any, str]] = [
+        (
+            _extract_mcp_servers_layer(layers.global_config, "global")
+            if layers.inherit_global
+            else None,
+            "global",
+        ),
+        (
+            _extract_mcp_servers_layer(layers.preset_config, layers.preset_scope),
+            layers.preset_scope,
+        ),
+        (_extract_mcp_servers_layer(layers.project_config, "project"), "project"),
+        (explicit, "explicit"),
+    ]
+    for raw_map, scope in layer_sources:
+        if raw_map is None:
+            continue
+        if not isinstance(raw_map, Mapping):
+            raise ValueError(f"Unsupported mcp_servers value in {scope} config: expected object.")
+        for raw_name, raw_spec in raw_map.items():
+            name = str(raw_name).strip() if isinstance(raw_name, str) else ""
+            if not name:
+                raise ValueError(
+                    f"Unsupported mcp_servers entry name {raw_name!r} in {scope} config."
+                )
+            if not isinstance(raw_spec, Mapping):
+                raise ValueError(
+                    f"Unsupported mcp_servers['{name}'] in {scope} config: expected object."
+                )
+            entry = dict(merged.get(name, {}))
+            if "url" in raw_spec:
+                for key in ("command", "args", "cwd", "env"):
+                    entry.pop(key, None)
+            elif "command" in raw_spec:
+                for key in ("url", "headers", "transport", "type"):
+                    entry.pop(key, None)
+            entry.update(raw_spec)
+            entry["scope"] = scope
+            merged[name] = entry
+
+    return {
+        name: entry
+        for name, entry in merged.items()
+        if _coerce_bool(entry.get("enabled", True))
+        and not _coerce_bool(entry.get("disabled", False))
+    }
+
+
+def normalize_mcp_mode(mode: str | None) -> str:
+    """Normalizes an MCP exposure mode to ``'progressive'``, ``'direct'``, or ``'code_mode'``."""
+    if mode is None:
+        return str(get_default("mcp_mode"))
+    val = str(mode).strip().lower()
+    if val in MCP_MODES:
+        return val
+    raise ValueError(
+        f"Unsupported MCP mode: '{mode}'. Valid options: 'progressive', 'direct', or 'code_mode'."
+    )
 
 
 def normalize_cache_ttl(ttl: str | None) -> str | None:

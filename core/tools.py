@@ -822,9 +822,15 @@ class ToolRegistry:
         self.max_tool_tokens = max_tool_tokens
         self.hooks = hooks if hooks is not None else HookRegistry.with_defaults()
         self._tools: dict[str, Tool] = {}
+        self._deferred: set[str] = set()
 
-    def register(self, tool: Tool) -> None:
+    def register(self, tool: Tool, *, deferred: bool | None = None) -> None:
         self._tools[tool.name] = tool
+        is_deferred = bool(getattr(tool, "deferred", False)) if deferred is None else bool(deferred)
+        if is_deferred:
+            self._deferred.add(tool.name)
+        else:
+            self._deferred.discard(tool.name)
 
     def __contains__(self, tool_name: str) -> bool:
         return tool_name in self._tools
@@ -836,10 +842,23 @@ class ToolRegistry:
         """Returns a shallow mapping of registered tool names to tool instances."""
         return dict(self._tools)
 
+    def is_deferred(self, tool_name: str) -> bool:
+        """Checks if a registered tool is deferred (hidden from prompt schemas)."""
+        return tool_name in self._deferred
+
+    def active_tools(self) -> dict[str, Tool]:
+        """Returns registered tools that are exposed directly to the model."""
+        return {name: tool for name, tool in self._tools.items() if name not in self._deferred}
+
+    def deferred_tools(self) -> dict[str, Tool]:
+        """Returns registered tools hidden from top-level prompt schemas."""
+        return {name: tool for name, tool in self._tools.items() if name in self._deferred}
+
     def filter_names(self, allowed: Iterable[str]) -> None:
         """Restricts registered tools to those whose names appear in ``allowed``."""
         allowed_set = set(allowed)
         self._tools = {name: tool for name, tool in self._tools.items() if name in allowed_set}
+        self._deferred &= allowed_set
 
     def is_parallel_safe(self, tool_name: str) -> bool:
         """Checks if a registered tool can be dispatched concurrently across multiple calls in one step."""
@@ -862,11 +881,12 @@ class ToolRegistry:
         return is_network_tool(tool) if tool is not None else False
 
     def to_system_prompt_snippet(self) -> str:
-        """Generates dynamic documentation for all registered tools."""
-        if not self._tools:
+        """Generates dynamic documentation for active (non-deferred) tools."""
+        active = self.active_tools()
+        if not active:
             return ""
         lines = ["You have access to tools to interact with the environment:"]
-        for i, tool in enumerate(self._tools.values(), 1):
+        for i, tool in enumerate(active.values(), 1):
             props = tool.parameters.get("properties", {})
             params = [f"{p_name}: {p_val.get('type', 'any')}" for p_name, p_val in props.items()]
             params_str = ", ".join(params)
@@ -883,7 +903,7 @@ class ToolRegistry:
                     "parameters": tool.parameters,
                 },
             }
-            for tool in self._tools.values()
+            for tool in self.active_tools().values()
         ]
 
     def dispatch(self, tool_call: ToolCall, step_index: int) -> ToolResult:

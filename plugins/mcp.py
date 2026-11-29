@@ -1,0 +1,1406 @@
+"""First-party zero-dependency Model Context Protocol (MCP) tool provider.
+
+Implements JSON-RPC 2.0 over ``stdio`` (``subprocess.Popen``) and Streamable HTTP
+(``urllib.request``) using only Python's standard library. Exposes configured MCP
+servers via progressive disclosure (``mcp_search`` + ``mcp_call``) by default,
+or directly as ``mcp__<server>__<tool>`` tools when ``direct`` mode is enabled.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import queue
+import re
+import socket
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from core import __version__ as _CORE_VERSION
+from core.config import (
+    _coerce_bool,
+    _parse_optional_positive_number,
+    normalize_mcp_mode,
+)
+from core.defaults import get_default
+from core.environment import Environment, is_read_only_environment
+from core.tools import Tool
+from core.tracer import register_action_formatter
+
+MCP_PROTOCOL_VERSION = "2024-11-05"
+DEFAULT_MCP_STARTUP_TIMEOUT: float = float(get_default("mcp_startup_timeout"))
+DEFAULT_MCP_CALL_TIMEOUT: float = float(get_default("mcp_call_timeout"))
+DEFAULT_MCP_TEARDOWN_TIMEOUT: float = float(get_default("mcp_teardown_timeout"))
+DEFAULT_MCP_MAX_SEARCH_RESULTS: int = int(get_default("mcp_max_search_results"))
+
+_TOOL_NAME_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_SEARCH_TOKEN_SPLIT_RE = re.compile(r"[\s_/.-]+")
+_SEARCH_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "by",
+        "for",
+        "from",
+        "in",
+        "into",
+        "of",
+        "on",
+        "or",
+        "the",
+        "to",
+        "via",
+        "with",
+    }
+)
+
+
+def _sanitize_identifier(value: str, fallback: str = "item") -> str:
+    cleaned = _TOOL_NAME_SANITIZE_RE.sub("_", value).strip("_")
+    return cleaned or fallback
+
+
+def _resolve_env_reference(value: str) -> str:
+    """Resolves ``env:VAR`` and ``Bearer env:VAR`` references from ``os.environ``."""
+    stripped = value.strip()
+    if stripped.startswith("env:"):
+        return os.environ.get(stripped[4:].strip(), "")
+    if stripped.lower().startswith("bearer env:"):
+        var_name = stripped[len("bearer env:") :].strip()
+        token = os.environ.get(var_name, "")
+        return f"Bearer {token}" if token else ""
+    return value
+
+
+def _resolve_env_map(
+    raw_map: Mapping[str, Any] | None, *, drop_empty_resolved: bool = False
+) -> dict[str, str]:
+    if not raw_map:
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw_map.items():
+        if v is None:
+            continue
+        raw_str = str(v)
+        resolved = _resolve_env_reference(raw_str)
+        if (
+            drop_empty_resolved
+            and resolved == ""
+            and raw_str.strip().lower().startswith(("env:", "bearer env:"))
+        ):
+            continue
+        out[str(k)] = resolved
+    return out
+
+
+def _normalize_input_schema(raw_schema: Any) -> dict[str, Any]:
+    """Ensures an MCP tool ``inputSchema`` is safe for ``ToolRegistry`` introspection."""
+    if not isinstance(raw_schema, dict):
+        return {"type": "object", "properties": {}}
+    schema = {str(k): v for k, v in raw_schema.items() if k != "$schema"}
+    raw_props = schema.get("properties")
+    if isinstance(raw_props, dict):
+        schema["properties"] = {
+            str(k): dict(v) if isinstance(v, dict) else {"type": "any"}
+            for k, v in raw_props.items()
+        }
+    else:
+        schema["properties"] = {}
+    return schema
+
+
+@dataclass(frozen=True)
+class McpToolDescriptor:
+    """Normalized metadata for one tool advertised by an MCP server."""
+
+    server: str
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+    read_only: bool = False
+
+
+@dataclass(frozen=True)
+class McpServerConfig:
+    """Validated MCP server entry parsed from layered configuration."""
+
+    name: str
+    transport: str  # "stdio" | "http"
+    scope: str = "global"
+    description: str = ""
+    command: str = ""
+    args: tuple[str, ...] = ()
+    env: dict[str, str] = field(default_factory=dict)
+    cwd: str | None = None
+    url: str = ""
+    headers: dict[str, str] = field(default_factory=dict)
+    mode: str | None = None
+    required: bool = False
+    allow_in_sandbox: bool = False
+    startup_timeout: float = DEFAULT_MCP_STARTUP_TIMEOUT
+    call_timeout: float = DEFAULT_MCP_CALL_TIMEOUT
+
+    @classmethod
+    def from_mapping(cls, name: str, raw: Mapping[str, Any]) -> McpServerConfig:
+        raw_cmd = raw.get("command")
+        raw_url = raw.get("url")
+        has_cmd = raw_cmd is not None and raw_cmd != ""
+        has_url = raw_url is not None and raw_url != ""
+        if has_cmd and has_url:
+            raise ValueError(
+                f"MCP server '{name}' cannot specify both 'command' (stdio) and 'url' (http)."
+            )
+        if not has_cmd and not has_url:
+            raise ValueError(
+                f"MCP server '{name}' must specify either 'command' (stdio) or 'url' (http)."
+            )
+
+        raw_mode = raw.get("mode")
+        if raw_mode is None and _coerce_bool(raw.get("direct", False)):
+            raw_mode = "direct"
+        mode = normalize_mcp_mode(str(raw_mode)) if raw_mode is not None else None
+
+        startup_timeout = _parse_optional_positive_number(
+            raw.get("startup_timeout"),
+            f"mcp_servers['{name}'].startup_timeout",
+            as_float=True,
+            default=DEFAULT_MCP_STARTUP_TIMEOUT,
+        )
+        call_timeout = _parse_optional_positive_number(
+            raw.get("call_timeout"),
+            f"mcp_servers['{name}'].call_timeout",
+            as_float=True,
+            default=DEFAULT_MCP_CALL_TIMEOUT,
+        )
+        required = _coerce_bool(raw.get("required", False))
+        allow_in_sandbox = _coerce_bool(raw.get("allow_in_sandbox", False))
+
+        if has_cmd:
+            if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+                raise ValueError(f"MCP server '{name}' 'command' must be a non-empty string.")
+            raw_args = raw.get("args")
+            if raw_args is None:
+                raw_args = ()
+            elif isinstance(raw_args, str) or not isinstance(raw_args, Sequence):
+                raise ValueError(f"MCP server '{name}' 'args' must be a list of strings.")
+            for arg in raw_args:
+                if not isinstance(arg, str):
+                    raise ValueError(f"MCP server '{name}' 'args' items must be strings.")
+            raw_env = raw.get("env")
+            if raw_env is not None and not isinstance(raw_env, Mapping):
+                raise ValueError(f"MCP server '{name}' 'env' must be an object.")
+            raw_cwd = raw.get("cwd")
+            if raw_cwd is not None and not isinstance(raw_cwd, str):
+                raise ValueError(f"MCP server '{name}' 'cwd' must be a string.")
+            return cls(
+                name=name,
+                transport="stdio",
+                scope=str(raw.get("scope", "global")),
+                description=str(raw.get("description") or "").strip(),
+                command=raw_cmd.strip(),
+                args=tuple(raw_args),
+                env=_resolve_env_map(raw_env),
+                cwd=raw_cwd.strip() if isinstance(raw_cwd, str) and raw_cwd.strip() else None,
+                mode=mode,
+                required=required,
+                allow_in_sandbox=allow_in_sandbox,
+                startup_timeout=startup_timeout,
+                call_timeout=call_timeout,
+            )
+
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            raise ValueError(f"MCP server '{name}' 'url' must be a non-empty string.")
+        url = raw_url.strip()
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(
+                f"MCP server '{name}' url must be an absolute http(s) URL, got: {url!r}"
+            )
+        raw_transport = (
+            raw.get("transport") if raw.get("transport") is not None else raw.get("type")
+        )
+        if raw_transport is not None:
+            transport = str(raw_transport).strip().lower()
+            if transport in ("streamable-http", "streamable_http"):
+                transport = "http"
+            if transport not in ("http", "sse"):
+                raise ValueError(
+                    f"MCP server '{name}' unsupported HTTP transport {raw_transport!r}."
+                )
+        elif parsed.path.rstrip("/").endswith("/sse"):
+            transport = "sse"
+        else:
+            transport = "http"
+        raw_headers = raw.get("headers")
+        if raw_headers is not None and not isinstance(raw_headers, Mapping):
+            raise ValueError(f"MCP server '{name}' 'headers' must be an object.")
+        return cls(
+            name=name,
+            transport=transport,
+            scope=str(raw.get("scope", "global")),
+            description=str(raw.get("description") or "").strip(),
+            url=url,
+            headers=_resolve_env_map(raw_headers, drop_empty_resolved=True),
+            mode=mode,
+            required=required,
+            allow_in_sandbox=allow_in_sandbox,
+            startup_timeout=startup_timeout,
+            call_timeout=call_timeout,
+        )
+
+
+def _extract_rpc_result(payload: dict[str, Any]) -> Any:
+    if "error" in payload and payload["error"] is not None:
+        err = payload["error"]
+        if isinstance(err, dict):
+            code = err.get("code", "")
+            msg = err.get("message", str(err))
+            raise RuntimeError(f"MCP JSON-RPC error {code}: {msg}".strip())
+        raise RuntimeError(f"MCP JSON-RPC error: {err}")
+    return payload.get("result")
+
+
+class _StdioMcpTransport:
+    """Newline-delimited JSON-RPC 2.0 transport over subprocess stdio."""
+
+    def __init__(self, config: McpServerConfig, logs_dir: Path | None = None):
+        self.config = config
+        self._logs_dir = logs_dir
+        self._proc: subprocess.Popen[str] | None = None
+        self._stderr_file: Any = None
+        self._reader_thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._next_id = 1
+        self._pending: dict[int, queue.Queue[dict[str, Any]]] = {}
+        self._closed = False
+
+    def start(self) -> None:
+        cmd = [self.config.command, *self.config.args]
+        merged_env = dict(os.environ)
+        merged_env.update(self.config.env)
+
+        stderr_target: Any = subprocess.DEVNULL
+        if self._logs_dir is not None:
+            try:
+                self._logs_dir.mkdir(parents=True, exist_ok=True)
+                safe_name = _sanitize_identifier(self.config.name, "server")
+                self._stderr_file = (self._logs_dir / f"mcp_{safe_name}.stderr.log").open(
+                    "a", encoding="utf-8", errors="replace"
+                )
+                stderr_target = self._stderr_file
+            except OSError:
+                self._stderr_file = None
+                stderr_target = subprocess.DEVNULL
+
+        self._proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr_target,
+            cwd=self.config.cwd,
+            env=merged_env,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        self._reader_thread = threading.Thread(
+            target=self._read_loop,
+            name=f"mcp-stdio-{self.config.name}",
+            daemon=True,
+        )
+        self._reader_thread.start()
+
+    def _read_loop(self) -> None:
+        proc = self._proc
+        stdout = proc.stdout if proc is not None else None
+        if stdout is None:
+            return
+        try:
+            for line in stdout:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    msg = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                req_id = msg.get("id")
+                if isinstance(req_id, int) and ("result" in msg or "error" in msg):
+                    with self._lock:
+                        waiter = self._pending.pop(req_id, None)
+                    if waiter is not None:
+                        waiter.put(msg)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._fail_pending("MCP server stdout closed")
+
+    def _fail_pending(self, reason: str) -> None:
+        with self._lock:
+            pending = dict(self._pending)
+            self._pending.clear()
+        for waiter in pending.values():
+            waiter.put({"error": {"code": -32000, "message": reason}})
+
+    def _write_message(self, payload: dict[str, Any]) -> None:
+        encoded = json.dumps(payload, separators=(",", ":")) + "\n"
+        with self._write_lock:
+            with self._lock:
+                closed = self._closed
+                proc = self._proc
+            if closed or proc is None or proc.stdin is None or proc.poll() is not None:
+                raise RuntimeError(f"MCP server '{self.config.name}' is not running.")
+            try:
+                proc.stdin.write(encoded)
+                proc.stdin.flush()
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(f"MCP server '{self.config.name}' write failed: {exc}") from exc
+
+    def request(self, method: str, params: dict[str, Any] | None, timeout: float) -> Any:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError(f"MCP server '{self.config.name}' is closed.")
+            req_id = self._next_id
+            self._next_id += 1
+            waiter: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
+            self._pending[req_id] = waiter
+
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+
+        try:
+            self._write_message(payload)
+            response = waiter.get(timeout=timeout)
+        except queue.Empty as exc:
+            with self._lock:
+                self._pending.pop(req_id, None)
+            raise TimeoutError(
+                f"MCP server '{self.config.name}' timed out on '{method}' after {timeout}s."
+            ) from exc
+        except Exception:
+            with self._lock:
+                self._pending.pop(req_id, None)
+            raise
+        return _extract_rpc_result(response)
+
+    def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            payload["params"] = params
+        self._write_message(payload)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            proc = self._proc
+            self._proc = None
+            stderr_file = self._stderr_file
+            self._stderr_file = None
+        if proc is not None:
+            with self._write_lock:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=DEFAULT_MCP_TEARDOWN_TIMEOUT)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=DEFAULT_MCP_TEARDOWN_TIMEOUT)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except OSError:
+                pass
+        if stderr_file is not None:
+            try:
+                stderr_file.close()
+            except OSError:
+                pass
+        self._fail_pending("MCP client closed")
+
+
+def _read_sse_rpc_response(lines: Sequence[str] | Any, req_id: int | None) -> dict[str, Any]:
+    """Streams SSE lines and returns the first JSON-RPC payload matching ``req_id``."""
+    data_lines: list[str] = []
+
+    def _flush_event() -> dict[str, Any] | None:
+        nonlocal data_lines
+        if not data_lines:
+            return None
+        joined = "\n".join(data_lines).strip()
+        data_lines = []
+        if not joined or joined == "[DONE]":
+            return None
+        try:
+            parsed = json.loads(joined)
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    for raw_line in lines:
+        line = (
+            raw_line.decode("utf-8", errors="replace")
+            if isinstance(raw_line, (bytes, bytearray))
+            else str(raw_line)
+        ).rstrip("\r\n")
+        if not line:
+            event_obj = _flush_event()
+            if event_obj is not None and (req_id is None or event_obj.get("id") == req_id):
+                return event_obj
+        elif line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+
+    event_obj = _flush_event()
+    if event_obj is not None and (req_id is None or event_obj.get("id") == req_id):
+        return event_obj
+
+    raise RuntimeError("MCP HTTP SSE response contained no matching JSON-RPC payload.")
+
+
+def _parse_sse_rpc_payload(text: str, req_id: int | None) -> dict[str, Any]:
+    """Extracts the JSON-RPC response object from a Streamable HTTP SSE body."""
+    return _read_sse_rpc_response(text.split("\n"), req_id)
+
+
+class _HttpMcpTransport:
+    """Streamable HTTP JSON-RPC 2.0 transport built on ``urllib.request``."""
+
+    def __init__(self, config: McpServerConfig):
+        self.config = config
+        self._lock = threading.Lock()
+        self._next_id = 1
+        self._session_id: str | None = None
+
+    def start(self) -> None:
+        return None
+
+    def _post(
+        self,
+        payload: dict[str, Any],
+        timeout: float,
+        *,
+        expect_response: bool,
+        req_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            **self.config.headers,
+        }
+        with self._lock:
+            if self._session_id:
+                headers["Mcp-Session-Id"] = self._session_id
+
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(self.config.url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                session_header = resp.headers.get("Mcp-Session-Id")
+                if session_header:
+                    with self._lock:
+                        self._session_id = session_header
+                if not expect_response:
+                    return None
+                content_type = (resp.headers.get("Content-Type") or "").lower()
+                if "text/event-stream" in content_type:
+                    return _read_sse_rpc_response(resp, req_id)
+                raw_bytes = resp.read()
+        except urllib.error.HTTPError as exc:
+            with exc:
+                err_body = exc.read().decode("utf-8", errors="replace").strip()
+            detail = f": {err_body[:300]}" if err_body else ""
+            raise RuntimeError(f"MCP HTTP {exc.code} from '{self.config.name}'{detail}") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise RuntimeError(f"MCP HTTP request to '{self.config.name}' failed: {exc}") from exc
+
+        if not raw_bytes.strip():
+            return None
+
+        text = raw_bytes.decode("utf-8", errors="replace")
+        if text.lstrip().startswith(("event:", "data:")):
+            return _parse_sse_rpc_payload(text, req_id)
+
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise RuntimeError(f"MCP HTTP response from '{self.config.name}' was not an object.")
+        return parsed
+
+    def request(self, method: str, params: dict[str, Any] | None, timeout: float) -> Any:
+        with self._lock:
+            req_id = self._next_id
+            self._next_id += 1
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        response = self._post(payload, timeout, expect_response=True, req_id=req_id)
+        if response is None:
+            raise RuntimeError(f"MCP HTTP '{method}' returned empty response.")
+        return _extract_rpc_result(response)
+
+    def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            payload["params"] = params
+        self._post(payload, self.config.startup_timeout, expect_response=False)
+
+    def close(self) -> None:
+        with self._lock:
+            session_id = self._session_id
+            self._session_id = None
+        if not session_id:
+            return
+        headers = {"Mcp-Session-Id": session_id, **self.config.headers}
+        req = urllib.request.Request(self.config.url, headers=headers, method="DELETE")
+        try:
+            with urllib.request.urlopen(req, timeout=DEFAULT_MCP_TEARDOWN_TIMEOUT):
+                pass
+        except Exception:
+            pass
+
+
+class _SseMcpTransport:
+    """Legacy HTTP+SSE JSON-RPC 2.0 transport (GET SSE stream + POST message endpoint)."""
+
+    def __init__(self, config: McpServerConfig):
+        self.config = config
+        self._lock = threading.Lock()
+        self._next_id = 1
+        self._pending: dict[int, queue.Queue[dict[str, Any]]] = {}
+        self._post_url: str | None = None
+        self._endpoint_ready = threading.Event()
+        self._connect_error: Exception | None = None
+        self._resp: Any = None
+        self._reader_thread: threading.Thread | None = None
+        self._closed = False
+
+    def start(self) -> None:
+        self._reader_thread = threading.Thread(
+            target=self._read_loop,
+            name=f"mcp-sse-{self.config.name}",
+            daemon=True,
+        )
+        self._reader_thread.start()
+        if not self._endpoint_ready.wait(timeout=self.config.startup_timeout):
+            self.close()
+            if self._connect_error is not None:
+                raise self._connect_error
+            raise TimeoutError(
+                f"MCP SSE server '{self.config.name}' did not send endpoint event within "
+                f"{self.config.startup_timeout}s."
+            )
+        if self._connect_error is not None or not self._post_url:
+            err = self._connect_error or RuntimeError(
+                f"MCP SSE server '{self.config.name}' closed before sending endpoint."
+            )
+            self.close()
+            raise err
+
+    def _read_loop(self) -> None:
+        headers = {"Accept": "text/event-stream", **self.config.headers}
+        req = urllib.request.Request(self.config.url, headers=headers, method="GET")
+        resp: Any = None
+        try:
+            resp = urllib.request.urlopen(req)
+            with self._lock:
+                if self._closed:
+                    return
+                self._resp = resp
+
+            event_name = "message"
+            data_lines: list[str] = []
+
+            def _handle_event() -> None:
+                nonlocal event_name, data_lines
+                if not data_lines:
+                    event_name = "message"
+                    return
+                data = "\n".join(data_lines).strip()
+                curr_event = event_name
+                event_name = "message"
+                data_lines = []
+                if not data:
+                    return
+                if curr_event == "endpoint" or (
+                    self._post_url is None and not data.startswith("{")
+                ):
+                    self._post_url = urllib.parse.urljoin(self.config.url, data)
+                    self._endpoint_ready.set()
+                    return
+                try:
+                    msg = json.loads(data)
+                except json.JSONDecodeError:
+                    return
+                if isinstance(msg, dict):
+                    req_id = msg.get("id")
+                    if isinstance(req_id, int) and ("result" in msg or "error" in msg):
+                        with self._lock:
+                            waiter = self._pending.pop(req_id, None)
+                        if waiter is not None:
+                            waiter.put(msg)
+
+            for raw_line in resp:
+                if self._closed:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if not line:
+                    _handle_event()
+                elif line.startswith("event:"):
+                    event_name = line[6:].strip() or "message"
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip())
+            _handle_event()
+        except Exception as exc:
+            if not self._closed:
+                self._connect_error = RuntimeError(
+                    f"MCP SSE connection to '{self.config.name}' failed: {exc}"
+                )
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            with self._lock:
+                self._resp = None
+            self._endpoint_ready.set()
+            self._fail_pending("MCP SSE stream closed")
+
+    def _fail_pending(self, reason: str) -> None:
+        with self._lock:
+            pending = dict(self._pending)
+            self._pending.clear()
+        for waiter in pending.values():
+            waiter.put({"error": {"code": -32000, "message": reason}})
+
+    def _post_message(self, payload: dict[str, Any], timeout: float) -> dict[str, Any] | None:
+        if self._closed or not self._post_url:
+            raise RuntimeError(f"MCP SSE server '{self.config.name}' is not connected.")
+        headers = {"Content-Type": "application/json", **self.config.headers}
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(self._post_url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw_bytes = resp.read()
+        except urllib.error.HTTPError as exc:
+            with exc:
+                err_body = exc.read().decode("utf-8", errors="replace").strip()
+            detail = f": {err_body[:300]}" if err_body else ""
+            raise RuntimeError(
+                f"MCP SSE POST HTTP {exc.code} from '{self.config.name}'{detail}"
+            ) from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise RuntimeError(f"MCP SSE POST to '{self.config.name}' failed: {exc}") from exc
+
+        if raw_bytes.strip():
+            try:
+                parsed = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                return None
+            if isinstance(parsed, dict) and ("result" in parsed or "error" in parsed):
+                return parsed
+        return None
+
+    def request(self, method: str, params: dict[str, Any] | None, timeout: float) -> Any:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError(f"MCP server '{self.config.name}' is closed.")
+            req_id = self._next_id
+            self._next_id += 1
+            waiter: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
+            self._pending[req_id] = waiter
+
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+
+        try:
+            direct = self._post_message(payload, timeout)
+            if direct is not None:
+                with self._lock:
+                    self._pending.pop(req_id, None)
+                return _extract_rpc_result(direct)
+            response = waiter.get(timeout=timeout)
+        except queue.Empty as exc:
+            with self._lock:
+                self._pending.pop(req_id, None)
+            raise TimeoutError(
+                f"MCP SSE server '{self.config.name}' timed out on '{method}' after {timeout}s."
+            ) from exc
+        except Exception:
+            with self._lock:
+                self._pending.pop(req_id, None)
+            raise
+        return _extract_rpc_result(response)
+
+    def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            payload["params"] = params
+        self._post_message(payload, self.config.startup_timeout)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            resp = self._resp
+            reader = self._reader_thread
+        if resp is not None:
+            raw = getattr(getattr(resp, "fp", None), "raw", None)
+            sock = getattr(raw, "_sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            else:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(timeout=DEFAULT_MCP_TEARDOWN_TIMEOUT)
+        self._endpoint_ready.set()
+        self._fail_pending("MCP SSE client closed")
+
+
+def _format_mcp_call_result(result: Any) -> tuple[int, str]:
+    """Formats an MCP ``tools/call`` result payload into ``(exit_code, text)``."""
+    if not isinstance(result, dict):
+        return 0, str(result) if result is not None else ""
+
+    is_error = bool(result.get("isError", False))
+    content = result.get("content")
+    parts: list[str] = []
+
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                parts.append(str(block))
+                continue
+            btype = block.get("type")
+            if btype == "text":
+                parts.append(str(block.get("text", "")))
+            elif btype == "image":
+                mime = block.get("mimeType", "image/*")
+                parts.append(f"[image content: {mime}]")
+            elif btype == "resource":
+                res = block.get("resource")
+                if isinstance(res, dict):
+                    if "text" in res:
+                        parts.append(str(res["text"]))
+                    elif "uri" in res:
+                        parts.append(f"[resource: {res['uri']}]")
+                    else:
+                        parts.append(json.dumps(res))
+                else:
+                    parts.append(json.dumps(block))
+            else:
+                parts.append(json.dumps(block))
+    elif content is not None:
+        parts.append(str(content))
+
+    if not parts and "structuredContent" in result:
+        parts.append(json.dumps(result["structuredContent"], indent=2))
+
+    rendered = "\n".join(p for p in parts if p)
+    if not rendered and result:
+        rendered = json.dumps(result)
+    return (1 if is_error else 0), rendered
+
+
+class _McpServerConnection:
+    """Manages one connected MCP server session and its advertised tools."""
+
+    def __init__(self, config: McpServerConfig, logs_dir: Path | None = None):
+        self.config = config
+        self._transport: _StdioMcpTransport | _HttpMcpTransport | _SseMcpTransport = (
+            _StdioMcpTransport(config, logs_dir=logs_dir)
+            if config.transport == "stdio"
+            else (
+                _SseMcpTransport(config) if config.transport == "sse" else _HttpMcpTransport(config)
+            )
+        )
+        self.tools: dict[str, McpToolDescriptor] = {}
+        self.instructions: str = ""
+
+    def start(self) -> None:
+        self._transport.start()
+        init_res = self._transport.request(
+            "initialize",
+            {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "microharness", "version": _CORE_VERSION},
+            },
+            timeout=self.config.startup_timeout,
+        )
+        if isinstance(init_res, dict) and isinstance(init_res.get("instructions"), str):
+            self.instructions = init_res["instructions"].strip()
+        self._transport.notify("notifications/initialized")
+        self.tools = self._list_all_tools()
+
+    def _list_all_tools(self) -> dict[str, McpToolDescriptor]:
+        discovered: dict[str, McpToolDescriptor] = {}
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        while True:
+            params = {"cursor": cursor} if cursor else {}
+            res = self._transport.request(
+                "tools/list",
+                params,
+                timeout=self.config.startup_timeout,
+            )
+            if not isinstance(res, dict):
+                break
+            raw_tools = res.get("tools") or []
+            if isinstance(raw_tools, list):
+                for item in raw_tools:
+                    if not isinstance(item, dict):
+                        continue
+                    t_name = str(item.get("name") or "").strip()
+                    if not t_name:
+                        continue
+                    schema = _normalize_input_schema(item.get("inputSchema"))
+                    annotations = item.get("annotations")
+                    read_only = (
+                        bool(annotations.get("readOnlyHint", False))
+                        if isinstance(annotations, dict)
+                        else False
+                    )
+                    discovered[t_name] = McpToolDescriptor(
+                        server=self.config.name,
+                        name=t_name,
+                        description=str(item.get("description") or "").strip(),
+                        input_schema=schema,
+                        read_only=read_only,
+                    )
+            next_cursor = res.get("nextCursor")
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return discovered
+
+    def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> tuple[int, str]:
+        result = self._transport.request(
+            "tools/call",
+            {"name": tool_name, "arguments": arguments},
+            timeout=self.config.call_timeout,
+        )
+        return _format_mcp_call_result(result)
+
+    def close(self) -> None:
+        self._transport.close()
+
+
+class McpSearchTool:
+    """Searches connected MCP servers for matching tools and JSON schemas."""
+
+    name = "mcp_search"
+    parallel_safe = True
+    description = (
+        "Search available MCP server tools by keyword and inspect their JSON argument schemas."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "Search query matching tool name or description (empty string lists tools).",
+            },
+            "server": {
+                "type": "string",
+                "description": "Optional MCP server name filter.",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Maximum number of matching tools to return.",
+            },
+        },
+        "required": ["query"],
+    }
+
+    def __init__(
+        self,
+        provider: McpToolProvider,
+        max_results: int = DEFAULT_MCP_MAX_SEARCH_RESULTS,
+    ):
+        self._provider = provider
+        self._max_results = max_results
+
+    def execute(
+        self,
+        query: str = "",
+        server: str | None = None,
+        limit: int | None = None,
+    ) -> tuple[int, str]:
+        if not isinstance(query, str):
+            return 1, "Error: 'query' must be a string."
+        if server is not None and not isinstance(server, str):
+            return 1, "Error: 'server' must be a string."
+        effective_limit = self._max_results
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+                return 1, "Error: 'limit' must be a positive integer."
+            effective_limit = min(limit, self._max_results)
+
+        matches = self._provider.search_tools(query=query, server=server)
+        if not matches:
+            available = ", ".join(sorted(self._provider.connections)) or "none"
+            return 0, f"No MCP tools matched query {query!r}. Connected servers: {available}."
+
+        sliced = matches[:effective_limit]
+        payload = [
+            {
+                "server": d.server,
+                "tool": d.name,
+                "description": d.description,
+                "readOnlyHint": d.read_only,
+                "inputSchema": d.input_schema,
+            }
+            for d in sliced
+        ]
+        note = (
+            f"\n[Showing {len(sliced)} of {len(matches)} matches]"
+            if len(matches) > len(sliced)
+            else ""
+        )
+        return 0, json.dumps(payload, separators=(",", ":")) + note
+
+
+class McpCallTool:
+    """Invokes a discovered MCP tool by server and tool name."""
+
+    name = "mcp_call"
+    may_mutate = True
+    description = (
+        "Invoke an MCP tool on a connected server. Use `mcp_search` first to check schemas."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "server": {
+                "type": "string",
+                "description": "Connected MCP server name.",
+            },
+            "tool": {
+                "type": "string",
+                "description": "Tool name exposed by that MCP server.",
+            },
+            "arguments": {
+                "type": "object",
+                "description": "JSON arguments matching the tool's inputSchema.",
+            },
+        },
+        "required": ["server", "tool"],
+    }
+
+    def __init__(
+        self,
+        provider: McpToolProvider,
+        env: Environment | None = None,
+        *,
+        deferred: bool = False,
+    ):
+        self._provider = provider
+        self.env = env
+        self.deferred = deferred
+
+    @property
+    def requires_network(self) -> bool:
+        return any(
+            conn.config.transport in ("http", "sse") for conn in self._provider.connections.values()
+        )
+
+    def execute(
+        self,
+        server: str,
+        tool: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> tuple[int, str]:
+        if not isinstance(server, str) or not server.strip():
+            return 1, "Error: 'server' must be a non-empty string."
+        if not isinstance(tool, str) or not tool.strip():
+            return 1, "Error: 'tool' must be a non-empty string."
+        if arguments is None:
+            args_dict: dict[str, Any] = {}
+        elif isinstance(arguments, dict):
+            args_dict = arguments
+        else:
+            return 1, "Error: 'arguments' must be a JSON object."
+
+        return self._provider.invoke_tool(
+            server.strip(),
+            tool.strip(),
+            args_dict,
+            env=self.env,
+            check_confirm=True,
+        )
+
+
+class McpBoundTool:
+    """Direct-mode wrapper exposing a single MCP tool as ``mcp__<server>__<tool>``."""
+
+    def __init__(
+        self,
+        provider: McpToolProvider,
+        descriptor: McpToolDescriptor,
+        *,
+        requires_network: bool,
+        env: Environment | None = None,
+        tool_name: str | None = None,
+    ):
+        self._provider = provider
+        self._descriptor = descriptor
+        self.env = env
+        self.name = tool_name or (
+            f"mcp__{_sanitize_identifier(descriptor.server, 'server')}"
+            f"__{_sanitize_identifier(descriptor.name, 'tool')}"
+        )
+        prefix = f"[MCP {descriptor.server}] "
+        self.description = (
+            f"{prefix}{descriptor.description}"
+            if descriptor.description
+            else f"{prefix}{descriptor.name}"
+        )
+        self.parameters = descriptor.input_schema
+        self.modifies_files = not descriptor.read_only
+        self.requires_network = requires_network
+        self.parallel_safe = descriptor.read_only
+
+    def execute(self_, /, **kwargs: Any) -> tuple[int, str]:
+        # ToolRegistry.dispatch already invokes env.confirm_action when modifies_files=True.
+        return self_._provider.invoke_tool(
+            self_._descriptor.server,
+            self_._descriptor.name,
+            dict(kwargs),
+            env=self_.env,
+            check_confirm=False,
+        )
+
+
+class McpToolProvider:
+    """``ToolProvider`` managing configured MCP servers and their exposed tools."""
+
+    name = "mcp"
+
+    def __init__(
+        self,
+        servers: Mapping[str, Mapping[str, Any]],
+        *,
+        mode: str = "progressive",
+        trust_project_tools: bool = False,
+        allow_network_tools: bool = True,
+        sandboxed: bool = False,
+        docker: bool = False,
+        max_search_results: int = DEFAULT_MCP_MAX_SEARCH_RESULTS,
+    ):
+        self.mode = normalize_mcp_mode(mode)
+        self.trust_project_tools = bool(trust_project_tools)
+        self.allow_network_tools = bool(allow_network_tools)
+        self.sandboxed = bool(sandboxed)
+        self.docker = bool(docker)
+        self.max_search_results = max_search_results
+        self._raw_servers = {str(k): dict(v) for k, v in servers.items()}
+        self.connections: dict[str, _McpServerConnection] = {}
+        self._env: Environment | None = None
+
+    def startup(self, env: Any) -> None:
+        self.teardown()
+        self._env = env if isinstance(env, Environment) else None
+        logs_dir = getattr(env, "logs_dir", None)
+
+        for name, raw_spec in self._raw_servers.items():
+            try:
+                cfg = McpServerConfig.from_mapping(name, raw_spec)
+            except Exception as exc:
+                print(f"⚠️ Warning: Invalid MCP server '{name}' config: {exc}", file=sys.stderr)
+                continue
+
+            if cfg.scope not in ("global", "explicit") and not self.trust_project_tools:
+                print(
+                    f"⚠️ Warning: Skipping untrusted {cfg.scope}-scoped MCP server '{name}'. "
+                    "Pass --trust-project-tools to enable.",
+                    file=sys.stderr,
+                )
+                continue
+
+            if cfg.transport in ("http", "sse") and not self.allow_network_tools:
+                print(
+                    f"⚠️ Warning: Skipping network MCP server '{name}' because network tools are disabled.",
+                    file=sys.stderr,
+                )
+                continue
+
+            if cfg.transport == "stdio" and self.sandboxed and not cfg.allow_in_sandbox:
+                print(
+                    f"⚠️ Warning: Skipping host stdio MCP server '{name}' in sandbox/Docker mode.",
+                    file=sys.stderr,
+                )
+                continue
+
+            if cfg.transport in ("http", "sse") and self.docker and not cfg.allow_in_sandbox:
+                print(
+                    f"⚠️ Warning: Skipping host HTTP MCP server '{name}' in Docker mode.",
+                    file=sys.stderr,
+                )
+                continue
+
+            conn = _McpServerConnection(
+                cfg, logs_dir=logs_dir if isinstance(logs_dir, Path) else None
+            )
+            try:
+                conn.start()
+            except Exception as exc:
+                conn.close()
+                if cfg.required:
+                    self.teardown()
+                    raise RuntimeError(
+                        f"Required MCP server '{name}' failed to start: {exc}"
+                    ) from exc
+                print(
+                    f"⚠️ Warning: MCP server '{name}' failed to start: {exc}",
+                    file=sys.stderr,
+                )
+                continue
+
+            self.connections[name] = conn
+
+    def get_tools(self) -> Sequence[Tool]:
+        if not self.connections:
+            return []
+
+        tools: list[Tool] = []
+        used_names: set[str] = set()
+        has_progressive = False
+        has_code_mode = False
+        for conn in self.connections.values():
+            server_mode = conn.config.mode or self.mode
+            if server_mode == "direct":
+                for descriptor in conn.tools.values():
+                    base_name = (
+                        f"mcp__{_sanitize_identifier(descriptor.server, 'server')}"
+                        f"__{_sanitize_identifier(descriptor.name, 'tool')}"
+                    )
+                    tool_name = base_name
+                    if tool_name in used_names:
+                        suffix = hashlib.sha1(
+                            f"{descriptor.server}\0{descriptor.name}".encode("utf-8")
+                        ).hexdigest()[:4]
+                        tool_name = f"{base_name}_{suffix}"
+                    used_names.add(tool_name)
+                    tools.append(
+                        McpBoundTool(
+                            self,
+                            descriptor,
+                            requires_network=(conn.config.transport in ("http", "sse")),
+                            env=self._env,
+                            tool_name=tool_name,
+                        )
+                    )
+            elif server_mode == "code_mode":
+                has_code_mode = True
+            else:
+                has_progressive = True
+
+        if has_progressive or has_code_mode:
+            tools.insert(
+                0,
+                McpCallTool(self, env=self._env, deferred=(has_code_mode and not has_progressive)),
+            )
+            tools.insert(0, McpSearchTool(self, max_results=self.max_search_results))
+
+        return tools
+
+    def prompt_summary(self) -> str:
+        search_conns = [
+            conn
+            for conn in self.connections.values()
+            if (conn.config.mode or self.mode) in ("progressive", "code_mode")
+        ]
+        if not search_conns:
+            return ""
+        all_code_mode = all((conn.config.mode or self.mode) == "code_mode" for conn in search_conns)
+        guidance = (
+            "use `mcp_search` to inspect tool schemas, then `code_mode` (`mcp.call(...)`) to execute"
+            if all_code_mode
+            else "use `mcp_search` to inspect tool schemas, then `mcp_call` to invoke"
+        )
+        lines = [f"Available MCP servers ({guidance}):"]
+        for conn in search_conns:
+            desc = (
+                conn.config.description or conn.instructions.splitlines()[0]
+                if (conn.config.description or conn.instructions)
+                else ""
+            )
+            count = len(conn.tools)
+            suffix = f": {desc}" if desc else ""
+            lines.append(f"- {conn.config.name} ({count} tools){suffix}")
+        return "\n".join(lines)
+
+    def search_tools(
+        self,
+        *,
+        query: str = "",
+        server: str | None = None,
+    ) -> list[McpToolDescriptor]:
+        raw_tokens = [tok for tok in _SEARCH_TOKEN_SPLIT_RE.split(query.strip().lower()) if tok]
+        meaningful = [tok for tok in raw_tokens if tok not in _SEARCH_STOPWORDS]
+        tokens = meaningful or raw_tokens
+        target_server = server.strip() if isinstance(server, str) and server.strip() else None
+
+        if not tokens:
+            return [
+                desc
+                for srv_name, conn in self.connections.items()
+                if target_server is None or srv_name == target_server
+                for desc in conn.tools.values()
+            ]
+
+        scored: list[tuple[int, int, int, McpToolDescriptor]] = []
+        order = 0
+        for srv_name, conn in self.connections.items():
+            if target_server is not None and srv_name != target_server:
+                continue
+            srv_lower = srv_name.lower()
+            for desc in conn.tools.values():
+                name_lower = desc.name.lower()
+                name_parts = set(_SEARCH_TOKEN_SPLIT_RE.split(name_lower))
+                desc_lower = desc.description.lower()
+                matched_count = 0
+                points = 0
+                for tok in tokens:
+                    if tok == name_lower:
+                        matched_count += 1
+                        points += 10
+                    elif tok in name_parts:
+                        matched_count += 1
+                        points += 5
+                    elif tok in name_lower:
+                        matched_count += 1
+                        points += 3
+                    elif tok in desc_lower or tok in srv_lower:
+                        matched_count += 1
+                        points += 1
+                if matched_count > 0:
+                    scored.append((matched_count, points, -order, desc))
+                order += 1
+
+        scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        return [item[3] for item in scored]
+
+    def invoke_tool(
+        self,
+        server_name: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        env: Environment | None = None,
+        check_confirm: bool = True,
+    ) -> tuple[int, str]:
+        conn = self.connections.get(server_name)
+        if conn is None:
+            available = ", ".join(sorted(self.connections)) or "none"
+            return 1, f"Error: Unknown MCP server '{server_name}'. Connected: {available}."
+
+        descriptor = conn.tools.get(tool_name)
+        if descriptor is None:
+            return 1, f"Error: Unknown tool '{tool_name}' on MCP server '{server_name}'."
+
+        active_env = env if env is not None else self._env
+        if is_read_only_environment(active_env) and not descriptor.read_only:
+            return (
+                1,
+                f"Error: MCP tool '{server_name}/{tool_name}' is not marked readOnlyHint=true "
+                "and is blocked in read-only mode.",
+            )
+
+        if check_confirm and not descriptor.read_only and active_env is not None:
+            confirm_fn = getattr(active_env, "confirm_action", None)
+            if callable(confirm_fn):
+                res = confirm_fn(
+                    f"mcp:{server_name}/{tool_name}",
+                    json.dumps(arguments, sort_keys=True),
+                )
+                if isinstance(res, tuple) and len(res) == 2:
+                    allowed, reason = res
+                    if not allowed:
+                        return 1, f"Error: {reason}"
+
+        try:
+            return conn.call_tool(tool_name, arguments)
+        except Exception as exc:
+            return 1, f"Error executing MCP tool '{server_name}/{tool_name}': {exc}"
+
+    def teardown(self) -> None:
+        connections = list(self.connections.values())
+        self.connections.clear()
+        for conn in connections:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _format_mcp_search_action(args: Any) -> str:
+    if not isinstance(args, dict):
+        return f"● MCP search ({args})"
+    query = str(args.get("query", "")).strip()
+    server = str(args.get("server") or "").strip()
+    scope = f" [{server}]" if server else ""
+    if len(query) > 50:
+        query = f"{query[:50]}..."
+    return f"● MCP search{scope} {query!r}"
+
+
+def _format_mcp_call_action(args: Any) -> str:
+    if not isinstance(args, dict):
+        return f"● MCP call ({args})"
+    server = str(args.get("server") or "?").strip()
+    tool = str(args.get("tool") or "?").strip()
+    return f"● MCP {server}.{tool}"
+
+
+register_action_formatter("mcp_search", _format_mcp_search_action)
+register_action_formatter("mcp_call", _format_mcp_call_action)
+
+
+def create_mcp_provider(
+    *,
+    servers: Mapping[str, Mapping[str, Any]],
+    mode: str = "progressive",
+    trust_project_tools: bool = False,
+    allow_network_tools: bool = True,
+    sandboxed: bool = False,
+    docker: bool = False,
+) -> McpToolProvider:
+    """Factory creating a configured :class:`McpToolProvider`."""
+    return McpToolProvider(
+        servers=servers,
+        mode=mode,
+        trust_project_tools=trust_project_tools,
+        allow_network_tools=allow_network_tools,
+        sandboxed=sandboxed,
+        docker=docker,
+    )

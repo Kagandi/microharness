@@ -54,6 +54,7 @@ _FRONTMATTER_BOOL_KEYS: frozenset[str] = frozenset(
         "include_default_hooks",
         "include_tool_docs",
         "include_inspection_tools",
+        "enable_mcp",
         "checkpoints",
     }
 )
@@ -82,6 +83,7 @@ _FRONTMATTER_STR_KEYS: frozenset[str] = frozenset(
         "endpoint",
         "api_key",
         "cache_ttl",
+        "mcp_mode",
         "permission_mode",
         "docker_image",
         "docker_network",
