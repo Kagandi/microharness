@@ -3,6 +3,9 @@ name: Publish to PyPI
 on:
   release:
     types: [published]
+  pull_request:
+    branches: [main]
+    types: [closed]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -12,15 +15,31 @@ on:
         default: true
 
 concurrency:
-  group: publish-pypi
+  group: >-
+    ${{
+      (github.event_name != 'pull_request' ||
+       (github.event.pull_request.merged == true &&
+        contains(github.event.pull_request.labels.*.name, 'release')))
+      && 'publish-pypi'
+      || format('publish-pypi-skip-{0}', github.run_id)
+    }}
   cancel-in-progress: false
 
 jobs:
   test:
     name: Run tests, checks, and release validation
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.merged == true &&
+       contains(github.event.pull_request.labels.*.name, 'release'))
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.ref }}
+          fetch-depth: 0
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
@@ -46,6 +65,23 @@ jobs:
           print(f"Verified release tag {actual} matches package version {version}")
           '
 
+      - name: Validate release PR state and changelog notes
+        if: github.event_name == 'pull_request'
+        env:
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          version="$(uv run python -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"])')"
+          tag="v${version}"
+          if git rev-parse "refs/tags/${tag}" >/dev/null 2>&1; then
+            tag_commit="$(git rev-parse "refs/tags/${tag}^{commit}")"
+            if [[ "$tag_commit" != "$MERGE_SHA" ]]; then
+              echo "Tag ${tag} already exists on ${tag_commit} (expected ${MERGE_SHA}). Bump the package version first." >&2
+              exit 1
+            fi
+          fi
+          uv run python .github/scripts/release.py extract-notes --version "$version" >/dev/null
+          echo "Validated release v${version} for commit ${MERGE_SHA}"
+
       - name: Run lint and format check
         run: |
           uv run ruff check .
@@ -61,8 +97,12 @@ jobs:
     name: Build distributions
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.ref }}
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
@@ -78,10 +118,56 @@ jobs:
           name: dist
           path: dist/
 
+  create_release:
+    name: Create tag and GitHub Release
+    needs: [test, build]
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      contains(github.event.pull_request.labels.*.name, 'release')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.11
+
+      - name: Create GitHub Release for merged Release PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          version="$(uv run python -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"])')"
+          tag="v${version}"
+          uv run python .github/scripts/release.py extract-notes --version "$version" --output /tmp/release-notes.md
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "GitHub Release ${tag} already exists; skipping creation."
+          else
+            gh release create "$tag" \
+              --target "$MERGE_SHA" \
+              --title "$tag" \
+              --notes-file /tmp/release-notes.md
+          fi
+
   publish:
     name: Publish package to PyPI
-    needs: [test, build]
-    if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+    needs: [test, build, create_release]
+    if: >-
+      always() &&
+      needs.test.result == 'success' &&
+      needs.build.result == 'success' &&
+      (needs.create_release.result == 'success' || needs.create_release.result == 'skipped') &&
+      (github.event_name != 'workflow_dispatch' || !inputs.dry_run)
     runs-on: ubuntu-latest
     permissions:
       id-token: write # Required for PyPI Trusted Publishing (OIDC)
