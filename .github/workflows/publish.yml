@@ -1,16 +1,23 @@
 name: Publish to PyPI
 
 on:
-  push:
-    tags:
-      - "v*"
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run checks and build distributions without publishing to PyPI"
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: publish-pypi
+  cancel-in-progress: false
 
 jobs:
   test:
-    name: Run tests and lint
+    name: Run tests, checks, and release validation
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,6 +29,22 @@ jobs:
 
       - name: Set up Python
         run: uv python install 3.11
+
+      - name: Verify release tag matches package version
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          uv run python -c '
+          import os, tomllib
+          from pathlib import Path
+          version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          expected = f"v{version}"
+          actual = os.environ["RELEASE_TAG"]
+          if actual != expected:
+              raise SystemExit(f"Release tag {actual!r} does not match pyproject.toml version {expected!r}")
+          print(f"Verified release tag {actual} matches package version {version}")
+          '
 
       - name: Run lint and format check
         run: |
@@ -43,6 +66,8 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
 
       - name: Build package
         run: uv build
@@ -56,6 +81,7 @@ jobs:
   publish:
     name: Publish package to PyPI
     needs: [test, build]
+    if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
     runs-on: ubuntu-latest
     permissions:
       id-token: write # Required for PyPI Trusted Publishing (OIDC)

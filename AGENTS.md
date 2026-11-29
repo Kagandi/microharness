@@ -39,8 +39,12 @@ Instructions and project conventions for AI agents operating on `microharness`.
     - **Repository name**: `microharness`
     - **Workflow name**: `publish.yml`
     - **Environment name**: `pypi`
+  - **Release Rules**:
+    - Releases are **explicit and manual**: never auto-publish on branch pushes or PR merges.
+    - Before cutting a release (`vX.Y.Z`), ensure `main` is green (`CI` and `Docs` workflows passing) and all version files (`pyproject.toml`, `microharness/__init__.py`, `core/__init__.py`, `tests/test_package.py`, `CHANGELOG.md`, `docs/changelog.md`, `docs/index.md`, `uv.lock`) match `X.Y.Z`.
+    - `publish.yml` verifies `github.event.release.tag_name == "v<version>"` and runs `ruff`, `ty`, `pytest`, and `uv build` before publishing.
+    - For an extra approval gate, configure **Required reviewers** on the `pypi` GitHub environment in repository Settings.
   - **Release Triggers**:
-    - Pushing a git tag matching `v*` (e.g., `git tag v0.1.1 && git push origin v0.1.1`).
-    - Publishing a GitHub Release.
-    - Manual trigger via GitHub Actions `workflow_dispatch`.
-  - The pipeline automatically runs the test suite (`uv run pytest`) and linter (`uv run ruff check .`) before building and publishing.
+    - Publishing a GitHub Release matching `vX.Y.Z` (e.g. `gh release create v0.2.0 --generate-notes`).
+    - Manual trigger via GitHub Actions `workflow_dispatch` (defaults to `dry_run: true`; uncheck `dry_run` to publish to PyPI).
+  - The pipeline automatically runs lint, formatting, static type checks (`ty`), and `pytest` before building and publishing.
