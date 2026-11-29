@@ -4,6 +4,20 @@ All notable changes to `microharness` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-11-29
+
+### Added
+- **Zero-dependency MCP plugin (`plugins/mcp.py`):** Added a stdlib-only Model Context Protocol client supporting `stdio`, Streamable HTTP, and legacy HTTP+SSE transports (`env:VAR` secret resolution, fail-open startup, `annotations.readOnlyHint` permission enforcement, and lazy loading when `mcp_servers` is configured).
+- **Generic `ToolProvider` & deferred tools (`core/protocols.py`, `core/tools.py`):** Added lifecycle-managed `ToolProvider` registration and `deferred` tool support so tools can remain dispatchable without bloating model schemas.
+- **Python Code Mode (`core/code_mode.py`):** Added `--mcp-mode code_mode` (plus `"progressive"` default and `"direct"` modes) backed by an authenticated `127.0.0.1` loopback bridge (`tools.call`, `mcp.search`, `mcp.call`) routed through `ToolRegistry.dispatch()`.
+- **MCP CLI flags & docs (`main.py`, `docs/mcp.md`):** Added `--no-mcp` and `--mcp-mode`, documented exposure modes and security boundaries, and added `mkdocs-material` + GitHub Pages deployment (`.github/workflows/docs.yml`).
+
+## [0.1.23] - 2026-11-28
+
+### Added
+- **Lean main-agent toolset & prompt options (`--inspection-tools`, `--no-tool-docs`):** Made `grep`, `glob`, and `git_read` opt-in on the main agent (kept active in read-only subagents and when requested by presets) and allowed omitting prose tool descriptions when native schemas are used.
+- **Pre-evaluation git patch capture (`Environment.get_git_head`, `get_git_patch(base_ref=...)`):** Captured the initial `HEAD` commit before execution and extracted `patch.diff` prior to grading so commits created during a run are preserved alongside uncommitted edits.
+
 ## [0.1.22] - 2026-11-26
 
 ### Added

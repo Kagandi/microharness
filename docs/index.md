@@ -1,8 +1,12 @@
-# microharness
+# microharness (`v0.2.0`)
 
 **A minimalist, zero-dependency, and pluggable AI agent microframework in Python.**
 
-`microharness` is built exclusively on Python's standard library (`dependencies = []`, Python 3.11+) to demonstrate and enforce clean architectural boundaries in agentic systems—while remaining practical for real-world coding workflows, interactive TUI sessions, and containerized SWE benchmarks.
+[![PyPI version](https://img.shields.io/pypi/v/microharness.svg)](https://pypi.org/project/microharness/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/Kagandi/microharness/blob/main/LICENSE)
+
+`microharness` is built exclusively on Python's standard library (`dependencies = []`, Python 3.11+) to demonstrate and enforce clean architectural boundaries in agentic systems—while remaining practical for real-world coding workflows, interactive TUI sessions, and containerized SWE benchmarks. See the [Changelog](changelog.md) for release notes.
 
 ---
 

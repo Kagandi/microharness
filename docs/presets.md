@@ -2,6 +2,9 @@
 
 A **preset** is a self-contained directory that packages a runnable agent persona—its system prompt, model/runtime defaults, subagents, custom tools, progressive-disclosure skills, and slash commands—into one portable bundle.
 
+!!! note "No built-in `--preset` bundles"
+    Unlike the built-in subagent roles (`explore`, `reviewer`, `worker`) and built-in provider profiles (`core/providers.json`), **no agent config presets ship built into `microharness`**. Place your own presets in `~/.microharness/presets/<name>/` or `.microharness/presets/<name>/`, or pass any folder path (`paper-researcher` and `main-explore` below are examples).
+
 ## Directory Layout
 
 Place presets under `~/.microharness/presets/<name>/` (global, trusted) or `.microharness/presets/<name>/` (project-local, shadows global presets sharing the same ID), or load any folder directly by path.

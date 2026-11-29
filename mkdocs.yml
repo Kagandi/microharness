@@ -67,3 +67,4 @@ nav:
       - Architecture & Internals: architecture.md
       - Python API & Pluggability: pluggability.md
       - Benchmarks & Experiments: benchmarks.md
+  - Changelog: changelog.md
