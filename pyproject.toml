@@ -33,6 +33,7 @@ dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/Kagandi/microharness"
+Documentation = "https://kagandi.github.io/microharness/"
 Repository = "https://github.com/Kagandi/microharness"
 Issues = "https://github.com/Kagandi/microharness/issues"
 
@@ -46,6 +47,10 @@ dev = [
     "pytest>=8.0.0",
     "ruff>=0.4.0",
     "ty>=0.0.105,<0.1",
+]
+docs = [
+    "mkdocs>=1.6.0",
+    "mkdocs-material>=9.5.0",
 ]
 
 [build-system]
