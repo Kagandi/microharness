@@ -1,6 +1,6 @@
 # Model Context Protocol (MCP) & Python Code Mode
 
-`microharness` ships a zero-dependency, lazy-loaded MCP client ([plugins/mcp.py](../plugins/mcp.py)) built on Python's standard library (`subprocess`, `urllib.request`, `threading`) and paired with optional Python Code Mode ([core/code_mode.py](../core/code_mode.py)).
+`microharness` ships a zero-dependency, lazy-loaded MCP client ([`plugins/mcp.py`](https://github.com/Kagandi/microharness/blob/main/plugins/mcp.py)) built on Python's standard library (`subprocess`, `urllib.request`, `threading`) and paired with optional Python Code Mode ([`core/code_mode.py`](https://github.com/Kagandi/microharness/blob/main/core/code_mode.py)).
 
 - `core/` remains strictly MCP-agnostic and only imports `plugins.mcp` when `mcp_servers` is configured and `enable_mcp` is `true`.
 - Only MCP **Tools** (`initialize`, `tools/list` with pagination, `tools/call`) are exposed in v1.
@@ -106,7 +106,7 @@ Both `"env"` (for `stdio`) and `"headers"` (for HTTP/SSE) support reading secret
 | `"direct"` | `mcp__<server>__<tool>` | • Zero `mcp_search` discovery overhead<br>• Native `modifies_files` / `parallel_safe` flags per tool in `ToolRegistry` | • Injects every tool's full JSON schema into every prompt turn (can add 5k–15k+ tokens for 30+ tool servers like `chrome-devtools-mcp`) |
 | `"code_mode"` | `mcp_search`, `code_mode` (`mcp_call` deferred) | • Batch loops, pagination, and joins inside a single Python turn<br>• Filter/distill huge outputs (e.g. DOM/API responses) in Python before printing to `Memory`<br>• Also works standalone without `mcp_servers` for batching local tools (`read_file`, `grep`, etc.) | • Runs host Python (not a VM sandbox); disabled in `--docker`, `read-only`, and child subagents, and always prompts in `ask` mode<br>• Collapses individual tool traces behind `● CodeMode (N lines)`<br>• Weaker models can hit script/syntax errors on simple 1-call tasks |
 
-*(Note: `"code_mode"` is an execution/orchestration mode rather than a VM security sandbox — see [Security & Environment Boundaries](#security--environment-boundaries).)*
+*(Note: `"code_mode"` is an execution/orchestration mode rather than a VM security sandbox — see [Security and Environment Boundaries](#security-and-environment-boundaries).)*
 
 Top-level config keys (also configurable via CLI flags or `agent.md` frontmatter):
 
@@ -124,7 +124,7 @@ When `"mcp_mode": "code_mode"` is active, scripts execute via `python3` in the w
 
 1. **`core/` stays MCP-agnostic (`ToolProvider` + lazy `plugins/mcp.py`)**
    - `microharness` requires **zero third-party runtime dependencies** (`dependencies = []`) and clean pluggable boundaries (`Model`, `Tool`, `Evaluator`, `ToolProvider`).
-   - Putting the MCP client in [plugins/mcp.py](../plugins/mcp.py) and only importing it lazily when `mcp_servers` is configured keeps headless `AgentLoop` / benchmark runs free of MCP code and lets users swap in custom `ToolProvider` implementations without modifying `core/`.
+   - Putting the MCP client in [`plugins/mcp.py`](https://github.com/Kagandi/microharness/blob/main/plugins/mcp.py) and only importing it lazily when `mcp_servers` is configured keeps headless `AgentLoop` / benchmark runs free of MCP code and lets users swap in custom `ToolProvider` implementations without modifying `core/`.
    - Pure-stdlib transports (`stdio`, Streamable HTTP, legacy `/sse`) avoid pulling heavy async/Pydantic/SDK dependency trees into `pyproject.toml`.
 
 2. **Why `"progressive"` is the default (not `"direct"` or `"code_mode"`)**
@@ -179,7 +179,7 @@ harness = Harness(
 
 ---
 
-## Security & Environment Boundaries
+## Security and Environment Boundaries
 
 - **Project/preset trust**: Non-global MCP entries (`project`, `preset`, `path`) are skipped with a warning unless `--trust-project-tools` (or `"trust_project_tools": true` in `~/.microharness/config.json`) is set.
 - **Permission modes**:

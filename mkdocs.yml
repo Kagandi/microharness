@@ -1,0 +1,69 @@
+site_name: microharness
+site_description: A minimal, zero-dependency, and pluggable AI agent microframework in Python
+site_url: https://kagandi.github.io/microharness/
+repo_url: https://github.com/Kagandi/microharness
+repo_name: Kagandi/microharness
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - content.action.edit
+    - content.code.copy
+    - content.tabs.link
+    - navigation.footer
+    - navigation.indexes
+    - navigation.sections
+    - navigation.tabs
+    - navigation.top
+    - search.highlight
+    - search.suggest
+    - toc.follow
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+nav:
+  - Home: index.md
+  - Getting Started: getting-started.md
+  - Guides:
+      - Configuration & Extensibility: configuration.md
+      - Interactive CLI & TUI: interactive-tui.md
+      - Subagents: subagents.md
+      - Agent Config Presets: presets.md
+      - MCP & Python Code Mode: mcp.md
+  - Architecture & API:
+      - Architecture & Internals: architecture.md
+      - Python API & Pluggability: pluggability.md
+      - Benchmarks & Experiments: benchmarks.md
