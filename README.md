@@ -10,6 +10,8 @@ A minimalist, zero-dependency, and fully pluggable AI agent microframework in Py
 
 Built with **zero external runtime dependencies** (standard library only) to teach the core architectural boundaries of agentic systems. Compatible with modern packaging tools like [`uv`](https://github.com/astral-sh/uv) and standard `pip`.
 
+**Documentation:** [https://kagandi.github.io/microharness/](https://kagandi.github.io/microharness/)
+
 ---
 
 ## Installation
