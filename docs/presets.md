@@ -2,8 +2,8 @@
 
 A **preset** is a self-contained directory that packages a runnable agent persona—its system prompt, model/runtime defaults, subagents, custom tools, progressive-disclosure skills, and slash commands—into one portable bundle.
 
-!!! note "No built-in `--preset` bundles"
-    Unlike the built-in subagent roles (`explore`, `reviewer`, `worker`) and built-in provider profiles (`core/providers.json`), **no agent config presets ship built into `microharness`**. Place your own presets in `~/.microharness/presets/<name>/` or `.microharness/presets/<name>/`, or pass any folder path (`paper-researcher` and `main-explore` below are examples).
+!!! note "Reference presets in `examples/presets/`"
+    Unlike the built-in subagent roles (`explore`, `reviewer`, `worker`) and provider profiles (`core/providers.json`), agent config presets are opt-in via `--preset` / `preset=...`. Ready-to-run experiment and reference presets live under [`examples/presets/`](https://github.com/Kagandi/microharness/tree/main/examples/presets) — run them by path (`--preset ./examples/presets/<name>`) or copy them into `~/.microharness/presets/`.
 
 ## Directory Layout
 
@@ -121,3 +121,20 @@ Notes from benchmark runs:
 - **Config precedence (lowest to highest):** Built-in defaults → Global `~/.microharness/config.json` → Preset (`config.json`, then `agent.md` frontmatter) → Project `.microharness/config.json` (unless `inherit_project: false` / `isolated: true`) → Explicit CLI flags / `Harness(...)` kwargs.
 - **Resource precedence:** Global → Preset → Project (later layers shadow earlier ones with the same ID).
 - **Trust boundary (`tools/`, `mcp_servers`, & command hooks):** Presets discovered in `<global_dir>/presets/` are trusted automatically. Presets loaded from a repository (`.microharness/presets/`) or an explicit path (`--preset ./dir`) have their `tools/*.py` plugins, `mcp_servers` entries, and command hooks skipped unless `--trust-project-tools` (or `"trust_project_tools": true` in `~/.microharness/config.json`) is set.
+
+---
+
+## Reference & Benchmark Presets (`examples/presets/`)
+
+The repository includes the presets used in our Mini-SWE and DeepSWE-mini evaluations under [`examples/presets/`](https://github.com/Kagandi/microharness/tree/main/examples/presets):
+
+| Preset | Architecture | Subagents / Skills | Usage |
+| :--- | :--- | :--- | :--- |
+| [`single-agent`](https://github.com/Kagandi/microharness/tree/main/examples/presets/single-agent) | Single coding loop (no subagent delegation) | Built-in coding + inspection tools | `uv run microharness --preset ./examples/presets/single-agent` |
+| [`hy4-solo`](https://github.com/Kagandi/microharness/tree/main/examples/presets/hy4-solo) | Isolated solo baseline (`include_tool_docs: false`) | None (`bash`, `read_file`, `write_file`, `edit_file`) | `uv run microharness --preset ./examples/presets/hy4-solo` |
+| [`hy4-skilled`](https://github.com/Kagandi/microharness/tree/main/examples/presets/hy4-skilled) | Solo loop with structured skill gates | Skills: `spec-contract`, `adversarial-tests`, `self-review` | `uv run microharness --preset ./examples/presets/hy4-skilled` |
+| [`main-explore`](https://github.com/Kagandi/microharness/tree/main/examples/presets/main-explore) | Main developer + fast read-only discovery | Subagent: `explore` (`google/gemini-3.5-flash-lite`) | `uv run microharness --preset ./examples/presets/main-explore` |
+| [`main-reviewer`](https://github.com/Kagandi/microharness/tree/main/examples/presets/main-reviewer) | Main developer + independent code review | Subagent: `reviewer` (`hy4-flash`, read-only) | `uv run microharness --preset ./examples/presets/main-reviewer` |
+| [`plan-explore-workers`](https://github.com/Kagandi/microharness/tree/main/examples/presets/plan-explore-workers) | Orchestrator planning & dispatching workers | Subagents: `explore` (`gemini-3.5-flash-lite`), `worker` (`hy4-flash`) | `uv run microharness --preset ./examples/presets/plan-explore-workers` |
+
+Override the preset's default `model` at runtime by passing `--model <provider/model>` (e.g., `uv run microharness --preset ./examples/presets/single-agent --model openai/gpt-4o`).

@@ -77,7 +77,7 @@ uv run microharness experiments export --suite DeepSWE-mini --min-tasks 15
 
 ## DeepSWE-mini Benchmark Results
 
-Recorded runs from `~/.microharness/experiments.csv` under Docker sandboxing (`--max-steps 500`). On `arm64` hosts, `narwhals-rolling-window-suite` is skipped automatically (`15/16` tasks).
+Recorded runs from `~/.microharness/experiments.csv` under Docker sandboxing (`--max-steps 500`). On `arm64` hosts, `narwhals-rolling-window-suite` is skipped automatically (`15/16` tasks). The preset definitions used in these evaluations live under [`examples/presets/`](https://github.com/Kagandi/microharness/tree/main/examples/presets) (see [Agent Config Presets](presets.md#reference-benchmark-presets-examplespresets)).
 
 <!-- BENCHMARK_RESULTS:START -->
 | Run | Version | Model | Preset | Pass Rate | Mean Score | Steps | Duration | Cache Hit |

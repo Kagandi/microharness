@@ -555,6 +555,8 @@ microharness/
 │   └── runner.py       # Benchmark orchestrator, scorecard table & incremental JSON report export
 ├── plugins/
 │   └── mcp.py          # Zero-dependency stdlib MCP client (stdio, Streamable HTTP & SSE)
+├── examples/
+│   └── presets/        # Reference & benchmark agent presets (single-agent, hy4-solo, hy4-skilled, ...)
 ├── core/
 │   ├── types.py        # Clean dataclasses (Message, ToolCall, Task, Trajectory, RunResult)
 │   ├── prompts.py      # System prompt templates & prompt assembly

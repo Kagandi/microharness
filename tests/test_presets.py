@@ -685,6 +685,28 @@ Fast dev prompt.
         self.assertIn("glob", reg_all)
         self.assertIn("git_read", reg_all)
 
+    def test_repo_example_presets_load_cleanly(self):
+        examples_dir = Path(__file__).resolve().parent.parent / "examples" / "presets"
+        expected = {
+            "hy4-skilled": (set(), {"adversarial-tests", "self-review", "spec-contract"}),
+            "hy4-solo": (set(), set()),
+            "main-explore": ({"explore"}, set()),
+            "main-reviewer": ({"reviewer"}, set()),
+            "plan-explore-workers": ({"explore", "worker"}, set()),
+            "single-agent": (set(), set()),
+        }
+        actual_dirs = {p.name for p in examples_dir.iterdir() if p.is_dir()}
+        self.assertEqual(actual_dirs, set(expected.keys()))
+
+        for preset_id, (expected_subagents, expected_skills) in expected.items():
+            preset = load_preset(examples_dir / preset_id, scope="path")
+            self.assertEqual(preset.id, preset_id)
+            self.assertFalse(preset.include_builtin_subagents)
+            subagents = set(discover_preset_subagents(preset).keys())
+            skills = set(discover_preset_skills(preset).keys())
+            self.assertEqual(subagents, expected_subagents)
+            self.assertEqual(skills, expected_skills)
+
 
 if __name__ == "__main__":
     unittest.main()
