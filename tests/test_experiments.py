@@ -9,6 +9,8 @@ from unittest.mock import MagicMock
 
 import main
 from benchmarks.experiments import (
+    BENCHMARK_RESULTS_END,
+    BENCHMARK_RESULTS_START,
     DEFAULT_RUNS_CSV,
     DEFAULT_TASKS_CSV,
     RUN_COLUMNS,
@@ -19,7 +21,11 @@ from benchmarks.experiments import (
     collect_agent_metadata,
     collect_subagents_summary,
     derive_run_id,
+    format_experiments_markdown,
     load_experiment_runs,
+    load_experiment_tasks,
+    select_experiment_runs,
+    update_markdown_results_block,
 )
 from benchmarks.mini_swe import create_rate_limiter_task
 from benchmarks.runner import BenchmarkReport, TaskReport, run_benchmark_suite
@@ -458,6 +464,191 @@ class TestExperimentTracking(unittest.TestCase):
         self.assertIn("cli-exp", out)
         self.assertIn("deepseek-flash", out)
         self.assertIn("0/1", out)
+
+    def test_export_experiments_markdown_and_cli_write(self):
+        global_dir = self.tmp_dir / "global"
+        tracker = CsvExperimentTracker(global_dir)
+        tracker.auto_collect_agent_metadata = False
+
+        report_a = BenchmarkReport(
+            suite_name="DeepSWE-mini",
+            total_tasks=2,
+            passed_tasks=1,
+            pass_rate=50.0,
+            mean_score=0.75,
+            total_duration_s=120.5,
+            total_prompt_tokens=1000,
+            total_completion_tokens=100,
+            total_cached_tokens=900,
+            cache_hit_rate_pct=90.0,
+            config={
+                "timestamp_utc": "2026-11-27T10:00:00Z",
+                "harness_version": "0.1.23",
+                "model": "tencent/hy4-flash",
+                "reasoning_effort": "high",
+                "preset": "hy4-solo",
+            },
+            tasks=[
+                TaskReport(
+                    task_id="task-a",
+                    passed=True,
+                    score=1.0,
+                    total_steps=20,
+                    duration_s=50.0,
+                    finish_reason="completed",
+                    trace_path="/secret/local/trace-a.json",
+                    workspace_path="/secret/local/ws-a",
+                    patch_path="/secret/local/patch-a.diff",
+                ),
+                TaskReport(
+                    task_id="task-b",
+                    passed=False,
+                    score=0.5,
+                    total_steps=40,
+                    duration_s=70.5,
+                    finish_reason="max_steps",
+                    trace_path="/secret/local/trace-b.json",
+                    workspace_path="/secret/local/ws-b",
+                ),
+            ],
+        )
+        report_b = BenchmarkReport(
+            suite_name="DeepSWE-mini",
+            total_tasks=2,
+            passed_tasks=2,
+            pass_rate=100.0,
+            mean_score=1.0,
+            total_duration_s=95.0,
+            total_prompt_tokens=800,
+            total_completion_tokens=80,
+            total_cached_tokens=780,
+            cache_hit_rate_pct=97.5,
+            config={
+                "timestamp_utc": "2026-11-28T10:00:00Z",
+                "harness_version": "0.1.23",
+                "model": "tencent/hy4-flash",
+                "reasoning_effort": "high",
+                "preset": "hy4-skilled",
+            },
+            tasks=[
+                TaskReport(
+                    task_id="task-a",
+                    passed=True,
+                    score=1.0,
+                    total_steps=15,
+                    duration_s=45.0,
+                    finish_reason="completed",
+                    trace_path="/secret/local/trace-a2.json",
+                    workspace_path="/secret/local/ws-a2",
+                ),
+                TaskReport(
+                    task_id="task-b",
+                    passed=True,
+                    score=1.0,
+                    total_steps=25,
+                    duration_s=50.0,
+                    finish_reason="completed",
+                    trace_path="/secret/local/trace-b2.json",
+                    workspace_path="/secret/local/ws-b2",
+                ),
+            ],
+        )
+        report_small = BenchmarkReport(
+            suite_name="DeepSWE-mini",
+            total_tasks=1,
+            passed_tasks=1,
+            pass_rate=100.0,
+            mean_score=1.0,
+            total_duration_s=10.0,
+            config={"timestamp_utc": "2026-11-29T10:00:00Z", "model": "m-small"},
+            tasks=[],
+        )
+
+        tracker.record_run(report_a, output_dir=self.tmp_dir / "runs" / "solo-run")
+        tracker.record_run(report_b, output_dir=self.tmp_dir / "runs" / "skilled-run")
+        tracker.record_run(report_small, output_dir=self.tmp_dir / "runs" / "smoke-run")
+
+        selected = select_experiment_runs(
+            tracker.runs_csv_path,
+            suite="DeepSWE-mini",
+            run_names=["solo-run", "skilled-run"],
+            min_tasks=2,
+        )
+        self.assertEqual([r["run_name"] for r in selected], ["solo-run", "skilled-run"])
+
+        tasks = load_experiment_tasks(
+            tracker.tasks_csv_path,
+            run_ids=[r["run_id"] for r in selected],
+        )
+        rendered = format_experiments_markdown(selected, tasks)
+        expected = "\n".join(
+            [
+                "| Run | Version | Model | Preset | Pass Rate | Mean Score | Steps | Duration | Cache Hit |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+                "| `solo-run` | `0.1.23` | `tencent/hy4-flash` (`high`) | `hy4-solo` | **1/2 (50.00%)** | `0.7500` | `60` | 120.5s | `90.0%` |",
+                "| `skilled-run` | `0.1.23` | `tencent/hy4-flash` (`high`) | `hy4-skilled` | **2/2 (100.00%)** | `1.0000` | `40` | 95.0s | `97.5%` |",
+                "",
+                "### Per-Task Breakdown",
+                "",
+                "| Task | `solo-run` | `skilled-run` |",
+                "| :--- | :--- | :--- |",
+                "| `task-a` | PASS (1.00) | PASS (1.00) |",
+                "| `task-b` | FAIL (0.50) | PASS (1.00) |",
+            ]
+        )
+        self.assertEqual(rendered, expected)
+        self.assertNotIn("/secret/local", rendered)
+
+        doc_file = self.tmp_dir / "benchmarks.md"
+        doc_file.write_text(
+            f"# Benchmarks\n\n{BENCHMARK_RESULTS_START}\nold\n{BENCHMARK_RESULTS_END}\n",
+            encoding="utf-8",
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            main.main(
+                [
+                    "experiments",
+                    "export",
+                    "--global-dir",
+                    str(global_dir),
+                    "--suite",
+                    "DeepSWE-mini",
+                    "--run",
+                    "solo-run",
+                    "--run",
+                    "skilled-run",
+                    "--min-tasks",
+                    "2",
+                    "--write",
+                    str(doc_file),
+                ]
+            )
+        self.assertEqual(
+            doc_file.read_text(encoding="utf-8"),
+            f"# Benchmarks\n\n{BENCHMARK_RESULTS_START}\n{expected}\n{BENCHMARK_RESULTS_END}\n",
+        )
+
+        # Negative cases: unknown run name and missing markdown markers
+        with self.assertRaises(ValueError):
+            select_experiment_runs(tracker.runs_csv_path, run_names=["does-not-exist"])
+        with self.assertRaises(SystemExit) as exc_ctx:
+            main.main(
+                [
+                    "experiments",
+                    "export",
+                    "--global-dir",
+                    str(global_dir),
+                    "--run",
+                    "does-not-exist",
+                ]
+            )
+        self.assertEqual(exc_ctx.exception.code, 1)
+        bad_doc = self.tmp_dir / "no_markers.md"
+        bad_doc.write_text("# No Markers\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            update_markdown_results_block(bad_doc, expected)
+        self.assertEqual(format_experiments_markdown([]), "_No matching experiment runs found._")
 
 
 if __name__ == "__main__":

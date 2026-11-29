@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -723,3 +724,144 @@ def load_experiment_runs(
     if limit is not None and limit >= 0:
         return rows[:limit]
     return rows
+
+
+BENCHMARK_RESULTS_START = "<!-- BENCHMARK_RESULTS:START -->"
+BENCHMARK_RESULTS_END = "<!-- BENCHMARK_RESULTS:END -->"
+
+
+def load_experiment_tasks(
+    csv_path: Path | str,
+    *,
+    run_ids: Sequence[str] | None = None,
+) -> list[dict[str, str]]:
+    """Loads per-task rows from ``experiments_tasks.csv``, optionally filtered by ``run_ids``."""
+    _, rows = _read_csv_rows(Path(csv_path))
+    if run_ids is None:
+        return rows
+    allowed = set(run_ids)
+    return [row for row in rows if row.get("run_id") in allowed]
+
+
+def select_experiment_runs(
+    runs_csv_path: Path | str,
+    *,
+    suite: str | None = None,
+    run_names: Sequence[str] | None = None,
+    min_tasks: int = 1,
+    limit: int | None = None,
+) -> list[dict[str, str]]:
+    """Filters experiment runs for docs export while preserving requested run order."""
+    rows = load_experiment_runs(runs_csv_path)
+    if suite:
+        suite_norm = suite.strip().lower()
+        rows = [r for r in rows if r.get("suite_name", "").strip().lower() == suite_norm]
+    if min_tasks > 1:
+        rows = [r for r in rows if int(r.get("total_tasks") or 0) >= min_tasks]
+
+    if run_names:
+        selected: list[dict[str, str]] = []
+        for target in run_names:
+            match = next(
+                (r for r in rows if r.get("run_name") == target or r.get("run_id") == target),
+                None,
+            )
+            if match is None:
+                raise ValueError(f"Experiment run not found: {target!r}")
+            selected.append(match)
+        rows = selected
+
+    if limit is not None and limit >= 0:
+        return rows[:limit]
+    return rows
+
+
+def _format_duration_compact(raw_duration: str) -> str:
+    if not raw_duration:
+        return "—"
+    seconds = float(raw_duration)
+    if seconds >= 3600:
+        return f"{seconds / 3600:.2f}h ({seconds:.0f}s)"
+    return f"{seconds:.1f}s"
+
+
+def _format_task_cell(task_row: Mapping[str, str] | None) -> str:
+    if task_row is None:
+        return "—"
+    status = "PASS" if task_row.get("passed") == "true" else "FAIL"
+    raw_score = task_row.get("score", "")
+    if raw_score:
+        return f"{status} ({float(raw_score):.2f})"
+    return status
+
+
+def format_experiments_markdown(
+    runs: Sequence[Mapping[str, str]],
+    task_rows: Sequence[Mapping[str, str]] = (),
+    *,
+    include_tasks: bool = True,
+) -> str:
+    """Renders sanitized Markdown summary and optional per-task matrix for selected runs."""
+    if not runs:
+        return "_No matching experiment runs found._"
+
+    lines = [
+        "| Run | Version | Model | Preset | Pass Rate | Mean Score | Steps | Duration | Cache Hit |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+    ]
+    for r in runs:
+        run_label = f"`{r.get('run_name') or r.get('run_id', '')}`"
+        ver = f"`{r['harness_version']}`" if r.get("harness_version") else "pre-`0.1.22`"
+        model = f"`{r['model']}`" if r.get("model") else "—"
+        if r.get("reasoning_effort"):
+            model = f"{model} (`{r['reasoning_effort']}`)"
+        preset = f"`{r['preset']}`" if r.get("preset") else "—"
+        passed = r.get("passed_tasks", "0")
+        total = r.get("total_tasks", "0")
+        pass_pct = r.get("pass_rate", "0.00")
+        pass_cell = f"**{passed}/{total} ({pass_pct}%)**"
+        score = f"`{r['mean_score']}`" if r.get("mean_score") else "—"
+        steps = f"`{r['total_steps']}`" if r.get("total_steps") else "—"
+        duration = _format_duration_compact(r.get("duration_s", ""))
+        cache = f"`{r['cache_hit_rate_pct']}%`" if r.get("cache_hit_rate_pct") else "—"
+        lines.append(
+            f"| {run_label} | {ver} | {model} | {preset} | {pass_cell} | {score} | {steps} | {duration} | {cache} |"
+        )
+
+    run_ids = [r.get("run_id", "") for r in runs]
+    relevant_tasks = [t for t in task_rows if t.get("run_id") in set(run_ids)]
+    if include_tasks and relevant_tasks:
+        by_task: dict[str, dict[str, Mapping[str, str]]] = {}
+        for t in relevant_tasks:
+            by_task.setdefault(t.get("task_id", ""), {})[t.get("run_id", "")] = t
+
+        lines.extend(["", "### Per-Task Breakdown", ""])
+        header_cols = ["Task"] + [f"`{r.get('run_name') or r.get('run_id', '')}`" for r in runs]
+        lines.append("| " + " | ".join(header_cols) + " |")
+        lines.append("| " + " | ".join(":---" for _ in header_cols) + " |")
+        for task_id in sorted(by_task):
+            per_run = by_task[task_id]
+            cells = [f"`{task_id}`"] + [_format_task_cell(per_run.get(rid)) for rid in run_ids]
+            lines.append("| " + " | ".join(cells) + " |")
+
+    return "\n".join(lines)
+
+
+def update_markdown_results_block(
+    markdown_path: Path | str,
+    rendered_block: str,
+    *,
+    start_marker: str = BENCHMARK_RESULTS_START,
+    end_marker: str = BENCHMARK_RESULTS_END,
+) -> None:
+    """Replaces the content between ``start_marker`` and ``end_marker`` in ``markdown_path``."""
+    target = Path(markdown_path)
+    content = target.read_text(encoding="utf-8")
+    start_idx = content.find(start_marker)
+    end_idx = content.find(end_marker)
+    if start_idx == -1 or end_idx == -1 or end_idx < start_idx:
+        raise ValueError(f"Expected markers {start_marker!r} and {end_marker!r} in {target}.")
+    prefix = content[: start_idx + len(start_marker)]
+    suffix = content[end_idx:]
+    updated = f"{prefix}\n{rendered_block.rstrip()}\n{suffix}"
+    target.write_text(updated, encoding="utf-8")

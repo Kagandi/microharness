@@ -397,7 +397,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="microharness: Interactive AI coding agent microframework for existing projects or benchmarks.",
         usage="%(prog)s [instruction] [-d DIR] [--sandbox] [--batch] [--demo {calculator,greeting}] [options]",
-        epilog="Commands: %(prog)s auth {login,list,logout} | %(prog)s experiments {backfill,list}",
+        epilog="Commands: %(prog)s auth {login,list,logout} | %(prog)s experiments {backfill,list,export}",
     )
     _add_run_arguments(parser)
     _add_model_arguments(parser)
@@ -1220,6 +1220,45 @@ def _build_experiments_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_LIST_LIMIT,
         help=f"Maximum number of runs to display (default: {DEFAULT_LIST_LIMIT})",
     )
+    export_parser = subparsers.add_parser(
+        "export",
+        parents=[common],
+        help="Render sanitized Markdown benchmark tables (and optionally update docs/benchmarks.md)",
+    )
+    export_parser.add_argument(
+        "--suite",
+        default=None,
+        help="Filter runs by suite name (e.g. 'DeepSWE-mini', 'Mini-SWE')",
+    )
+    export_parser.add_argument(
+        "--run",
+        dest="runs",
+        action="append",
+        default=None,
+        help="Run name or run_id to include in display order (repeatable)",
+    )
+    export_parser.add_argument(
+        "--min-tasks",
+        type=int,
+        default=1,
+        help="Minimum task count for included runs (default: 1)",
+    )
+    export_parser.add_argument(
+        "--limit",
+        type=int,
+        default=DEFAULT_LIST_LIMIT,
+        help=f"Maximum number of runs to export (default: {DEFAULT_LIST_LIMIT})",
+    )
+    export_parser.add_argument(
+        "--no-tasks",
+        action="store_true",
+        help="Omit the per-task breakdown matrix",
+    )
+    export_parser.add_argument(
+        "--write",
+        default=None,
+        help="Update the BENCHMARK_RESULTS block inside a Markdown file (e.g. docs/benchmarks.md)",
+    )
     return parser
 
 
@@ -1255,7 +1294,15 @@ def _print_experiments_table(rows: list[dict[str, str]], csv_path: Path) -> None
 
 
 def _run_experiments_cli(argv: list[str]) -> int:
-    from benchmarks.experiments import CsvExperimentTracker, backfill_runs, load_experiment_runs
+    from benchmarks.experiments import (
+        CsvExperimentTracker,
+        backfill_runs,
+        format_experiments_markdown,
+        load_experiment_runs,
+        load_experiment_tasks,
+        select_experiment_runs,
+        update_markdown_results_block,
+    )
 
     parser = _build_experiments_arg_parser()
     args = parser.parse_args(argv)
@@ -1282,6 +1329,41 @@ def _run_experiments_cli(argv: list[str]) -> int:
     if args.experiments_command == "list":
         rows = load_experiment_runs(tracker.runs_csv_path, limit=args.limit)
         _print_experiments_table(rows, tracker.runs_csv_path)
+        return 0
+    if args.experiments_command == "export":
+        try:
+            runs = select_experiment_runs(
+                tracker.runs_csv_path,
+                suite=args.suite,
+                run_names=args.runs,
+                min_tasks=args.min_tasks,
+                limit=args.limit,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        task_rows = (
+            []
+            if args.no_tasks or not runs
+            else load_experiment_tasks(
+                tracker.tasks_csv_path,
+                run_ids=[r["run_id"] for r in runs],
+            )
+        )
+        rendered = format_experiments_markdown(
+            runs,
+            task_rows,
+            include_tasks=not args.no_tasks,
+        )
+        if args.write:
+            try:
+                update_markdown_results_block(args.write, rendered)
+            except (OSError, ValueError) as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
+            print(f"Updated {args.write} with {len(runs)} benchmark run(s).")
+        else:
+            print(rendered)
         return 0
 
     parser.print_help()
