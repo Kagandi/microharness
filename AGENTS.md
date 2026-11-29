@@ -7,7 +7,7 @@ Instructions and project conventions for AI agents operating on `microharness`.
 - **Pluggability**: Components must implement minimal protocols (`Model`, `Tool`, `Evaluator`). Never introduce provider-specific subclasses or hardcoded branching.
 - **Declarative Defaults (No Hardcoded Constants)**: Never duplicate or hardcode operational magic numbers (token budgets, timeouts, retry counts, guard thresholds) inline across modules. Define defaults declaratively in JSON (`core/defaults.json`, `core/providers.json`) and load them via `core/defaults.py` / `core/config.py`. Keep `core/config.py` focused strictly on configuration loading, precedence, and normalization.
 - **Testing Standard**: Every feature must include rigorous unit tests in `tests/`. Never write tautological "pass-through" assertions (`assertIn(result, [A, B, C])`). Always use strict equality and test negative failure cases.
-- **Version Bumping & Changelog**: Bump the package version (SemVer patch/minor/major as appropriate) when making user-facing or functional changes, keeping `pyproject.toml`, `microharness/__init__.py`, `core/__init__.py`, `tests/test_package.py`, `CHANGELOG.md`, `docs/changelog.md`, `docs/index.md`, and `uv.lock` (via `uv lock`) in sync. Update `CHANGELOG.md` and `docs/changelog.md` on every PR with user-facing changes.
+- **Changelog & Versioning (Multi-PR Releases)**: Regular feature/fix PRs must **not** bump the package version—only document user-facing or functional changes under `## [Unreleased]` in `CHANGELOG.md` and `docs/changelog.md`. Version bumping (`pyproject.toml`, `microharness/__init__.py`, `core/__init__.py`, `docs/index.md`, `uv.lock`, and promoting `## [Unreleased]` in `CHANGELOG.md` / `docs/changelog.md`) happens when preparing a release via `.github/scripts/release.py` or `.github/workflows/release.yml`.
 - **Verification**: Run `uv run pytest`, `uv run ruff check .`, `uv run ruff format --check .` (or `uv run pre-commit run --all-files`), and `uv run ty check` before concluding any changes.
 
 ## CI & Quality Automation
@@ -40,11 +40,13 @@ Instructions and project conventions for AI agents operating on `microharness`.
     - **Workflow name**: `publish.yml`
     - **Environment name**: `pypi`
   - **Release Rules**:
-    - Releases are **explicit and manual**: never auto-publish on branch pushes or PR merges.
-    - Before cutting a release (`vX.Y.Z`), ensure `main` is green (`CI` and `Docs` workflows passing) and all version files (`pyproject.toml`, `microharness/__init__.py`, `core/__init__.py`, `tests/test_package.py`, `CHANGELOG.md`, `docs/changelog.md`, `docs/index.md`, `uv.lock`) match `X.Y.Z`.
-    - `publish.yml` verifies `github.event.release.tag_name == "v<version>"` and runs `ruff`, `ty`, `pytest`, and `uv build` before publishing.
+    - Regular PRs accumulate under `## [Unreleased]`; normal merges to `main` never publish to PyPI.
+    - **Prepare Release (`.github/workflows/release.yml`)**: Run `workflow_dispatch` (`patch` | `minor` | `major` | explicit `version`) to promote `## [Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD`, sync `pyproject.toml`, `microharness/__init__.py`, `core/__init__.py`, `docs/index.md`, `CHANGELOG.md`, `docs/changelog.md`, and `uv.lock`, verify CI checks, and open a `release`-labeled PR targeting `main`. (Set optional `RELEASE_TOKEN` secret if branch protection requires PR workflows to auto-trigger on bot-created PRs.)
+    - **Apply Release (`.github/workflows/publish.yml`)**: Merging a `release`-labeled PR into `main` runs lint/type/test/build, creates tag `vX.Y.Z` + GitHub Release `vX.Y.Z` from `CHANGELOG.md`, and publishes to PyPI via Trusted Publishing (OIDC).
+    - `publish.yml` also validates `github.event.release.tag_name == "v<version>"` when triggered by a manual GitHub Release and supports `workflow_dispatch` with `dry_run: true` by default.
     - For an extra approval gate, configure **Required reviewers** on the `pypi` GitHub environment in repository Settings.
   - **Release Triggers**:
+    - Merging a `release`-labeled Release PR prepared by `.github/workflows/release.yml` (creates tag, GitHub Release, and publishes to PyPI).
     - Publishing a GitHub Release matching `vX.Y.Z` (e.g. `gh release create v0.2.0 --generate-notes`).
     - Manual trigger via GitHub Actions `workflow_dispatch` (defaults to `dry_run: true`; uncheck `dry_run` to publish to PyPI).
   - The pipeline automatically runs lint, formatting, static type checks (`ty`), and `pytest` before building and publishing.

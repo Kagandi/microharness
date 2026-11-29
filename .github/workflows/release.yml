@@ -1,0 +1,164 @@
+name: Prepare Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "SemVer bump type (ignored if explicit version is provided)"
+        type: choice
+        required: true
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+      version:
+        description: "Optional explicit X.Y.Z version (overrides bump)"
+        type: string
+        required: false
+        default: ""
+      allow_empty_unreleased:
+        description: "Allow cutting a release from commit history if ## [Unreleased] is empty"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: prepare-release
+  cancel-in-progress: false
+
+jobs:
+  prepare-release:
+    name: Prepare release PR
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.11
+
+      - name: Compute next release version and commit summary
+        id: meta
+        env:
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          target="${INPUT_VERSION:-$INPUT_BUMP}"
+          version="$(uv run python .github/scripts/release.py next-version --target "$target")"
+          if git rev-parse "refs/tags/v${version}" >/dev/null 2>&1; then
+            echo "Error: tag v${version} already exists." >&2
+            exit 1
+          fi
+
+          prev_tag="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+          if [[ -n "$prev_tag" ]]; then
+            git log "${prev_tag}..HEAD" --pretty=format:"- %s (%h)" > /tmp/commits.txt
+          else
+            git log -n 30 --pretty=format:"- %s (%h)" > /tmp/commits.txt
+          fi
+
+          if [[ -s /tmp/commits.txt ]]; then
+            {
+              echo "### Changed"
+              cat /tmp/commits.txt
+            } > /tmp/fallback-notes.md
+          else
+            echo "### Changed" > /tmp/fallback-notes.md
+            echo "- Release \`v${version}\`." >> /tmp/fallback-notes.md
+          fi
+
+          {
+            echo "target=$target"
+            echo "version=$version"
+            echo "prev_tag=$prev_tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Update version files, changelogs, and lockfile
+        env:
+          TARGET: ${{ steps.meta.outputs.target }}
+          ALLOW_EMPTY: ${{ inputs.allow_empty_unreleased }}
+        run: |
+          args=(prepare --target "$TARGET" --uv-lock)
+          if [[ "$ALLOW_EMPTY" == "true" ]]; then
+            args+=(--allow-empty-unreleased --fallback-notes "$(cat /tmp/fallback-notes.md)")
+          fi
+          uv run python .github/scripts/release.py "${args[@]}"
+
+      - name: Verify lint, format, types, and tests
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+          uv run ty check
+          uv run pytest
+
+      - name: Extract release notes
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          uv run python .github/scripts/release.py extract-notes \
+            --version "$VERSION" \
+            --output /tmp/release-notes.md
+
+      - name: Commit and push release branch
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          branch="release/v${VERSION}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add pyproject.toml microharness/__init__.py core/__init__.py docs/index.md CHANGELOG.md docs/changelog.md uv.lock
+          git commit -m "chore(release): v${VERSION}"
+          git push --force origin "$branch"
+
+      - name: Open or update Release PR
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PREV_TAG: ${{ steps.meta.outputs.prev_tag }}
+        run: |
+          branch="release/v${VERSION}"
+          title="chore(release): v${VERSION}"
+          gh label create release \
+            --color 0e8a16 \
+            --description "Release PR: merging tags, creates GitHub Release, and publishes to PyPI" \
+            --force >/dev/null 2>&1 || true
+
+          {
+            echo "## Release \`v${VERSION}\`"
+            echo ""
+            echo "Merging this PR into \`main\` will automatically:"
+            echo "- Create git tag \`v${VERSION}\` and GitHub Release \`v${VERSION}\`"
+            echo "- Build and publish \`microharness==${VERSION}\` to PyPI via Trusted Publishing"
+            echo ""
+            echo "### Release Notes"
+            echo ""
+            cat /tmp/release-notes.md
+            echo ""
+            echo "### Commits Since ${PREV_TAG:-repository start}"
+            echo ""
+            if [[ -s /tmp/commits.txt ]]; then
+              cat /tmp/commits.txt
+            else
+              echo "- _(no new commits)_"
+            fi
+          } > /tmp/pr-body.md
+
+          existing_pr="$(gh pr list --state open --head "$branch" --base main --json number --jq '.[0].number // empty')"
+          if [[ -n "$existing_pr" ]]; then
+            gh pr edit "$existing_pr" --title "$title" --body-file /tmp/pr-body.md --add-label release
+          else
+            gh pr create --base main --head "$branch" --title "$title" --body-file /tmp/pr-body.md --label release
+          fi
