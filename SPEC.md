@@ -61,7 +61,10 @@ microharness/
 │   ├── tracer.py               # Telemetry collector & trace exporter
 │   ├── tui.py                  # Full-screen curses TUI
 │   ├── tui_session.py          # TUI turn driver: step rendering & cooperative cancellation
+│   ├── code_mode.py            # Python Code Mode tool & authenticated loopback tool bridge
 │   └── harness.py              # Harness orchestrator (batch, CLI chat & TUI)
+├── plugins/                    # Bundled first-party ToolProvider plugins (optional/swappable)
+│   └── mcp.py                  # Zero-dependency stdlib MCP client (stdio, Streamable HTTP & SSE)
 └── tests/
     ├── test_benchmarks.py      # Mini-SWE baseline failure, anti-cheating & reference tests
     ├── test_environment.py     # Path sandboxing, traversal rejection & bash timeout tests
@@ -482,3 +485,28 @@ Deliberately unimplemented or bounded behaviour, recorded so it is not mistaken 
 * **Bounded session discovery**: `find_recent_sessions` parses each candidate `trace.json` in full, so the second (correctness) pass over a large `runs_dir` is proportional to the number of session directories. Bounding it trades away the workspace-affinity guarantee; the two-pass structure keeps the common case cheap. A future session index (e.g. a small sidecar `meta.json`) would remove the trade-off entirely.
 * **Unserializable step payloads**: Steps containing circular references or non-primitive dict keys are replaced by a placeholder, preserving the step index but not that step's message content. See §3.8.
 * **Bedrock via the OpenAI shim**: the `bedrock` provider (§3.5) talks to Bedrock's OpenAI-compatible endpoint, not the native Converse API. Consequences: the profile declares `cache_strategy: "openai_breakpoint"` and `reasoning_format: "explicit_none"` (reasoning stated off, since the shim rejects tools alongside an unset effort) (with `cache_ttl` on, the first system text part carries an explicit `prompt_cache_breakpoint`; sub-1024-token prefixes are a server-side no-op; stale user copies keep `"none"` and simply skip breakpoints); only models whose card lists Chat Completions are served (Claude/Nova IDs return `model_not_found`), so the registry default is `us.openai.gpt-5.6-sol`; GCP service-account JWT auth (RS256) is out of stdlib scope.
+
+### 5.4 MCP Support & Python Code Mode (Implemented)
+**Goal**: Support Model Context Protocol (MCP) servers and programmatic multi-tool batching with zero external runtime dependencies, zero overhead when unconfigured, and no prompt/schema bloat at scale.
+
+**Architecture** (synthesizing DSH’s plugin boundary, Pi’s deferred-tool hygiene, and Claude Code / Codemode’s programmatic orchestration):
+1. **Plugin vs. Core Split (DSH-style)**:
+   * `core/` remains strictly MCP-agnostic and exposes generic extension primitives:
+     * `ToolProvider` protocol (`startup(env)`, `get_tools()`, `prompt_summary()`, `teardown()`) in `core/protocols.py`, wired into `Harness` startup/teardown (`finally:` blocks alongside `env.teardown()`).
+     * `deferred` tool registration in `ToolRegistry`: deferred tools are excluded from `to_openai_schemas()` and `to_system_prompt_snippet()` while remaining dispatchable through `PRE_TOOL`/`POST_TOOL` hooks, `confirm_action`, and `format_tool_output` spillover.
+   * MCP ships in the bundled first-party plugin package (`plugins/mcp.py`, included in the wheel alongside `core`, `benchmarks`, and `microharness` in `pyproject.toml`).
+   * Dependency direction is one-way (`plugins/` imports `core/` protocols; `core/` never hard-imports `plugins/`). `Harness` lazy-loads `plugins.mcp` only when `mcp_servers` is configured and `enable_mcp` is true. Headless embeds (`AgentLoop` directly or `enable_mcp=False`) load zero MCP code, and users can swap in custom `ToolProvider` implementations via `Harness(tool_providers=[...])`.
+2. **Bundled Pure-Stdlib Transport (`plugins/mcp.py`)**:
+   * **Stdio**: JSON-RPC 2.0 over `subprocess.Popen` (newline-delimited JSON, stderr captured to run logs, `SIGTERM` → `SIGKILL` shutdown on `teardown()`).
+   * **Streamable HTTP & Legacy HTTP+SSE**: `urllib.request` JSON-RPC POST with `Mcp-Session-Id` tracking, streaming SSE response parsing, `env:VAR` header resolution, plus `GET /sse` + `POST /message` SSE transport support.
+   * **Fail-open startup**: Unhealthy servers warn and are skipped by default (`"required": true` per server opts into fail-fast).
+   * **v1 Non-Goals**: Tools only (Resources, Prompts, Roots, Sampling/Elicitation deferred); no OAuth 2.1 browser flow in core (Bearer/static/`env:VAR` headers only).
+3. **Configuration & Security Boundaries**:
+   * Cascading `mcp_servers`, `enable_mcp`, and `mcp_mode` (`"progressive"` default, `"direct"`, `"code_mode"`) across `~/.microharness/config.json`, `.microharness/config.json`, `AgentPreset` `config.json`, CLI flags (`--no-mcp`, `--mcp-mode`), and `Harness(...)` kwargs.
+   * **Non-global config gating**: Project/path-scoped MCP servers require `trust_project_tools=True` for both `stdio` and `http`/`sse` transports.
+   * **Network gating**: Remote HTTP/SSE servers respect `allow_network_tools`.
+   * **Permissions & read-only subagents**: Honors MCP `annotations.readOnlyHint`; prompts via `env.confirm_action` in `ask` mode and blocks mutating/unannotated calls in `read-only` mode and read-only subagents. Built-in `explore`/`reviewer` stay on their local allowlist; `worker` inherits MCP tools.
+   * **Docker independence**: MCP requires no Docker dependency. When `--sandbox` or `--docker` is active, host `stdio` servers (and in Docker, host HTTP/SSE servers and `code_mode`) stay isolated unless explicitly allowed.
+4. **Exposure Modes (Phase 1 & Phase 2)**:
+   * **Phase 1 — Progressive Disclosure + Direct**: Compact 1-line-per-server index in the system prompt, `mcp_search` + `mcp_call` (`"progressive"` default), plus `"direct"` mode (`mcp__<server>__<tool>`).
+   * **Phase 2 — Python Code Mode (`core/code_mode.py`)**: `CodeModeToolProvider` exposes `code_mode` backed by an authenticated loopback HTTP bridge (`127.0.0.1`, per-run `secrets.token_urlsafe` bearer token) so models run Python scripts calling `tools.call(...)` or `mcp.search(...)`/`mcp.call(...)` in batches through `ToolRegistry` without JS/Wasm dependencies. When `mcp_mode="code_mode"`, `mcp_call` is registered as `deferred` while `mcp_search` + `code_mode` stay active.

@@ -112,6 +112,39 @@ class TestCapabilityProtocols(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertIsInstance(ToolCall(id="1", name="bash", arguments={}), ToolCall)
 
+    def test_tool_provider_protocol_detection(self):
+        from core.protocols import ToolProvider
+
+        class ValidProvider:
+            name = "valid"
+
+            def startup(self, env):
+                return None
+
+            def get_tools(self):
+                return []
+
+            def prompt_summary(self):
+                return ""
+
+            def teardown(self):
+                return None
+
+        class MissingTeardown:
+            name = "broken"
+
+            def startup(self, env):
+                return None
+
+            def get_tools(self):
+                return []
+
+            def prompt_summary(self):
+                return ""
+
+        self.assertIsInstance(ValidProvider(), ToolProvider)
+        self.assertNotIsInstance(MissingTeardown(), ToolProvider)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3955,6 +3955,113 @@ class TestSandboxedProjectDiscovery(unittest.TestCase):
             self.assertNotIn(omitted, main_tools)
         self.assertEqual(set(reviewer_tools), {"read_file", "grep", "glob", "git_read"})
 
+    def test_harness_tool_provider_lifecycle_and_lazy_mcp_skip(self):
+        """Invariant: ToolProvider starts/tears down cleanly even on errors, and plugins.mcp stays unimported when unconfigured."""
+        import sys
+
+        events: list[str] = []
+
+        class CustomTool:
+            name = "prov_tool"
+            description = "From provider"
+            parameters = {"type": "object", "properties": {}}
+
+            def execute(self):
+                return 0, "from_provider"
+
+        class CustomProvider:
+            name = "custom"
+
+            def startup(self, env):
+                events.append("startup")
+
+            def get_tools(self):
+                return [CustomTool()]
+
+            def prompt_summary(self):
+                return "Custom Provider Summary"
+
+            def teardown(self):
+                events.append("teardown")
+
+        empty_global = self.runs_dir.parent / "global_prov"
+        sys.modules.pop("plugins.mcp", None)
+        harness = Harness(
+            model=MockModel(
+                [
+                    ("Use provider", [ToolCall(id="p1", name="prov_tool", arguments={})]),
+                    ("Done", []),
+                ]
+            ),
+            global_dir=empty_global,
+            runs_dir=self.runs_dir,
+            auto_discover_tools=False,
+            tool_providers=[CustomProvider()],
+            verbose=False,
+        )
+        result = harness.run(Task(id="prov_run", instruction="Use custom provider", max_steps=3))
+        self.assertTrue(result.passed)
+        self.assertEqual(events, ["startup", "teardown"])
+        self.assertNotIn("plugins.mcp", sys.modules)
+
+        trace_data = json.loads(Path(result.trace_path).read_text(encoding="utf-8"))
+        self.assertIn(
+            "Custom Provider Summary", trace_data["steps"][0]["prompt_messages"][0]["content"]
+        )
+        self.assertEqual(trace_data["steps"][0]["tool_results"][0]["output"], "from_provider")
+
+        # Teardown runs even when model.generate errors out during a run
+        events.clear()
+
+        class FailingModel:
+            def generate(self, messages, tools):
+                raise RuntimeError("boom")
+
+        failing_harness = Harness(
+            model=FailingModel(),
+            global_dir=empty_global,
+            runs_dir=self.runs_dir,
+            auto_discover_tools=False,
+            tool_providers=[CustomProvider()],
+            max_step_retries=0,
+            step_retry_delay=0.0,
+            verbose=False,
+        )
+        fail_result = failing_harness.run(Task(id="prov_fail", instruction="Fail", max_steps=2))
+        self.assertFalse(fail_result.passed)
+        self.assertEqual(fail_result.finish_reason, "error")
+        self.assertEqual(events, ["startup", "teardown"])
+
+        # Teardown also cleans up already-started providers if a later provider fails startup
+        events.clear()
+
+        class BrokenStartupProvider:
+            name = "broken"
+
+            def startup(self, env):
+                raise RuntimeError("startup boom")
+
+            def get_tools(self):
+                return []
+
+            def prompt_summary(self):
+                return ""
+
+            def teardown(self):
+                events.append("broken_teardown")
+
+        broken_harness = Harness(
+            model=MockModel([]),
+            global_dir=empty_global,
+            runs_dir=self.runs_dir,
+            auto_discover_tools=False,
+            tool_providers=[CustomProvider(), BrokenStartupProvider()],
+            verbose=False,
+        )
+        with self.assertRaises(RuntimeError):
+            broken_harness.run(Task(id="prov_startup_fail", instruction="Fail", max_steps=2))
+        self.assertEqual(events, ["startup", "teardown"])
+
 
 if __name__ == "__main__":
     unittest.main()

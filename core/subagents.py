@@ -68,7 +68,7 @@ TOOL_NAME_ALIASES: dict[str, str] = {
     "edit": "edit_file",
 }
 
-BLOCKED_CHILD_TOOLS: frozenset[str] = frozenset({"subagent", "finish"})
+BLOCKED_CHILD_TOOLS: frozenset[str] = frozenset({"subagent", "finish", "code_mode"})
 
 INHERIT_VALUES: frozenset[str] = frozenset({"", "inherit", "default", "parent"})
 
@@ -836,7 +836,9 @@ class SubagentTool:
             if tool_name == "bash":
                 return True
             tool = registered.get(tool_name)
-            if tool is not None and getattr(tool, "modifies_files", False):
+            if tool is not None and (
+                getattr(tool, "modifies_files", False) or getattr(tool, "may_mutate", False)
+            ):
                 return True
         return False
 
@@ -852,7 +854,8 @@ class SubagentTool:
             return WriteFileTool(child_env)
         if isinstance(tool, EditFileTool):
             return EditFileTool(child_env)
-        if getattr(tool, "env", None) is self.env:
+        tool_env = getattr(tool, "env", self)
+        if tool_env is self.env or tool_env is None:
             cloned = copy.copy(tool)
             setattr(cloned, "env", child_env)
             return cloned
@@ -866,6 +869,10 @@ class SubagentTool:
         )
         for name, tool in self.parent_registry.registered_tools().items():
             if name in BLOCKED_CHILD_TOOLS:
+                continue
+            if self.parent_registry.is_deferred(name) and (
+                spec.tools is None or name not in spec.tools
+            ):
                 continue
             if spec.read_only and getattr(tool, "modifies_files", False):
                 continue

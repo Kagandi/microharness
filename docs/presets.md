@@ -62,6 +62,7 @@ harness = Harness(
 | `reasoning_effort` (`effort`, `thinking`, `reasoning`) | string | `low`, `medium`, `high`, `xhigh`, `max`, numeric token budget, or `off` |
 | `cache_ttl` | string | `5m`, `1h`, or `off` |
 | `permission_mode` | string | `auto`, `ask`, or `read-only` |
+| `enable_mcp`, `mcp_mode` | bool / string | Enable MCP (`true`) or set exposure mode (`progressive`, `direct`, `code_mode`) |
 | `tools` | list / CSV | Tool allow-list (`read`/`write`/`edit` aliases supported; `[]` disables all tools; `*`/`all` or omitted allows all) |
 | `disable_default_tools` | bool | Skip registering built-in coding tools (`bash`, `read_file`, etc.) |
 | `auto_discover_tools`, `allow_network_tools` | bool | Control plugin auto-discovery and network tool filtering |
@@ -116,4 +117,4 @@ Notes from benchmark runs:
 
 - **Config precedence (lowest to highest):** Built-in defaults → Global `~/.microharness/config.json` → Preset (`config.json`, then `agent.md` frontmatter) → Project `.microharness/config.json` (unless `inherit_project: false` / `isolated: true`) → Explicit CLI flags / `Harness(...)` kwargs.
 - **Resource precedence:** Global → Preset → Project (later layers shadow earlier ones with the same ID).
-- **Trust boundary (`tools/` & command hooks):** Presets discovered in `<global_dir>/presets/` are trusted automatically. Presets loaded from a repository (`.microharness/presets/`) or an explicit path (`--preset ./dir`) have their `tools/*.py` plugins and command hooks skipped unless `--trust-project-tools` (or `"trust_project_tools": true` in `~/.microharness/config.json`) is set.
+- **Trust boundary (`tools/`, `mcp_servers`, & command hooks):** Presets discovered in `<global_dir>/presets/` are trusted automatically. Presets loaded from a repository (`.microharness/presets/`) or an explicit path (`--preset ./dir`) have their `tools/*.py` plugins, `mcp_servers` entries, and command hooks skipped unless `--trust-project-tools` (or `"trust_project_tools": true` in `~/.microharness/config.json`) is set.

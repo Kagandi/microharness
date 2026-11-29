@@ -60,6 +60,7 @@ from core.presets import (
     resolve_preset,
 )
 from core.prompts import DEFAULT_SYSTEM_PROMPT, build_system_prompt, load_agents_instructions
+from core.protocols import ToolProvider
 from core.providers import (
     ModelRequest,
     build_model_from_spec,
@@ -177,6 +178,10 @@ class Harness:
         include_inspection_tools: bool | None = None,
         permission_mode: str | None = None,
         checkpoints: bool | None = None,
+        tool_providers: Sequence[ToolProvider] | None = None,
+        enable_mcp: bool | None = None,
+        mcp_mode: str | None = None,
+        mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
         confirm_handler: Callable[[str, str], bool] | None = None,
         docker_memory: str | None = None,
         docker_cpus: float | None = None,
@@ -245,6 +250,9 @@ class Harness:
             include_inspection_tools=include_inspection_tools,
             permission_mode=permission_mode,
             checkpoints=checkpoints,
+            enable_mcp=enable_mcp,
+            mcp_mode=mcp_mode,
+            mcp_servers=mcp_servers,
             docker_memory=docker_memory,
             docker_cpus=docker_cpus,
             docker_pids_limit=docker_pids_limit,
@@ -281,6 +289,10 @@ class Harness:
         self.include_inspection_tools = cfg.include_inspection_tools
         self.permission_mode = cfg.permission_mode
         self.checkpoints_enabled = cfg.checkpoints
+        self.enable_mcp = cfg.enable_mcp
+        self.mcp_mode = cfg.mcp_mode
+        self.mcp_servers = cfg.mcp_servers
+        self.explicit_tool_providers = list(tool_providers or [])
         self.confirm_handler = confirm_handler
         self.docker_memory = cfg.docker_memory
         self.docker_cpus = cfg.docker_cpus
@@ -326,6 +338,7 @@ class Harness:
         )
         self.active_loop: AgentLoop | None = None
         self.active_env: Environment | None = None
+        self._active_tool_providers: list[ToolProvider] = []
         self._initial_git_head: str | None = None
         self.checkpoint_manager: CheckpointManager | None = None
 
@@ -794,6 +807,72 @@ class Harness:
                 by_name[tool.name] = tool
         return list(by_name.values())
 
+    def _build_tool_providers(
+        self,
+        *,
+        allow_network_tools: bool,
+        sandboxed: bool,
+        docker: bool = False,
+        registry_getter: Callable[[], ToolRegistry | None] | None = None,
+    ) -> list[ToolProvider]:
+        providers: list[ToolProvider] = list(self.explicit_tool_providers)
+        preset_allows_mcp = True
+        preset_allows_code_mode = True
+        if self.preset is not None and self.preset.tools is not None:
+            preset_allows_mcp = any(
+                name in ("mcp_search", "mcp_call", "code_mode") or name.startswith("mcp__")
+                for name in self.preset.tools
+            )
+            preset_allows_code_mode = "code_mode" in self.preset.tools
+        can_enable_code_mode = (
+            not docker and preset_allows_code_mode and registry_getter is not None
+        )
+        effective_mcp_mode = (
+            "progressive"
+            if self.mcp_mode == "code_mode" and not can_enable_code_mode
+            else self.mcp_mode
+        )
+        if (
+            self.enable_mcp
+            and self.mcp_servers
+            and preset_allows_mcp
+            and not any(getattr(p, "name", "") == "mcp" for p in providers)
+        ):
+            try:
+                from plugins.mcp import create_mcp_provider
+            except ImportError:
+                create_mcp_provider = None
+            if create_mcp_provider is not None:
+                providers.append(
+                    create_mcp_provider(
+                        servers=self.mcp_servers,
+                        mode=effective_mcp_mode,
+                        trust_project_tools=self.trust_project_tools,
+                        allow_network_tools=allow_network_tools,
+                        sandboxed=sandboxed,
+                        docker=docker,
+                    )
+                )
+        wants_code_mode = self.mcp_mode == "code_mode"
+        if (
+            wants_code_mode
+            and can_enable_code_mode
+            and not any(getattr(p, "name", "") == "code_mode" for p in providers)
+        ):
+            from core.code_mode import CodeModeToolProvider
+
+            providers.append(CodeModeToolProvider(registry_getter))
+        return providers
+
+    def _teardown_tool_providers(self) -> None:
+        providers = list(self._active_tool_providers)
+        self._active_tool_providers = []
+        for provider in reversed(providers):
+            try:
+                provider.teardown()
+            except Exception:
+                pass
+
     def _init_tools(
         self,
         env: Environment,
@@ -804,6 +883,7 @@ class Harness:
         sandboxed: bool | None = None,
         agents_instructions: str | None = None,
         skills_index: str | None = None,
+        tool_providers: Sequence[ToolProvider] = (),
     ) -> ToolRegistry:
         registry = ToolRegistry(
             env=env,
@@ -910,11 +990,18 @@ class Harness:
             if preset_subagents:
                 registry.register(_make_subagent_tool(preset_subagents))
 
-        # 4. Preset tool allow-list (keep 'finish' intact when required)
+        # 4. Lifecycle-managed ToolProviders (e.g., bundled plugins/mcp.py or custom providers)
+        for provider in tool_providers:
+            for t in provider.get_tools():
+                if not effective_allow_network and is_network_tool(t):
+                    continue
+                registry.register(t)
+
+        # 5. Preset tool allow-list (keep 'finish' intact when required)
         if self.preset is not None and self.preset.tools is not None:
             registry.filter_names(self.preset.tools)
 
-        # 5. Explicit completion tool for autonomous runs unless already supplied
+        # 6. Explicit completion tool for autonomous runs unless already supplied
         if require_finish_tool and "finish" not in registry:
             registry.register(FinishTool())
 
@@ -930,6 +1017,7 @@ class Harness:
         require_finish_tool: bool = False,
         agents_instructions: str | None = None,
         skills_index: str | None = None,
+        provider_summaries: Sequence[str] = (),
     ) -> str:
         """Assembles the system prompt from tools, steering, skills, and subagents."""
         config_ws = self._config_workspace(workspace)
@@ -958,6 +1046,7 @@ class Harness:
             agents_instructions=effective_agents,
             skills_index=effective_skills,
             subagents_index=subagents_index,
+            provider_summaries=provider_summaries,
             require_finish_tool=require_finish_tool,
         )
 
@@ -1024,39 +1113,69 @@ class Harness:
             extra_allowed_reads=skill_read_paths,
         )
         self.active_env = env
-        self._initial_git_head = env.get_git_head()
-        agents_instructions = self._load_agents_instructions(config_ws)
-        skills = (
-            preloaded_skills
-            if preloaded_skills is not None
-            else self._discover_skills(skills_ws, path_base=workspace)
-        )
-        skills_index = render_skills_index(skills)
-        if (not use_sandbox) and self.checkpoints_enabled:
-            self.checkpoint_manager = CheckpointManager(
-                workspace_dir=workspace,
-                storage_dir=run_dir / "checkpoints",
-            )
-        else:
-            self.checkpoint_manager = None
-        tool_registry = self._init_tools(
-            env,
-            require_finish_tool=require_finish_tool,
+        self._teardown_tool_providers()
+        active_docker = self.docker or bool(docker_image)
+        registry_holder: list[ToolRegistry] = []
+        active_providers = self._build_tool_providers(
             allow_network_tools=effective_allow_network,
-            bash_timeout=bash_timeout,
-            sandboxed=use_sandbox,
-            agents_instructions=agents_instructions,
-            skills_index=skills_index,
+            sandboxed=use_sandbox or active_docker,
+            docker=active_docker,
+            registry_getter=lambda: registry_holder[0] if registry_holder else None,
         )
-        active_system_prompt = self._build_system_prompt(
-            workspace,
-            system_prompt,
-            tool_registry,
-            use_sandbox,
-            require_finish_tool=require_finish_tool,
-            agents_instructions=agents_instructions,
-            skills_index=skills_index,
-        )
+        started_providers: list[ToolProvider] = []
+        try:
+            for provider in active_providers:
+                provider.startup(env)
+                started_providers.append(provider)
+            self._active_tool_providers = started_providers
+            self._initial_git_head = env.get_git_head()
+            agents_instructions = self._load_agents_instructions(config_ws)
+            skills = (
+                preloaded_skills
+                if preloaded_skills is not None
+                else self._discover_skills(skills_ws, path_base=workspace)
+            )
+            skills_index = render_skills_index(skills)
+            if (not use_sandbox) and self.checkpoints_enabled:
+                self.checkpoint_manager = CheckpointManager(
+                    workspace_dir=workspace,
+                    storage_dir=run_dir / "checkpoints",
+                )
+            else:
+                self.checkpoint_manager = None
+            tool_registry = self._init_tools(
+                env,
+                require_finish_tool=require_finish_tool,
+                allow_network_tools=effective_allow_network,
+                bash_timeout=bash_timeout,
+                sandboxed=use_sandbox,
+                agents_instructions=agents_instructions,
+                skills_index=skills_index,
+                tool_providers=started_providers,
+            )
+            registry_holder.append(tool_registry)
+            provider_summaries = [
+                summary.strip()
+                for provider in started_providers
+                if any(getattr(t, "name", "") in tool_registry for t in provider.get_tools())
+                and (summary := provider.prompt_summary())
+                and summary.strip()
+            ]
+            active_system_prompt = self._build_system_prompt(
+                workspace,
+                system_prompt,
+                tool_registry,
+                use_sandbox,
+                require_finish_tool=require_finish_tool,
+                agents_instructions=agents_instructions,
+                skills_index=skills_index,
+                provider_summaries=provider_summaries,
+            )
+        except Exception:
+            self._active_tool_providers = started_providers
+            self._teardown_tool_providers()
+            env.teardown()
+            raise
 
         # A batch instruction may itself be a custom command, e.g. "/review src/auth.py".
         effective_instruction = initial_instruction
@@ -1166,24 +1285,24 @@ class Harness:
             bash_timeout=effective_bash_timeout,
         )
 
-        if self.verbose:
-            print(f"\n🚀 Starting Harness for Task: {task.id}")
-            print(f"📁 Workspace: {env.workspace_dir}")
-            if active_docker:
-                net_label = f", network: {effective_network}" if effective_network else ""
-                print(f"🐳 Docker Sandbox: ACTIVE ({active_image}{net_label})")
-            if not effective_allow_network:
-                print("🔒 Network tools: DISABLED")
-            print(f"📝 Instruction: {task.instruction.strip()}\n")
-
-        task_deadline = (run_start + task.timeout_seconds) if task.timeout_seconds else None
-        if isinstance(self.model, DeadlineAwareModel):
-            self.model.set_deadline(task_deadline)
-
-        if self.checkpoint_manager is not None:
-            self.checkpoint_manager.create(label=task.id)
-
         try:
+            if self.verbose:
+                print(f"\n🚀 Starting Harness for Task: {task.id}")
+                print(f"📁 Workspace: {env.workspace_dir}")
+                if active_docker:
+                    net_label = f", network: {effective_network}" if effective_network else ""
+                    print(f"🐳 Docker Sandbox: ACTIVE ({active_image}{net_label})")
+                if not effective_allow_network:
+                    print("🔒 Network tools: DISABLED")
+                print(f"📝 Instruction: {task.instruction.strip()}\n")
+
+            task_deadline = (run_start + task.timeout_seconds) if task.timeout_seconds else None
+            if isinstance(self.model, DeadlineAwareModel):
+                self.model.set_deadline(task_deadline)
+
+            if self.checkpoint_manager is not None:
+                self.checkpoint_manager.create(label=task.id)
+
             is_finished, finish_reason, _ = self._execute_steps(
                 loop=loop,
                 tracer=tracer,
@@ -1247,6 +1366,7 @@ class Harness:
                 self.model.set_deadline(None)
             if self.checkpoint_manager is not None:
                 self.checkpoint_manager.cleanup()
+            self._teardown_tool_providers()
             env.teardown()
 
     def _make_router(
@@ -1345,97 +1465,97 @@ class Harness:
             initial_instruction="",
             initial_files={},
         )
-        tracer.verbose = False
-        tracer.compact = True
-
-        config_ws = self._config_workspace(env.workspace_dir)
-        commands = self._discover_commands(config_ws)
-        skills = self._discover_skills(config_ws, path_base=env.workspace_dir)
-        subagent_tool = tool_registry.get("subagent")
-        subagents = (
-            dict(subagent_tool.subagents)
-            if isinstance(subagent_tool, SubagentTool)
-            else self._discover_subagents(config_ws)
-        )
-        tui_title = f"microharness · {self.preset.name}" if self.preset else "microharness"
-        state = self._build_tui_state(
-            TUIState(title=tui_title), env, commands, skills, subagents=subagents
-        )
-        turns = TurnState(step_index=self._replay_resumed_session(state, memory, resume))
-
-        tui = CursesTUI(state)
-        ui = TuiUI(
-            state,
-            redraw=lambda: tui.request_redraw() if tui.stdscr else None,
-            secret_prompter=tui.request_secret,
-            confirm_prompter=tui.request_confirm,
-        )
         previous_confirm_handler = (
             env.confirm_handler if isinstance(env, GuardedEnvironment) else None
         )
-        if isinstance(env, GuardedEnvironment) and env.confirm_handler is None:
-            env.confirm_handler = ui.confirm_action
-        router = self._make_router(
-            memory,
-            commands,
-            skills,
-            ui,
-            env.workspace_dir,
-            tracer,
-            turns,
-            allow_bare_words=False,
-            subagents=subagents,
-            checkpoints=self.checkpoint_manager,
-        )
-        runner = TuiTurnRunner(
-            model=self.model,
-            loop=loop,
-            memory=memory,
-            tracer=tracer,
-            state=state,
-            tui=tui,
-            cache_stats=self.get_cache_stats,
-            step_index=turns.step_index,
-        )
-        router.ctx.runner = runner
-
-        subagent_tool = tool_registry.get("subagent")
-        if isinstance(subagent_tool, SubagentTool):
-
-            def _on_subagent_step(agent_name: str, step_trace: StepTrace) -> None:
-                tool_calls = step_trace.model_response.get("tool_calls") or []
-                if not tool_calls:
-                    return
-                for call in tool_calls:
-                    summary = _format_action_summary(
-                        call.get("name", ""), call.get("arguments", {}), color=False
-                    )
-                    state.add_action(f"  ↳ [{agent_name}] {summary}")
-                runner.refresh()
-
-            subagent_tool.on_step = _on_subagent_step
-
-        def on_user_submit(user_text: str) -> None:
-            """Handles one submitted line, running a turn when a prompt was queued."""
-            if not user_text.strip():
-                return
-            runner.step_index = turns.step_index
-            pre_memory_len = len(memory.messages)
-            pre_modified = frozenset(memory.modified_files)
-            if router.dispatch(user_text) == TURN:
-                if self.checkpoint_manager is not None:
-                    self.checkpoint_manager.create(
-                        label=user_text.strip()[:60],
-                        memory_len=pre_memory_len,
-                        modified_files=pre_modified,
-                    )
-                    if self.checkpoint_manager.last_warning:
-                        state.add_system(f"⚠️ {self.checkpoint_manager.last_warning}")
-                runner.run_turn()
-                turns.step_index = runner.step_index
-
-        state.update_status(memory.stats(), self.get_cache_stats())
         try:
+            tracer.verbose = False
+            tracer.compact = True
+
+            config_ws = self._config_workspace(env.workspace_dir)
+            commands = self._discover_commands(config_ws)
+            skills = self._discover_skills(config_ws, path_base=env.workspace_dir)
+            subagent_tool = tool_registry.get("subagent")
+            subagents = (
+                dict(subagent_tool.subagents)
+                if isinstance(subagent_tool, SubagentTool)
+                else self._discover_subagents(config_ws)
+            )
+            tui_title = f"microharness · {self.preset.name}" if self.preset else "microharness"
+            state = self._build_tui_state(
+                TUIState(title=tui_title), env, commands, skills, subagents=subagents
+            )
+            turns = TurnState(step_index=self._replay_resumed_session(state, memory, resume))
+
+            tui = CursesTUI(state)
+            ui = TuiUI(
+                state,
+                redraw=lambda: tui.request_redraw() if tui.stdscr else None,
+                secret_prompter=tui.request_secret,
+                confirm_prompter=tui.request_confirm,
+            )
+            if isinstance(env, GuardedEnvironment) and env.confirm_handler is None:
+                env.confirm_handler = ui.confirm_action
+            router = self._make_router(
+                memory,
+                commands,
+                skills,
+                ui,
+                env.workspace_dir,
+                tracer,
+                turns,
+                allow_bare_words=False,
+                subagents=subagents,
+                checkpoints=self.checkpoint_manager,
+            )
+            runner = TuiTurnRunner(
+                model=self.model,
+                loop=loop,
+                memory=memory,
+                tracer=tracer,
+                state=state,
+                tui=tui,
+                cache_stats=self.get_cache_stats,
+                step_index=turns.step_index,
+            )
+            router.ctx.runner = runner
+
+            subagent_tool = tool_registry.get("subagent")
+            if isinstance(subagent_tool, SubagentTool):
+
+                def _on_subagent_step(agent_name: str, step_trace: StepTrace) -> None:
+                    tool_calls = step_trace.model_response.get("tool_calls") or []
+                    if not tool_calls:
+                        return
+                    for call in tool_calls:
+                        summary = _format_action_summary(
+                            call.get("name", ""), call.get("arguments", {}), color=False
+                        )
+                        state.add_action(f"  ↳ [{agent_name}] {summary}")
+                    runner.refresh()
+
+                subagent_tool.on_step = _on_subagent_step
+
+            def on_user_submit(user_text: str) -> None:
+                """Handles one submitted line, running a turn when a prompt was queued."""
+                if not user_text.strip():
+                    return
+                runner.step_index = turns.step_index
+                pre_memory_len = len(memory.messages)
+                pre_modified = frozenset(memory.modified_files)
+                if router.dispatch(user_text) == TURN:
+                    if self.checkpoint_manager is not None:
+                        self.checkpoint_manager.create(
+                            label=user_text.strip()[:60],
+                            memory_len=pre_memory_len,
+                            modified_files=pre_modified,
+                        )
+                        if self.checkpoint_manager.last_warning:
+                            state.add_system(f"⚠️ {self.checkpoint_manager.last_warning}")
+                    runner.run_turn()
+                    turns.step_index = runner.step_index
+
+            state.update_status(memory.stats(), self.get_cache_stats())
             tui.run(on_user_submit=on_user_submit, initial_instruction=initial_instruction)
         finally:
             if isinstance(env, GuardedEnvironment):
@@ -1443,6 +1563,7 @@ class Harness:
             if self.checkpoint_manager is not None:
                 self.checkpoint_manager.cleanup()
             patch_diff = env.get_git_patch(base_ref=self._initial_git_head)
+            self._teardown_tool_providers()
             env.teardown()
             _, md_path = tracer.finalize(
                 finish_reason="session_ended",

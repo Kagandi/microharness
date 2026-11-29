@@ -781,6 +781,15 @@ class GuardedEnvironment(Environment):
         return getattr(self._inner, name)
 
 
+def is_read_only_environment(env: Environment | None) -> bool:
+    """Returns True if ``env`` is read-only or a GuardedEnvironment set to 'read-only'."""
+    if env is None:
+        return False
+    if isinstance(env, ReadOnlyEnvironment):
+        return True
+    return getattr(env, "mode", None) == "read-only"
+
+
 def is_docker_available() -> bool:
     """Checks if the docker CLI is installed and the daemon is responsive."""
     if not shutil.which("docker"):
