@@ -95,8 +95,5 @@ jobs:
           name: dist
           path: dist/
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v5
-
-      - name: Publish to PyPI
-        run: uv publish
+      - name: Publish to PyPI (with PEP 740 provenance attestations)
+        uses: pypa/gh-action-pypi-publish@release/v1

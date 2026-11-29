@@ -33,7 +33,7 @@ Instructions and project conventions for AI agents operating on `microharness`.
 
 - **Automated Publishing via GitHub Actions & PyPI Trusted Publishing (OIDC)**:
   - Workflow path: `.github/workflows/publish.yml`
-  - Uses OIDC Trusted Publishing with zero stored secrets (`permissions: id-token: write` and `environment: pypi`).
+  - Uses `pypa/gh-action-pypi-publish@release/v1` with OIDC Trusted Publishing and zero stored secrets (`permissions: id-token: write` and `environment: pypi`), uploading PEP 740 provenance attestations alongside distributions.
   - **PyPI Trusted Publisher Configuration** (configured at https://pypi.org/manage/project/microharness/settings/publishing/):
     - **Owner**: `Kagandi`
     - **Repository name**: `microharness`
