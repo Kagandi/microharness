@@ -54,7 +54,9 @@ _FRONTMATTER_BOOL_KEYS: frozenset[str] = frozenset(
         "include_default_hooks",
         "include_tool_docs",
         "include_inspection_tools",
-        "enable_mcp",
+        "enable_plugins",
+        "enable_entrypoint_plugins",
+        "enable_code_mode",
         "checkpoints",
     }
 )
@@ -83,7 +85,6 @@ _FRONTMATTER_STR_KEYS: frozenset[str] = frozenset(
         "endpoint",
         "api_key",
         "cache_ttl",
-        "mcp_mode",
         "permission_mode",
         "docker_image",
         "docker_network",
@@ -183,9 +184,17 @@ def _optional_bool(fields: dict[str, Any], key: str) -> bool | None:
 
 def _extract_frontmatter_config(fields: dict[str, Any]) -> dict[str, Any]:
     """Converts scalar/list frontmatter fields into typed ``HarnessConfig`` keys."""
+    from core.plugins import get_plugin_frontmatter_keys
+
+    plugin_keys = get_plugin_frontmatter_keys()
+    str_keys = set(_FRONTMATTER_STR_KEYS) | {k for k, t in plugin_keys.items() if t == "str"}
+    bool_keys = set(_FRONTMATTER_BOOL_KEYS) | {k for k, t in plugin_keys.items() if t == "bool"}
+    int_keys = set(_FRONTMATTER_INT_KEYS) | {k for k, t in plugin_keys.items() if t == "int"}
+    float_keys = set(_FRONTMATTER_FLOAT_KEYS) | {k for k, t in plugin_keys.items() if t == "float"}
+
     cfg: dict[str, Any] = {}
 
-    for key in _FRONTMATTER_STR_KEYS:
+    for key in str_keys:
         if key not in fields:
             continue
         raw = str(fields[key]).strip() if fields[key] is not None else ""
@@ -202,12 +211,12 @@ def _extract_frontmatter_config(fields: dict[str, Any]) -> dict[str, Any]:
         cfg["reasoning_effort"] = raw_effort
         break
 
-    for key in _FRONTMATTER_BOOL_KEYS:
+    for key in bool_keys:
         val = _optional_bool(fields, key)
         if val is not None:
             cfg[key] = val
 
-    for key in _FRONTMATTER_INT_KEYS:
+    for key in int_keys:
         if key not in fields:
             continue
         raw_val = str(fields[key]).strip() if fields[key] is not None else ""
@@ -218,7 +227,7 @@ def _extract_frontmatter_config(fields: dict[str, Any]) -> dict[str, Any]:
         else:
             cfg[key] = _parse_optional_positive_number(fields[key], key)
 
-    for key in _FRONTMATTER_FLOAT_KEYS:
+    for key in float_keys:
         if key not in fields:
             continue
         raw_val = str(fields[key]).strip() if fields[key] is not None else ""
@@ -229,11 +238,12 @@ def _extract_frontmatter_config(fields: dict[str, Any]) -> dict[str, Any]:
         else:
             cfg[key] = _parse_optional_positive_number(fields[key], key, as_float=True)
 
-    if "disabled_hooks" in fields:
-        raw_disabled = fields["disabled_hooks"]
-        if isinstance(raw_disabled, str):
-            raw_disabled = [p.strip() for p in raw_disabled.strip("[]").split(",") if p.strip()]
-        cfg["disabled_hooks"] = _coerce_string_list(raw_disabled, "disabled_hooks")
+    for list_key in ("disabled_hooks", "disabled_plugins"):
+        if list_key in fields:
+            raw_disabled = fields[list_key]
+            if isinstance(raw_disabled, str):
+                raw_disabled = [p.strip() for p in raw_disabled.strip("[]").split(",") if p.strip()]
+            cfg[list_key] = _coerce_string_list(raw_disabled, list_key)
 
     return cfg
 
@@ -258,7 +268,8 @@ def load_preset(
     agent_doc = _find_agent_doc(resolved)
     config_file = resolved / PRESET_CONFIG_FILENAME
     has_resources = any(
-        (resolved / sub).is_dir() for sub in ("subagents", "agents", "tools", "skills", "commands")
+        (resolved / sub).is_dir()
+        for sub in ("subagents", "agents", "tools", "skills", "commands", "plugins")
     )
     if agent_doc is None and not config_file.is_file() and not has_resources:
         raise ValueError(

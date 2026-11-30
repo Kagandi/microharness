@@ -1,0 +1,33 @@
+{
+  "name": "mcp",
+  "version": "0.2.0",
+  "description": "Zero-dependency Model Context Protocol (MCP) tool provider",
+  "author": "microharness",
+  "defaults": "defaults.json",
+  "provider": "plugin.py:create_mcp_plugin",
+  "activate_on_config_keys": ["mcp_servers", "mcpServers", "mcp_mode"],
+  "frontmatter_keys": {
+    "enable_mcp": "bool",
+    "mcp_mode": "str"
+  },
+  "cli": [
+    {
+      "flags": ["--no-mcp"],
+      "dest": "enable_mcp",
+      "action": "store_false",
+      "default": null,
+      "config_key": "enable_mcp",
+      "group": "sandbox",
+      "help": "Disable MCP server connections for this run"
+    },
+    {
+      "flags": ["--mcp-mode"],
+      "dest": "mcp_mode",
+      "choices": ["progressive", "direct", "code_mode"],
+      "default": null,
+      "config_key": "mcp_mode",
+      "group": "sandbox",
+      "help": "MCP tool exposure mode: 'progressive' (default), 'direct', or 'code_mode'"
+    }
+  ]
+}

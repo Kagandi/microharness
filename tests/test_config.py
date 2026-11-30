@@ -587,7 +587,7 @@ class TestDeclarativeDefaults(unittest.TestCase):
         )
         from core.memory import Memory
         from core.session import DEFAULT_MAX_EMPTY_NUDGES, SEARCH_LIMIT
-        from core.tools import DEFAULT_MAX_TOOL_TOKENS
+        from core.tools import DEFAULT_MAX_TOOL_TOKENS, DEFAULT_TOOL_SEARCH_MAX_RESULTS
 
         raw = json.loads(DEFAULTS_PATH.read_text(encoding="utf-8"))
         loaded = load_defaults()
@@ -596,6 +596,7 @@ class TestDeclarativeDefaults(unittest.TestCase):
         self.assertEqual(get_default("max_context_tokens"), 262144)
         self.assertEqual(DEFAULT_TRIGGER_RATIO, raw["trigger_ratio"])
         self.assertEqual(DEFAULT_MAX_TOOL_TOKENS, raw["max_tool_tokens"])
+        self.assertEqual(DEFAULT_TOOL_SEARCH_MAX_RESULTS, raw["tool_search_max_results"])
         self.assertEqual(DEFAULT_MAX_SNAPSHOT_FILES, raw["max_snapshot_files"])
         self.assertEqual(DEFAULT_MAX_SNAPSHOT_BYTES, raw["max_snapshot_bytes"])
         self.assertEqual(DEFAULT_MAX_DISCOVERY_FILES, raw["max_discovery_files"])
@@ -606,19 +607,28 @@ class TestDeclarativeDefaults(unittest.TestCase):
         self.assertEqual(DEFAULT_MAX_EMPTY_NUDGES, raw["max_empty_nudges"])
         self.assertEqual(SEARCH_LIMIT, raw["session_search_limit"])
         from core.code_mode import DEFAULT_CODE_MODE_MAX_TIMEOUT, DEFAULT_CODE_MODE_TIMEOUT
+        from core.plugins import DEFAULT_PLUGIN_INSTALL_TIMEOUT, DEFAULT_PLUGIN_RUNTIME_TIMEOUT
         from plugins.mcp import (
             DEFAULT_MCP_CALL_TIMEOUT,
             DEFAULT_MCP_MAX_SEARCH_RESULTS,
             DEFAULT_MCP_STARTUP_TIMEOUT,
             DEFAULT_MCP_TEARDOWN_TIMEOUT,
         )
+        from plugins.mcp.config import MCP_DEFAULTS_PATH, load_mcp_defaults
 
-        self.assertEqual(DEFAULT_MCP_STARTUP_TIMEOUT, raw["mcp_startup_timeout"])
-        self.assertEqual(DEFAULT_MCP_CALL_TIMEOUT, raw["mcp_call_timeout"])
-        self.assertEqual(DEFAULT_MCP_TEARDOWN_TIMEOUT, raw["mcp_teardown_timeout"])
-        self.assertEqual(DEFAULT_MCP_MAX_SEARCH_RESULTS, raw["mcp_max_search_results"])
         self.assertEqual(DEFAULT_CODE_MODE_TIMEOUT, raw["code_mode_timeout"])
         self.assertEqual(DEFAULT_CODE_MODE_MAX_TIMEOUT, raw["code_mode_max_timeout"])
+        self.assertEqual(DEFAULT_PLUGIN_INSTALL_TIMEOUT, raw["plugin_install_timeout"])
+        self.assertEqual(DEFAULT_PLUGIN_RUNTIME_TIMEOUT, raw["plugin_runtime_timeout"])
+        self.assertNotIn("mcp_startup_timeout", raw)
+        self.assertNotIn("mcp_mode", raw)
+
+        mcp_raw = json.loads(MCP_DEFAULTS_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(load_mcp_defaults(), mcp_raw)
+        self.assertEqual(DEFAULT_MCP_STARTUP_TIMEOUT, mcp_raw["mcp_startup_timeout"])
+        self.assertEqual(DEFAULT_MCP_CALL_TIMEOUT, mcp_raw["mcp_call_timeout"])
+        self.assertEqual(DEFAULT_MCP_TEARDOWN_TIMEOUT, mcp_raw["mcp_teardown_timeout"])
+        self.assertEqual(DEFAULT_MCP_MAX_SEARCH_RESULTS, mcp_raw["mcp_max_search_results"])
         mem = Memory(system_prompt="s", user_prompt="u")
         self.assertEqual(mem.max_context_tokens, 262144)
         self.assertEqual(mem.trigger_ratio, 0.80)
@@ -630,9 +640,30 @@ class TestDeclarativeDefaults(unittest.TestCase):
         with self.assertRaises(KeyError):
             get_default("nonexistent_setting_key")
 
-    def test_mcp_config_layering_suppression_and_mode_validation(self):
-        from core.config import ConfigLayers, HarnessConfig, normalize_mcp_mode
+    def test_plugin_config_layering_and_mcp_plugin_config_resolution(self):
+        from core.config import ConfigLayers, HarnessConfig
+        from plugins.mcp.config import normalize_mcp_mode, resolve_mcp_server_configs
 
+        # Generic plugin config layering and disabled_plugins merging in core/config.py
+        plugin_layers = ConfigLayers.of(
+            global_config={
+                "plugins": {"alpha": {"timeout": 10, "flag": True}},
+                "disabled_plugins": ["beta"],
+            },
+            project_config={
+                "plugins": {"alpha": {"timeout": 20}, "gamma": {"mode": "fast"}},
+                "disabled_plugins": ["gamma"],
+            },
+        )
+        cfg_resolved = HarnessConfig(enable_code_mode=True).resolve(plugin_layers)
+        self.assertTrue(cfg_resolved.enable_plugins)
+        self.assertFalse(cfg_resolved.enable_entrypoint_plugins)
+        self.assertTrue(cfg_resolved.enable_code_mode)
+        self.assertEqual(cfg_resolved.plugins["alpha"], {"timeout": 20, "flag": True})
+        self.assertEqual(cfg_resolved.plugins["gamma"], {"mode": "fast"})
+        self.assertEqual(cfg_resolved.disabled_plugins, ("beta", "gamma"))
+
+        # MCP plugin config resolution lives in plugins/mcp/config.py
         layers = ConfigLayers.of(
             global_config={
                 "mcp_servers": {
@@ -647,12 +678,10 @@ class TestDeclarativeDefaults(unittest.TestCase):
                 }
             },
         )
-        resolved = HarnessConfig().resolve(layers)
-        self.assertTrue(resolved.enable_mcp)
-        self.assertEqual(resolved.mcp_mode, "progressive")
-        self.assertEqual(set(resolved.mcp_servers.keys()), {"srv_b", "srv_c"})
-        self.assertEqual(resolved.mcp_servers["srv_b"]["scope"], "global")
-        self.assertEqual(resolved.mcp_servers["srv_c"]["scope"], "project")
+        resolved_servers = resolve_mcp_server_configs(layers)
+        self.assertEqual(set(resolved_servers.keys()), {"srv_b", "srv_c"})
+        self.assertEqual(resolved_servers["srv_b"]["scope"], "global")
+        self.assertEqual(resolved_servers["srv_c"]["scope"], "project")
 
         self.assertEqual(normalize_mcp_mode("DIRECT"), "direct")
         self.assertEqual(normalize_mcp_mode("code_mode"), "code_mode")
@@ -674,13 +703,13 @@ class TestDeclarativeDefaults(unittest.TestCase):
                 }
             },
         )
-        cross_resolved = HarnessConfig().resolve(cross_layers)
-        self.assertEqual(cross_resolved.mcp_servers["srv"]["url"], "https://example.com/mcp")
-        self.assertNotIn("command", cross_resolved.mcp_servers["srv"])
-        self.assertNotIn("args", cross_resolved.mcp_servers["srv"])
-        self.assertEqual(cross_resolved.mcp_servers["srv_cmd"]["command"], "python3")
-        self.assertNotIn("url", cross_resolved.mcp_servers["srv_cmd"])
-        self.assertNotIn("transport", cross_resolved.mcp_servers["srv_cmd"])
+        cross_resolved = resolve_mcp_server_configs(cross_layers)
+        self.assertEqual(cross_resolved["srv"]["url"], "https://example.com/mcp")
+        self.assertNotIn("command", cross_resolved["srv"])
+        self.assertNotIn("args", cross_resolved["srv"])
+        self.assertEqual(cross_resolved["srv_cmd"]["command"], "python3")
+        self.assertNotIn("url", cross_resolved["srv_cmd"])
+        self.assertNotIn("transport", cross_resolved["srv_cmd"])
 
         # Standard Claude/Cursor camelCase 'mcpServers' alias and 'disabled' flag
         alias_layers = ConfigLayers.of(
@@ -699,17 +728,13 @@ class TestDeclarativeDefaults(unittest.TestCase):
                 }
             },
         )
-        alias_resolved = HarnessConfig().resolve(alias_layers)
-        self.assertEqual(set(alias_resolved.mcp_servers.keys()), {"chrome-devtools"})
+        alias_resolved = resolve_mcp_server_configs(alias_layers)
+        self.assertEqual(set(alias_resolved.keys()), {"chrome-devtools"})
         self.assertEqual(
-            alias_resolved.mcp_servers["chrome-devtools"]["args"],
+            alias_resolved["chrome-devtools"]["args"],
             ["-y", "chrome-devtools-mcp@pinned"],
         )
-        self.assertEqual(alias_resolved.mcp_servers["chrome-devtools"]["scope"], "project")
-
-        # mcp_mode='code_mode' resolves cleanly as the single switch
-        mcp_cm = HarnessConfig(mcp_mode="code_mode").resolve(ConfigLayers.of({}, {}))
-        self.assertEqual(mcp_cm.mcp_mode, "code_mode")
+        self.assertEqual(alias_resolved["chrome-devtools"]["scope"], "project")
 
 
 if __name__ == "__main__":

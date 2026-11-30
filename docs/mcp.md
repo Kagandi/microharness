@@ -1,8 +1,8 @@
 # Model Context Protocol (MCP) & Python Code Mode
 
-`microharness` ships a zero-dependency, lazy-loaded MCP client ([`plugins/mcp.py`](https://github.com/Kagandi/microharness/blob/main/plugins/mcp.py)) built on Python's standard library (`subprocess`, `urllib.request`, `threading`) and paired with optional Python Code Mode ([`core/code_mode.py`](https://github.com/Kagandi/microharness/blob/main/core/code_mode.py)).
+`microharness` ships a zero-dependency, lazy-loaded MCP first-party plugin ([`plugins/mcp/`](https://github.com/Kagandi/microharness/tree/main/plugins/mcp)) built on Python's standard library (`subprocess`, `urllib.request`, `threading`) and paired with optional Python Code Mode ([`core/code_mode.py`](https://github.com/Kagandi/microharness/blob/main/core/code_mode.py)).
 
-- `core/` remains strictly MCP-agnostic and only imports `plugins.mcp` when `mcp_servers` is configured and `enable_mcp` is `true`.
+- `core/` remains strictly MCP-agnostic: `plugins/mcp/plugin.json` declares its defaults (`plugins/mcp/defaults.json`), CLI flags (`--no-mcp`, `--mcp-mode`), `agent.md` frontmatter keys, and `CodeModeHelperProvider` (`mcp`) via the generic [Plugin System](plugins.md).
 - Only MCP **Tools** (`initialize`, `tools/list` with pagination, `tools/call`) are exposed in v1.
 
 ---
@@ -93,8 +93,8 @@ Both `"env"` (for `stdio`) and `"headers"` (for HTTP/SSE) support reading secret
 | `enabled` | bool | `true` | Set `false` in a higher layer (e.g. `.microharness/config.json`) to suppress an inherited server |
 | `required` | bool | `false` | If `true`, startup fails fast if the server errors; default `false` warns to `stderr` and continues |
 | `allow_in_sandbox` | bool | `false` | Allow host `stdio` in `--sandbox` / `--docker`, or host HTTP in `--docker` |
-| `startup_timeout` | float | `15.0` | Timeout in seconds for startup / `initialize` / `tools/list` (`mcp_startup_timeout` in `core/defaults.json`) |
-| `call_timeout` | float | `30.0` | Timeout in seconds for `tools/call` (`mcp_call_timeout` in `core/defaults.json`) |
+| `startup_timeout` | float | `15.0` | Timeout in seconds for startup / `initialize` / `tools/list` (`mcp_startup_timeout` in `plugins/mcp/defaults.json`) |
+| `call_timeout` | float | `30.0` | Timeout in seconds for `tools/call` (`mcp_call_timeout` in `plugins/mcp/defaults.json`) |
 
 ---
 
@@ -122,9 +122,9 @@ When `"mcp_mode": "code_mode"` is active, scripts execute via `python3` in the w
 
 ## Design Rationale
 
-1. **`core/` stays MCP-agnostic (`ToolProvider` + lazy `plugins/mcp.py`)**
-   - `microharness` requires **zero third-party runtime dependencies** (`dependencies = []`) and clean pluggable boundaries (`Model`, `Tool`, `Evaluator`, `ToolProvider`).
-   - Putting the MCP client in [`plugins/mcp.py`](https://github.com/Kagandi/microharness/blob/main/plugins/mcp.py) and only importing it lazily when `mcp_servers` is configured keeps headless `AgentLoop` / benchmark runs free of MCP code and lets users swap in custom `ToolProvider` implementations without modifying `core/`.
+1. **`core/` stays MCP-agnostic (`ToolProvider` + `plugins/mcp/` plugin bundle)**
+   - `microharness` requires **zero third-party runtime dependencies** (`dependencies = []`) and clean pluggable boundaries (`Model`, `Tool`, `Evaluator`, `ToolProvider`, `CodeModeHelperProvider`).
+   - Putting the MCP client in [`plugins/mcp/`](https://github.com/Kagandi/microharness/tree/main/plugins/mcp) with `activate_on_config_keys` in `plugin.json` keeps headless `AgentLoop` / benchmark runs free of MCP imports when unconfigured and lets users disable (`microharness plugin disable mcp`) or swap in custom `ToolProvider` implementations without modifying `core/`.
    - Pure-stdlib transports (`stdio`, Streamable HTTP, legacy `/sse`) avoid pulling heavy async/Pydantic/SDK dependency trees into `pyproject.toml`.
 
 2. **Why `"progressive"` is the default (not `"direct"` or `"code_mode"`)**

@@ -7,7 +7,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 ### Added
+- **User-facing plugin system (`core/plugins.py`, `main.py`, `core/interactive.py`):** Added zero-dependency plugin bundle discovery (`plugins/<name>/`, `~/.microharness/plugins/<name>/`, `.microharness/plugins/<name>/`, preset `plugins/`, and opt-in `microharness.plugins` entry points via `enable_entrypoint_plugins`), JSONC `plugin.json` manifests (supporting `ToolProvider` factories, `tools/`, `skills/`, `subagents/`, `commands/`, `hooks`, `mcp_servers`, CLI flag contributions, `frontmatter_keys`, `defer`/`defer_tools`, and lazy `activate_on_config_keys`), `microharness plugin {install,list,enable,disable,update,remove}` CLI + `/plugin` slash command, `plugins.json` enable/source tracking, and `trust_project_tools` enforcement for project plugins.
+- **Generic deferred tool discovery (`core/tools.py`, `core/code_mode.py`, `core/subagents.py`):** Added `ToolSearchTool` (`tool_search`), `ToolRegistry.activate()`, `tools.search()` in `code_mode` (`_ToolBridgeServer /search`), and per-plugin `defer` / `defer_tools` deferral so large installed plugin toolsets stay out of upfront prompt schemas until searched.
+- **Isolated plugin runtimes & `CodeModeHelperProvider` (`core/plugins.py`, `core/protocols.py`, `core/code_mode.py`):** Added `StdioPluginToolProvider` (newline-delimited JSON-RPC 2.0 over `stdio` with `uv`/`python`/`npx`/`stdio` runtime specs and `prepare_plugin_venv`), `CodeModeHelperProvider` / `CodeModeHelper` so plugins can inject custom client helpers into `code_mode`, and `--code-mode` / `enable_code_mode`.
 - **Harness engineering & economics documentation (`docs/architecture.md`, `docs/benchmarks.md`, `docs/subagents.md`, `docs/presets.md`):** Documented `edit_file` and `--no-tool-docs` schema minimalism, deterministic tombstoning vs. LLM summarization, the `7.5`-ping prompt-cache break-even formula and gateway replica/wait caveats, DeepSWE-mini cost/token breakdowns with `N=1` variance and `--docker-network none` notes, and empirical multi-agent cost/role heuristics.
+
+### Changed
+- **Migrated `plugins/mcp` onto the generic plugin contract (`plugins/mcp/`, `core/config.py`, `core/harness.py`, `core/defaults.json`):** Converted `plugins/mcp.py` into a `plugins/mcp/` bundle with `plugin.json`, `defaults.json`, `config.py`, and `plugin.py`, moving `MCP_MODES`, `resolve_mcp_server_configs`, `--no-mcp`/`--mcp-mode` CLI flags, `mcp_*` defaults, and the `mcp` `code_mode` helper out of `core/`.
 
 ## [0.2.2] - 2026-11-30
 

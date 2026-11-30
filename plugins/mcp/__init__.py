@@ -26,21 +26,54 @@ from pathlib import Path
 from typing import Any
 
 from core import __version__ as _CORE_VERSION
-from core.config import (
-    _coerce_bool,
-    _parse_optional_positive_number,
-    normalize_mcp_mode,
-)
-from core.defaults import get_default
+from core.code_mode import CodeModeHelper
+from core.config import _coerce_bool, _parse_optional_positive_number
 from core.environment import Environment, is_read_only_environment
 from core.tools import Tool
 from core.tracer import register_action_formatter
+from plugins.mcp.config import get_mcp_default, normalize_mcp_mode
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
-DEFAULT_MCP_STARTUP_TIMEOUT: float = float(get_default("mcp_startup_timeout"))
-DEFAULT_MCP_CALL_TIMEOUT: float = float(get_default("mcp_call_timeout"))
-DEFAULT_MCP_TEARDOWN_TIMEOUT: float = float(get_default("mcp_teardown_timeout"))
-DEFAULT_MCP_MAX_SEARCH_RESULTS: int = int(get_default("mcp_max_search_results"))
+DEFAULT_MCP_STARTUP_TIMEOUT: float = float(get_mcp_default("mcp_startup_timeout"))
+DEFAULT_MCP_CALL_TIMEOUT: float = float(get_mcp_default("mcp_call_timeout"))
+DEFAULT_MCP_TEARDOWN_TIMEOUT: float = float(get_mcp_default("mcp_teardown_timeout"))
+DEFAULT_MCP_MAX_SEARCH_RESULTS: int = int(get_mcp_default("mcp_max_search_results"))
+
+_MCP_CLIENT_CODE = """\
+import json as _json
+
+
+class _McpClient:
+    def search(self, query: str = "", server: str | None = None, limit: int | None = None) -> list:
+        args = {"query": query}
+        if server is not None:
+            args["server"] = server
+        if limit is not None:
+            args["limit"] = limit
+        out = tools.call("mcp_search", **args)
+        if out.startswith("No MCP tools matched"):
+            return []
+        raw_json = out.split("\\n[Showing ", 1)[0]
+        return _json.loads(raw_json)
+
+    def call(self, server: str, tool: str, **kwargs) -> str:
+        return tools.call("mcp_call", server=server, tool=tool, arguments=kwargs)
+
+    def call_json(self, server: str, tool: str, **kwargs):
+        return _json.loads(self.call(server, tool, **kwargs))
+
+
+mcp = _McpClient()
+"""
+
+MCP_CODE_MODE_HELPER = CodeModeHelper(
+    name="mcp",
+    code=_MCP_CLIENT_CODE,
+    description=(
+        "`mcp.search(query, server=None)`, `mcp.call(server, tool, **kwargs)`, "
+        "`mcp.call_json(server, tool, **kwargs)`"
+    ),
+)
 
 _TOOL_NAME_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _SEARCH_TOKEN_SPLIT_RE = re.compile(r"[\s_/.-]+")
@@ -1025,7 +1058,8 @@ class McpCallTool:
     ):
         self._provider = provider
         self.env = env
-        self.deferred = deferred
+        self.deferred = bool(deferred)
+        self.discoverable = not bool(deferred)
 
     @property
     def requires_network(self) -> bool:
@@ -1352,6 +1386,9 @@ class McpToolProvider:
             return conn.call_tool(tool_name, arguments)
         except Exception as exc:
             return 1, f"Error executing MCP tool '{server_name}/{tool_name}': {exc}"
+
+    def get_code_mode_helpers(self) -> list[CodeModeHelper]:
+        return [MCP_CODE_MODE_HELPER]
 
     def teardown(self) -> None:
         connections = list(self.connections.values())

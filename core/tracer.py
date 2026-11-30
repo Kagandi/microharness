@@ -147,6 +147,15 @@ def _format_code_mode_action(args: Any) -> str:
     return f"● CodeMode ({lines} lines)"
 
 
+def _format_tool_search_action(args: Any) -> str:
+    if not isinstance(args, dict):
+        return f"● Tool search ({args})"
+    query = str(args.get("query", "")).strip()
+    if len(query) > 50:
+        query = f"{query[:50]}..."
+    return f"● Tool search {query!r}"
+
+
 ActionFormatter = Callable[[Any], str]
 # The global registry of tool summaries, mutable via register/unregister.
 _ACTION_FORMATTERS: dict[str, ActionFormatter] = {
@@ -160,6 +169,7 @@ _ACTION_FORMATTERS: dict[str, ActionFormatter] = {
     "finish": _format_finish_action,
     "subagent": _format_subagent_action,
     "code_mode": _format_code_mode_action,
+    "tool_search": _format_tool_search_action,
 }
 
 

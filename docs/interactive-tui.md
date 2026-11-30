@@ -43,6 +43,7 @@ All built-in slash commands execute locally with **zero model calls**:
 | `/skill [name]` | `/skills` | List discovered skills or activate a skill directly into conversation context. |
 | `/agent [name] [task]` | `/agents`, `/subagent`, `/subagents` | List built-in and `.microharness/agents/*.md` subagents, inspect config, or delegate a task directly. |
 | `/preset` | `/presets` | Show the active agent preset and list available presets. |
+| `/plugin [subcommand]` | `/plugins` | List or manage plugins (`list`, `install`, `enable`, `disable`, `update`, `remove`). |
 | `/resume [id\|idx]` | `/resumes` | List recent sessions for the current workspace (falling back to a full scan if needed) or resume one in-place. |
 | `/login [provider]` | — | Inspect credential sources or store an API key in `~/.microharness/auth.json`. |
 | `/logout [provider]` | — | Remove stored credentials for a provider from `auth.json`. |

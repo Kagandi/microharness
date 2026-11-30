@@ -175,6 +175,12 @@ Extend the agent with Python tools without modifying `core/`:
 
 ---
 
-## 6. Pluggable Request Auth Schemes (`~/.microharness/auth/`)
+## 6. Plugin Bundles (`~/.microharness/plugins/`)
+
+For full multi-component extensions (`provider.py`, `tools/`, `skills/`, `subagents/`, `commands/`, `hooks`, `mcp_servers`, `cli`, and isolated `uv`/`stdio` runtimes), use the [Plugin System](plugins.md) (`microharness plugin install <git-url|path>`). Enable/disable state is stored in `plugins.json` (and configurable via `"plugins"` / `"disabled_plugins"` in `config.json`).
+
+---
+
+## 7. Pluggable Request Auth Schemes (`~/.microharness/auth/`)
 
 Built-in request-signing schemes in `core/auth.py` are `none`, `bearer`, `header`, and `sigv4`. Additional single-file `RequestSigner` plugins can be placed in `~/.microharness/auth/<scheme>.py` (global directory only, never project-local) and referenced from `providers.json` under `"auth": {"scheme": "<scheme>"}`.
