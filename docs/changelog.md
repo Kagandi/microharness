@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-11-30
+
 ### Added
 - **Multi-PR release automation (`.github/workflows/release.yml`, `.github/workflows/publish.yml`, `.github/scripts/release.py`):** Added a `Prepare Release` workflow (`workflow_dispatch`) that promotes `## [Unreleased]` changelog entries, bumps versions across package/docs/`uv.lock`, and opens a `release`-labeled Release PR, plus automatic GitHub Release creation and PyPI OIDC publishing when that Release PR merges into `main`.
 
