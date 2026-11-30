@@ -9,6 +9,7 @@ one of three actions for the caller to act on (:data:`EXIT`, :data:`TURN`, or
 from __future__ import annotations
 
 import getpass
+import shlex
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -18,6 +19,14 @@ from typing import TYPE_CHECKING, Any, Protocol
 from core.commands import Command, SlashOutcome, resolve_slash_input
 from core.discovery import expand_tagged_files
 from core.memory import Memory
+from core.plugins import (
+    format_plugin_listing,
+    install_plugin,
+    list_plugin_statuses,
+    remove_plugin,
+    set_plugin_enabled,
+    update_plugins,
+)
 from core.presets import discover_presets, format_preset_listing
 from core.skills import Skill, resolve_skill_command
 from core.subagents import Subagent, format_subagent_desc, resolve_subagent_command
@@ -319,6 +328,14 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         "_cmd_preset",
     ),
     CommandSpec(
+        "plugin",
+        ("/plugin", "/plugins"),
+        "/plugin [list|install|...]",
+        "List or manage plugins (install, enable, disable, update, remove)",
+        "_cmd_plugin",
+        takes_args=True,
+    ),
+    CommandSpec(
         "login",
         ("/login",),
         "/login [provider]",
@@ -607,6 +624,174 @@ class CommandRouter:
             global_dir=getattr(harness, "global_dir", None),
         )
         self.ctx.ui.status(format_preset_listing(presets, active_preset=active))
+        self.ctx.ui.refresh()
+        return SKIP
+
+    def _cmd_plugin(self, arg: str) -> str:
+        harness = self.ctx.harness
+        global_dir = getattr(harness, "global_dir", None)
+        workspace = self.ctx.workspace
+        trust_project = bool(getattr(harness, "trust_project_tools", False))
+        enable_ep = bool(getattr(harness, "enable_entrypoint_plugins", False))
+
+        try:
+            tokens = shlex.split(arg) if arg.strip() else ["list"]
+        except ValueError as exc:
+            self.ctx.ui.error(f"Invalid /plugin arguments: {exc}")
+            self.ctx.ui.refresh()
+            return SKIP
+
+        sub = tokens[0].lower()
+        rest = tokens[1:]
+
+        if sub in ("list", "ls"):
+            statuses = list_plugin_statuses(
+                workspace=workspace,
+                global_dir=global_dir,
+                layers=getattr(harness, "layers", None),
+                trust_project_tools=trust_project,
+                enable_entrypoint_plugins=enable_ep,
+            )
+            self.ctx.ui.status(format_plugin_listing(statuses))
+            self.ctx.ui.refresh()
+            return SKIP
+
+        if sub == "install":
+            project = False
+            force = False
+            ref: str | None = None
+            name: str | None = None
+            positional: list[str] = []
+            i = 0
+            while i < len(rest):
+                tok = rest[i]
+                if tok == "--project":
+                    project = True
+                elif tok == "--force":
+                    force = True
+                elif tok in ("--ref", "--name"):
+                    if i + 1 >= len(rest):
+                        self.ctx.ui.error(f"Option {tok} requires a value.")
+                        self.ctx.ui.refresh()
+                        return SKIP
+                    if tok == "--ref":
+                        ref = rest[i + 1]
+                    else:
+                        name = rest[i + 1]
+                    i += 1
+                elif tok.startswith("-"):
+                    self.ctx.ui.error(f"Unknown /plugin install option: {tok}")
+                    self.ctx.ui.refresh()
+                    return SKIP
+                else:
+                    positional.append(tok)
+                i += 1
+            if len(positional) != 1:
+                self.ctx.ui.error(
+                    "Usage: /plugin install <git-url|local-path> [--name NAME] [--ref REF] [--project] [--force]"
+                )
+                self.ctx.ui.refresh()
+                return SKIP
+            try:
+                res = install_plugin(
+                    positional[0],
+                    global_dir=global_dir,
+                    workspace=workspace,
+                    project=project,
+                    name=name,
+                    ref=ref,
+                    force=force,
+                )
+            except Exception as exc:
+                self.ctx.ui.error(f"Failed to install plugin: {exc}")
+                self.ctx.ui.refresh()
+                return SKIP
+            self.ctx.ui.success(
+                f"Installed plugin '{res.id}' [{res.scope}] at {res.path}. Restart session to activate."
+            )
+            self.ctx.ui.refresh()
+            return SKIP
+
+        if sub in ("enable", "disable"):
+            enable_flag = sub == "enable"
+            project = "--project" in rest
+            targets = [t for t in rest if not t.startswith("-")]
+            if len(targets) != 1 or any(t not in ("--project",) for t in rest if t.startswith("-")):
+                self.ctx.ui.error(f"Usage: /plugin {sub} <name> [--project]")
+                self.ctx.ui.refresh()
+                return SKIP
+            try:
+                st = set_plugin_enabled(
+                    targets[0],
+                    enable_flag,
+                    global_dir=global_dir,
+                    workspace=workspace,
+                    project=project,
+                    enable_entrypoint_plugins=enable_ep,
+                )
+            except Exception as exc:
+                self.ctx.ui.error(str(exc))
+                self.ctx.ui.refresh()
+                return SKIP
+            verb = "Enabled" if enable_flag else "Disabled"
+            self.ctx.ui.success(
+                f"{verb} plugin '{st.id}' ({'project' if project else 'global'}). Restart session to apply."
+            )
+            self.ctx.ui.refresh()
+            return SKIP
+
+        if sub == "update":
+            project = "--project" in rest
+            all_plugins = "--all" in rest
+            targets = [t for t in rest if not t.startswith("-")]
+            if (not all_plugins and len(targets) != 1) or any(
+                t not in ("--project", "--all") for t in rest if t.startswith("-")
+            ):
+                self.ctx.ui.error("Usage: /plugin update <name|--all> [--project]")
+                self.ctx.ui.refresh()
+                return SKIP
+            try:
+                results = update_plugins(
+                    targets[0] if targets else None,
+                    all_plugins=all_plugins,
+                    global_dir=global_dir,
+                    workspace=workspace,
+                    project=project,
+                )
+            except Exception as exc:
+                self.ctx.ui.error(f"Failed to update plugin: {exc}")
+                self.ctx.ui.refresh()
+                return SKIP
+            updated_names = ", ".join(r.id for r in results)
+            self.ctx.ui.success(f"Updated plugin(s): {updated_names}. Restart session to apply.")
+            self.ctx.ui.refresh()
+            return SKIP
+
+        if sub in ("remove", "uninstall"):
+            project = "--project" in rest
+            targets = [t for t in rest if not t.startswith("-")]
+            if len(targets) != 1 or any(t not in ("--project",) for t in rest if t.startswith("-")):
+                self.ctx.ui.error("Usage: /plugin remove <name> [--project]")
+                self.ctx.ui.refresh()
+                return SKIP
+            try:
+                removed_path = remove_plugin(
+                    targets[0],
+                    global_dir=global_dir,
+                    workspace=workspace,
+                    project=project,
+                )
+            except Exception as exc:
+                self.ctx.ui.error(str(exc))
+                self.ctx.ui.refresh()
+                return SKIP
+            self.ctx.ui.success(f"Removed plugin '{targets[0]}' from {removed_path}.")
+            self.ctx.ui.refresh()
+            return SKIP
+
+        self.ctx.ui.error(
+            f"Unknown /plugin subcommand '{sub}'. Valid: list, install, enable, disable, update, remove."
+        )
         self.ctx.ui.refresh()
         return SKIP
 

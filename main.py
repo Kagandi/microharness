@@ -33,6 +33,17 @@ from core.model import (
     ResettableModel,
     seed_user_providers,
 )
+from core.plugins import (
+    discover_plugins,
+    format_plugin_listing,
+    install_plugin,
+    list_plugin_statuses,
+    load_plugin_state,
+    register_plugin_cli_options,
+    remove_plugin,
+    set_plugin_enabled,
+    update_plugins,
+)
 from core.presets import (
     AgentPreset,
     discover_presets,
@@ -357,16 +368,10 @@ def _add_sandbox_arguments(parser: argparse.ArgumentParser) -> None:
         help="Allow executing custom tool plugins defined in the project workspace (default: false)",
     )
     parser.add_argument(
-        "--no-mcp",
+        "--code-mode",
         action="store_true",
         default=None,
-        help="Disable MCP server connections for this run",
-    )
-    parser.add_argument(
-        "--mcp-mode",
-        choices=["progressive", "direct", "code_mode"],
-        default=None,
-        help="MCP tool exposure mode: 'progressive' (default), 'direct', or 'code_mode'",
+        help="Enable standalone Python Code Mode tool batching",
     )
     parser.add_argument(
         "--permission-mode",
@@ -393,16 +398,56 @@ def _add_sandbox_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _build_arg_parser() -> argparse.ArgumentParser:
+def _preparse_cli_paths(argv: list[str] | None) -> tuple[Path, Path, bool]:
+    """Pre-parses ``-d/--dir``, ``--global-dir``, and ``--trust-project-tools`` for plugin CLI registration."""
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("-d", "--dir", default=".")
+    pre.add_argument("--global-dir", default=None)
+    pre.add_argument("--trust-project-tools", action="store_true", default=None)
+    if argv is None:
+        return Path(".").resolve(), get_default_global_dir(), False
+    known, _ = pre.parse_known_args(argv)
+    target_dir = Path(known.dir).resolve()
+    global_dir = Path(known.global_dir).resolve() if known.global_dir else get_default_global_dir()
+    layers = ConfigLayers.load(global_dir, target_dir)
+    trust_project_tools, _ = resolve_project_tool_trust(known.trust_project_tools, layers)
+    return target_dir, global_dir, trust_project_tools
+
+
+def _build_arg_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="microharness: Interactive AI coding agent microframework for existing projects or benchmarks.",
         usage="%(prog)s [instruction] [-d DIR] [--sandbox] [--batch] [--demo {calculator,greeting}] [options]",
-        epilog="Commands: %(prog)s auth {login,list,logout} | %(prog)s experiments {backfill,list,export}",
+        epilog=(
+            "Commands: %(prog)s plugin {install,list,enable,disable,update,remove} | "
+            "%(prog)s auth {login,list,logout} | %(prog)s experiments {backfill,list,export}"
+        ),
     )
     _add_run_arguments(parser)
     _add_model_arguments(parser)
     _add_benchmark_arguments(parser)
     _add_sandbox_arguments(parser)
+
+    target_dir, global_dir, trust_project_tools = _preparse_cli_paths(argv)
+    layers = ConfigLayers.load(global_dir, target_dir)
+    enable_ep = bool(layers.merged.get("enable_entrypoint_plugins", False))
+    plugins = discover_plugins(
+        workspace=target_dir,
+        global_dir=global_dir,
+        enable_entrypoint_plugins=enable_ep,
+    )
+    plugin_group = parser.add_argument_group("Plugin Options")
+    registered = register_plugin_cli_options(
+        parser,
+        {"sandbox": parser, "plugin": plugin_group},
+        plugins,
+        layers=layers,
+        global_state=load_plugin_state(global_dir),
+        project_state=load_plugin_state(target_dir / ".microharness"),
+        trust_project_tools=trust_project_tools,
+        enable_entrypoint_plugins=enable_ep,
+    )
+    parser.set_defaults(_plugin_cli_options=tuple(registered))
     return parser
 
 
@@ -562,8 +607,8 @@ class CliContext:
     include_inspection_tools: bool | None = None
     bash_timeout: float | None = None
     trust_project_tools: bool = False
-    enable_mcp: bool | None = None
-    mcp_mode: str | None = None
+    enable_code_mode: bool | None = None
+    plugin_args: dict[str, Any] = field(default_factory=dict)
     verbose: bool = True
     args: argparse.Namespace | None = None
     config: dict[str, Any] = field(default_factory=dict)
@@ -573,6 +618,14 @@ class CliContext:
     docker_cpus: float | None = None
     docker_pids_limit: int | None = None
     preset: AgentPreset | None = None
+
+    @property
+    def enable_mcp(self) -> bool | None:
+        return self.plugin_args.get("enable_mcp")
+
+    @property
+    def mcp_mode(self) -> str | None:
+        return self.plugin_args.get("mcp_mode")
 
     def harness(
         self,
@@ -601,8 +654,8 @@ class CliContext:
             cache_ttl=self.cache_ttl,
             reasoning_effort=self.reasoning_effort,
             trust_project_tools=self.trust_project_tools,
-            enable_mcp=self.enable_mcp,
-            mcp_mode=self.mcp_mode,
+            enable_code_mode=self.enable_code_mode,
+            plugin_options=self.plugin_args,
             verbose=self.verbose,
             permission_mode=self.permission_mode,
             docker_memory=self.docker_memory,
@@ -927,8 +980,14 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         getattr(args, "docker_network", None)
     ) or _normalize_optional_str(config.get("docker_network"))
     allow_network_tools: bool | None = False if getattr(args, "no_network_tools", None) else None
-    enable_mcp: bool | None = False if getattr(args, "no_mcp", None) else None
-    mcp_mode = _normalize_optional_str(getattr(args, "mcp_mode", None))
+    enable_code_mode: bool | None = True if getattr(args, "code_mode", None) else None
+    plugin_args: dict[str, Any] = {}
+    for opt in getattr(args, "_plugin_cli_options", ()):
+        val = getattr(args, opt.dest, None)
+        if isinstance(val, str):
+            val = _normalize_optional_str(val)
+        if val is not None:
+            plugin_args[opt.config_key or opt.dest] = val
     include_tool_docs: bool | None = False if getattr(args, "no_tool_docs", None) else None
     include_inspection_tools: bool | None = (
         True if getattr(args, "inspection_tools", None) else None
@@ -975,8 +1034,8 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         include_inspection_tools=include_inspection_tools,
         bash_timeout=bash_timeout,
         trust_project_tools=trust_project_tools,
-        enable_mcp=enable_mcp,
-        mcp_mode=mcp_mode,
+        enable_code_mode=enable_code_mode,
+        plugin_args=plugin_args,
         model_spec=_startup_model_spec(args, config, registry),
         permission_mode=permission_mode,
         docker_memory=docker_memory,
@@ -1370,9 +1429,231 @@ def _run_experiments_cli(argv: list[str]) -> int:
     return 1
 
 
+def _build_plugin_arg_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--global-dir",
+        default=argparse.SUPPRESS,
+        help="Global configuration and plugins directory (default: ~/.microharness)",
+    )
+    common.add_argument(
+        "-d",
+        "--dir",
+        default=argparse.SUPPRESS,
+        help="Target project directory (default: '.')",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="microharness plugin",
+        description="Install, list, enable, disable, update, or remove plugins.",
+        parents=[common],
+    )
+    subparsers = parser.add_subparsers(dest="plugin_command", metavar="command")
+
+    list_parser = subparsers.add_parser(
+        "list",
+        aliases=["ls"],
+        parents=[common],
+        help="List discovered plugins and their status",
+    )
+    list_parser.add_argument(
+        "--trust-project-tools",
+        action="store_true",
+        default=None,
+        help="Treat project plugins as trusted when reporting status",
+    )
+    list_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output plugin status list as JSON",
+    )
+
+    install_parser = subparsers.add_parser(
+        "install",
+        parents=[common],
+        help="Install a plugin from a git URL or local directory",
+    )
+    install_parser.add_argument("source", help="Git URL or local plugin directory path")
+    install_parser.add_argument("--name", default=None, help="Override installed plugin ID")
+    install_parser.add_argument("--ref", default=None, help="Git branch or tag to install")
+    install_parser.add_argument(
+        "--project",
+        action="store_true",
+        help="Install into <workspace>/.microharness/plugins instead of ~/.microharness/plugins",
+    )
+    install_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing plugin with the same name",
+    )
+
+    enable_parser = subparsers.add_parser(
+        "enable",
+        parents=[common],
+        help="Enable a discovered plugin",
+    )
+    enable_parser.add_argument("name", help="Plugin ID to enable")
+    enable_parser.add_argument(
+        "--project",
+        action="store_true",
+        help="Persist state in <workspace>/.microharness/plugins.json",
+    )
+
+    disable_parser = subparsers.add_parser(
+        "disable",
+        parents=[common],
+        help="Disable a discovered plugin",
+    )
+    disable_parser.add_argument("name", help="Plugin ID to disable")
+    disable_parser.add_argument(
+        "--project",
+        action="store_true",
+        help="Persist state in <workspace>/.microharness/plugins.json",
+    )
+
+    update_parser = subparsers.add_parser(
+        "update",
+        parents=[common],
+        help="Update installed plugin(s) from their recorded source",
+    )
+    update_parser.add_argument("name", nargs="?", default=None, help="Plugin ID to update")
+    update_parser.add_argument("--all", action="store_true", help="Update all installed plugins")
+    update_parser.add_argument(
+        "--project",
+        action="store_true",
+        help="Update project-scoped plugins instead of global plugins",
+    )
+
+    remove_parser = subparsers.add_parser(
+        "remove",
+        aliases=["uninstall"],
+        parents=[common],
+        help="Remove an installed plugin",
+    )
+    remove_parser.add_argument("name", help="Plugin ID to remove")
+    remove_parser.add_argument(
+        "--project",
+        action="store_true",
+        help="Remove from <workspace>/.microharness/plugins instead of global plugins",
+    )
+    return parser
+
+
+def _run_plugin_cli(argv: list[str]) -> int:
+    import json
+
+    parser = _build_plugin_arg_parser()
+    args = parser.parse_args(argv)
+    cmd = getattr(args, "plugin_command", None)
+    if not cmd:
+        parser.print_help()
+        return 1
+
+    global_dir = (
+        Path(args.global_dir).resolve()
+        if getattr(args, "global_dir", None)
+        else get_default_global_dir()
+    )
+    workspace = Path(getattr(args, "dir", ".")).resolve()
+    layers = ConfigLayers.load(global_dir, workspace)
+    trust_project, _ = resolve_project_tool_trust(
+        getattr(args, "trust_project_tools", None), layers
+    )
+    enable_ep = bool(layers.merged.get("enable_entrypoint_plugins", False))
+
+    if cmd in ("list", "ls"):
+        statuses = list_plugin_statuses(
+            workspace=workspace,
+            global_dir=global_dir,
+            layers=layers,
+            trust_project_tools=trust_project,
+            enable_entrypoint_plugins=enable_ep,
+        )
+        if getattr(args, "json", False):
+            payload = [
+                {
+                    "id": s.id,
+                    "name": s.name,
+                    "version": s.version,
+                    "description": s.description,
+                    "scope": s.scope,
+                    "path": str(s.path),
+                    "enabled": s.enabled,
+                    "trusted": s.trusted,
+                    "source": s.source,
+                }
+                for s in statuses
+            ]
+            print(json.dumps(payload, indent=2))
+        else:
+            print(format_plugin_listing(statuses))
+        return 0
+
+    try:
+        if cmd == "install":
+            res = install_plugin(
+                args.source,
+                global_dir=global_dir,
+                workspace=workspace,
+                project=args.project,
+                name=args.name,
+                ref=args.ref,
+                force=args.force,
+            )
+            print(f"✅ Installed plugin '{res.id}' [{res.scope}] at {res.path}")
+            return 0
+
+        if cmd in ("enable", "disable"):
+            enabled = cmd == "enable"
+            st = set_plugin_enabled(
+                args.name,
+                enabled,
+                global_dir=global_dir,
+                workspace=workspace,
+                project=args.project,
+                enable_entrypoint_plugins=enable_ep,
+            )
+            verb = "Enabled" if enabled else "Disabled"
+            print(f"✅ {verb} plugin '{st.id}' ({'project' if args.project else 'global'}).")
+            return 0
+
+        if cmd == "update":
+            results = update_plugins(
+                args.name,
+                all_plugins=args.all,
+                global_dir=global_dir,
+                workspace=workspace,
+                project=args.project,
+            )
+            for res in results:
+                print(f"✅ Updated plugin '{res.id}' [{res.scope}] at {res.path}")
+            return 0
+
+        if cmd in ("remove", "uninstall"):
+            removed = remove_plugin(
+                args.name,
+                global_dir=global_dir,
+                workspace=workspace,
+                project=args.project,
+            )
+            print(f"✅ Removed plugin '{args.name}' from {removed}")
+            return 0
+    except Exception as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return 1
+
+    parser.print_help()
+    return 1
+
+
 def main(argv: list[str] | None = None) -> None:
     load_dotenv()
     raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if raw_argv and raw_argv[0] == "plugin":
+        exit_code = _run_plugin_cli(raw_argv[1:])
+        if exit_code != 0:
+            sys.exit(exit_code)
+        return
     if raw_argv and raw_argv[0] == "auth":
         exit_code = _run_auth_cli(raw_argv[1:])
         if exit_code != 0:
@@ -1384,7 +1665,7 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(exit_code)
         return
 
-    parser = _build_arg_parser()
+    parser = _build_arg_parser(raw_argv)
     args = parser.parse_args(raw_argv)
     if getattr(args, "list_presets", False):
         target_dir = Path(args.dir).resolve()
@@ -1459,8 +1740,8 @@ def main(argv: list[str] | None = None) -> None:
         cache_ttl=context.cache_ttl,
         reasoning_effort=context.reasoning_effort,
         trust_project_tools=context.trust_project_tools,
-        enable_mcp=context.enable_mcp,
-        mcp_mode=context.mcp_mode,
+        enable_code_mode=context.enable_code_mode,
+        plugin_options=context.plugin_args,
         permission_mode=context.permission_mode,
         docker_memory=context.docker_memory,
         docker_cpus=context.docker_cpus,

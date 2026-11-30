@@ -1,9 +1,10 @@
 """Python Code Mode: programmatic multi-tool batching over a local authenticated bridge.
 
 Exposes a single ``code_mode`` tool that executes a short Python script inside
-a subprocess bound to the active workspace, providing ``tools`` and ``mcp``
-helpers that dispatch back through :class:`~core.tools.ToolRegistry` so all
-hooks, permission checks, read-only boundaries, and output spillover apply.
+a subprocess bound to the active workspace, providing a ``tools`` helper (plus
+any plugin-contributed helpers) that dispatch back through
+:class:`~core.tools.ToolRegistry` so all hooks, permission checks, read-only
+boundaries, and output spillover apply.
 """
 
 from __future__ import annotations
@@ -16,12 +17,15 @@ import secrets
 import subprocess
 import sys
 import threading
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from core.defaults import get_default
 from core.environment import ContainerEnvironment, Environment, is_read_only_environment
+from core.tools import DEFAULT_TOOL_SEARCH_MAX_RESULTS, _strip_schema_meta, search_tools_by_query
 from core.types import ToolCall
 
 if TYPE_CHECKING:
@@ -45,6 +49,30 @@ _SAFE_SUBPROCESS_ENV_KEYS: tuple[str, ...] = (
     "SYSTEMROOT",
 )
 
+_RESERVED_HELPER_NAMES: frozenset[str] = frozenset(
+    {"tools", "ToolExecutionError", "__name__", "__builtins__"}
+)
+
+
+@dataclass(frozen=True)
+class CodeModeHelper:
+    """A Python helper client contributed to the ``code_mode`` execution namespace."""
+
+    name: str
+    code: str
+    description: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.name or not self.name.isidentifier():
+            raise ValueError(
+                f"Invalid CodeModeHelper name {self.name!r}: must be a Python identifier."
+            )
+        if self.name in _RESERVED_HELPER_NAMES:
+            raise ValueError(f"CodeModeHelper name {self.name!r} is reserved.")
+        if not isinstance(self.code, str) or not self.code.strip():
+            raise ValueError(f"CodeModeHelper '{self.name}' must provide non-empty Python code.")
+
+
 # Minimal Python preamble executed in the child process before user code.
 _RUNNER_PREAMBLE = """\
 import json
@@ -56,6 +84,7 @@ import urllib.request
 _BRIDGE_URL = os.environ["MICROHARNESS_CODE_BRIDGE_URL"]
 _BRIDGE_TOKEN = os.environ["MICROHARNESS_CODE_BRIDGE_TOKEN"]
 _USER_CODE = os.environ["MICROHARNESS_CODE_SOURCE"]
+_HELPERS_RAW = os.environ.get("MICROHARNESS_CODE_HELPERS", "[]")
 
 
 class ToolExecutionError(RuntimeError):
@@ -88,6 +117,12 @@ class _ToolsClient:
     def list(self) -> list:
         return _bridge_post("/list", {}).get("tools", [])
 
+    def search(self, query: str = "", limit: int | None = None) -> list:
+        payload = {"query": query}
+        if limit is not None:
+            payload["limit"] = limit
+        return _bridge_post("/search", payload).get("tools", [])
+
     def try_call(self, name: str, **kwargs) -> tuple:
         res = _bridge_post("/call", {"name": name, "arguments": kwargs})
         return int(res.get("exit_code", 0)), str(res.get("output", ""))
@@ -99,35 +134,19 @@ class _ToolsClient:
         return output
 
 
-class _McpClient:
-    def search(self, query: str = "", server: str | None = None, limit: int | None = None) -> list:
-        args = {"query": query}
-        if server is not None:
-            args["server"] = server
-        if limit is not None:
-            args["limit"] = limit
-        out = tools.call("mcp_search", **args)
-        if out.startswith("No MCP tools matched"):
-            return []
-        raw_json = out.split("\\n[Showing ", 1)[0]
-        return json.loads(raw_json)
-
-    def call(self, server: str, tool: str, **kwargs) -> str:
-        return tools.call("mcp_call", server=server, tool=tool, arguments=kwargs)
-
-    def call_json(self, server: str, tool: str, **kwargs):
-        return json.loads(self.call(server, tool, **kwargs))
-
-
 tools = _ToolsClient()
-mcp = _McpClient()
 
 _exec_globals = {
     "__name__": "__main__",
     "tools": tools,
-    "mcp": mcp,
     "ToolExecutionError": ToolExecutionError,
 }
+
+for _helper in json.loads(_HELPERS_RAW):
+    _helper_name = _helper["name"]
+    _helper_code = _helper["code"]
+    exec(compile(_helper_code, f"<code_mode_helper:{_helper_name}>", "exec"), _exec_globals)
+
 exec(compile(_USER_CODE, "<code_mode>", "exec"), _exec_globals)
 """
 
@@ -214,6 +233,42 @@ class _ToolBridgeServer:
                     self._send_json(200, {"tools": items})
                     return
 
+                if self.path == "/search":
+                    query = body.get("query", "")
+                    if not isinstance(query, str):
+                        self._send_json(400, {"error": "'query' must be a string"})
+                        return
+                    raw_limit = body.get("limit")
+                    limit = DEFAULT_TOOL_SEARCH_MAX_RESULTS
+                    if raw_limit is not None:
+                        if (
+                            isinstance(raw_limit, bool)
+                            or not isinstance(raw_limit, int)
+                            or raw_limit <= 0
+                        ):
+                            self._send_json(400, {"error": "'limit' must be a positive integer"})
+                            return
+                        limit = min(raw_limit, DEFAULT_TOOL_SEARCH_MAX_RESULTS)
+                    candidates = [
+                        t
+                        for t in registry.registered_tools().values()
+                        if t.name not in _BRIDGE_BLOCKED_TOOLS
+                    ]
+                    matches = search_tools_by_query(candidates, query=query)[:limit]
+                    items = [
+                        {
+                            "name": t.name,
+                            "description": t.description,
+                            "deferred": registry.is_deferred(t.name),
+                            "modifies_files": bool(getattr(t, "modifies_files", False)),
+                            "parallel_safe": bool(getattr(t, "parallel_safe", False)),
+                            "parameters": _strip_schema_meta(t.parameters),
+                        }
+                        for t in matches
+                    ]
+                    self._send_json(200, {"tools": items})
+                    return
+
                 if self.path == "/call":
                     tool_name = body.get("name")
                     arguments = body.get("arguments")
@@ -278,31 +333,15 @@ class _ToolBridgeServer:
 
 
 class CodeModeTool:
-    """Executes a Python script that batches and filters tool/MCP calls via a local bridge."""
+    """Executes a Python script that batches and filters tool calls via a local bridge."""
 
     name = "code_mode"
     modifies_files = True
-    description = (
-        "Run a Python script to batch, loop, filter, and orchestrate multiple tool or MCP calls "
-        "in one turn. Available globals: `tools.list()`, `tools.call(name, **kwargs)`, "
-        "`tools.try_call(name, **kwargs)`, `mcp.search(query, server=None)`, "
-        "`mcp.call(server, tool, **kwargs)`, and `mcp.call_json(server, tool, **kwargs)`. "
-        "Print only the final concise output you need back in context."
+    _BASE_DESCRIPTION = (
+        "Run a Python script to batch, loop, filter, and orchestrate multiple tool calls "
+        "in one turn. Available globals: `tools.list()`, `tools.search(query='')`, "
+        "`tools.call(name, **kwargs)`, `tools.try_call(name, **kwargs)`"
     )
-    parameters = {
-        "type": "object",
-        "properties": {
-            "code": {
-                "type": "string",
-                "description": "Python 3 script body using `tools` and/or `mcp` helpers and `print(...)`.",
-            },
-            "timeout": {
-                "type": "number",
-                "description": "Optional timeout in seconds.",
-            },
-        },
-        "required": ["code"],
-    }
 
     def __init__(
         self,
@@ -311,11 +350,39 @@ class CodeModeTool:
         *,
         timeout: float = DEFAULT_CODE_MODE_TIMEOUT,
         max_timeout: float = DEFAULT_CODE_MODE_MAX_TIMEOUT,
+        helpers: Sequence[CodeModeHelper] = (),
     ):
         self._provider = provider
         self.env = env
         self.timeout = timeout
         self.max_timeout = max(max_timeout, timeout)
+        self._helpers = tuple(helpers)
+        helper_docs = [h.description.strip() for h in self._helpers if h.description.strip()]
+        extra_globals = f", {', '.join(helper_docs)}" if helper_docs else ""
+        self.description = (
+            f"{self._BASE_DESCRIPTION}{extra_globals}. "
+            "Print only the final concise output you need back in context."
+        )
+        helper_names = ", ".join(f"`{h.name}`" for h in self._helpers)
+        code_desc = (
+            f"Python 3 script body using `tools` (and {helper_names}) helpers and `print(...)`."
+            if helper_names
+            else "Python 3 script body using `tools` helper and `print(...)`."
+        )
+        self.parameters = {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": code_desc,
+                },
+                "timeout": {
+                    "type": "number",
+                    "description": "Optional timeout in seconds.",
+                },
+            },
+            "required": ["code"],
+        }
 
     def execute(self, code: str, timeout: float | None = None) -> tuple[int, str]:
         if not isinstance(code, str) or not code.strip():
@@ -345,6 +412,10 @@ class CodeModeTool:
         proc_env["MICROHARNESS_CODE_BRIDGE_URL"] = bridge_url
         proc_env["MICROHARNESS_CODE_BRIDGE_TOKEN"] = bridge_token
         proc_env["MICROHARNESS_CODE_SOURCE"] = code
+        helpers = self._provider.get_helpers()
+        proc_env["MICROHARNESS_CODE_HELPERS"] = json.dumps(
+            [{"name": h.name, "code": h.code} for h in helpers]
+        )
         proc_env["PYTHONIOENCODING"] = "utf-8"
 
         cwd = (
@@ -384,10 +455,26 @@ class CodeModeToolProvider:
 
     name = "code_mode"
 
-    def __init__(self, registry_getter: Any):
+    def __init__(
+        self,
+        registry_getter: Any,
+        helpers: Sequence[CodeModeHelper] | Callable[[], Sequence[CodeModeHelper]] = (),
+    ):
         self._registry_getter = registry_getter
+        self._helpers_source = helpers
         self.env: Environment | None = None
         self._bridge: _ToolBridgeServer | None = None
+
+    def get_helpers(self) -> list[CodeModeHelper]:
+        if isinstance(self._helpers_source, Sequence):
+            raw = self._helpers_source
+        else:
+            raw = self._helpers_source()
+        seen: dict[str, CodeModeHelper] = {}
+        for item in raw:
+            if isinstance(item, CodeModeHelper):
+                seen[item.name] = item
+        return list(seen.values())
 
     def startup(self, env: Any) -> None:
         self.teardown()
@@ -401,12 +488,15 @@ class CodeModeToolProvider:
         return self._bridge.url, self._bridge._token
 
     def get_tools(self) -> list[CodeModeTool]:
-        return [CodeModeTool(self, env=self.env)]
+        return [CodeModeTool(self, env=self.env, helpers=self.get_helpers())]
 
     def prompt_summary(self) -> str:
+        helpers = self.get_helpers()
+        helper_calls = ", ".join(f"`{h.name}`" for h in helpers)
+        extra = f" and {helper_calls}" if helper_calls else ""
         return (
-            "Code Mode enabled: use `code_mode` to run a Python script calling `tools.call(...)` "
-            "or `mcp.search(...)`/`mcp.call(...)` in batches and print only the distilled result."
+            f"Code Mode enabled: use `code_mode` to run a Python script calling `tools.call(...)`"
+            f"{extra} in batches and print only the distilled result."
         )
 
     def teardown(self) -> None:

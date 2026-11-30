@@ -37,6 +37,7 @@ class Tool(Protocol):
 
 
 DEFAULT_MAX_TOOL_TOKENS: int = int(get_default("max_tool_tokens"))
+DEFAULT_TOOL_SEARCH_MAX_RESULTS: int = int(get_default("tool_search_max_results"))
 DEFAULT_MAX_GREP_MATCHES: int = int(get_default("max_grep_matches"))
 DEFAULT_MAX_GREP_CONTEXT_LINES: int = int(get_default("max_grep_context_lines"))
 DEFAULT_MAX_GLOB_RESULTS: int = int(get_default("max_glob_results"))
@@ -823,14 +824,35 @@ class ToolRegistry:
         self.hooks = hooks if hooks is not None else HookRegistry.with_defaults()
         self._tools: dict[str, Tool] = {}
         self._deferred: set[str] = set()
+        self._discoverable_deferred: set[str] = set()
+        self._originally_deferred: set[str] = set()
 
-    def register(self, tool: Tool, *, deferred: bool | None = None) -> None:
+    def register(
+        self,
+        tool: Tool,
+        *,
+        deferred: bool | None = None,
+        discoverable: bool | None = None,
+    ) -> None:
         self._tools[tool.name] = tool
         is_deferred = bool(getattr(tool, "deferred", False)) if deferred is None else bool(deferred)
+        is_discoverable = (
+            bool(getattr(tool, "discoverable", True))
+            if discoverable is None
+            else bool(discoverable)
+        )
         if is_deferred:
             self._deferred.add(tool.name)
+            if is_discoverable:
+                self._discoverable_deferred.add(tool.name)
+                self._originally_deferred.add(tool.name)
+            else:
+                self._discoverable_deferred.discard(tool.name)
+                self._originally_deferred.discard(tool.name)
         else:
             self._deferred.discard(tool.name)
+            self._discoverable_deferred.discard(tool.name)
+            self._originally_deferred.discard(tool.name)
 
     def __contains__(self, tool_name: str) -> bool:
         return tool_name in self._tools
@@ -846,6 +868,14 @@ class ToolRegistry:
         """Checks if a registered tool is deferred (hidden from prompt schemas)."""
         return tool_name in self._deferred
 
+    def activate(self, tool_name: str) -> bool:
+        """Promotes a deferred tool into active prompt schemas."""
+        if tool_name in self._tools and tool_name in self._deferred:
+            self._deferred.discard(tool_name)
+            self._discoverable_deferred.discard(tool_name)
+            return True
+        return False
+
     def active_tools(self) -> dict[str, Tool]:
         """Returns registered tools that are exposed directly to the model."""
         return {name: tool for name, tool in self._tools.items() if name not in self._deferred}
@@ -854,11 +884,30 @@ class ToolRegistry:
         """Returns registered tools hidden from top-level prompt schemas."""
         return {name: tool for name, tool in self._tools.items() if name in self._deferred}
 
+    def discoverable_deferred_tools(self) -> dict[str, Tool]:
+        """Returns deferred tools eligible for discovery/activation via ``tool_search``."""
+        return {
+            name: tool
+            for name, tool in self._tools.items()
+            if name in self._deferred and name in self._discoverable_deferred
+        }
+
+    def searchable_deferred_tools(self) -> dict[str, Tool]:
+        """Returns tools that are (or were originally) registered as discoverable deferred tools."""
+        return {
+            name: tool
+            for name, tool in self._tools.items()
+            if (name in self._deferred and name in self._discoverable_deferred)
+            or name in self._originally_deferred
+        }
+
     def filter_names(self, allowed: Iterable[str]) -> None:
         """Restricts registered tools to those whose names appear in ``allowed``."""
         allowed_set = set(allowed)
         self._tools = {name: tool for name, tool in self._tools.items() if name in allowed_set}
         self._deferred &= allowed_set
+        self._discoverable_deferred &= allowed_set
+        self._originally_deferred &= allowed_set
 
     def is_parallel_safe(self, tool_name: str) -> bool:
         """Checks if a registered tool can be dispatched concurrently across multiple calls in one step."""
@@ -1192,3 +1241,155 @@ def discover_tool_plugins(
         file_pattern="*.py",
     )
     return [r.item for r in resources.values()]
+
+
+_TOOL_SEARCH_SPLIT_RE = re.compile(r"[\s_/.-]+")
+_TOOL_SEARCH_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "by",
+        "for",
+        "from",
+        "in",
+        "into",
+        "of",
+        "on",
+        "or",
+        "the",
+        "to",
+        "via",
+        "with",
+    }
+)
+
+
+def _strip_schema_meta(raw_schema: Any) -> dict[str, Any]:
+    if not isinstance(raw_schema, dict):
+        return {"type": "object", "properties": {}}
+    return {str(k): v for k, v in raw_schema.items() if k != "$schema"}
+
+
+def search_tools_by_query(
+    tools: Iterable[Tool],
+    *,
+    query: str = "",
+) -> list[Tool]:
+    """Ranks tools against ``query`` by name/description token overlap."""
+    candidates = list(tools)
+    raw_tokens = [tok for tok in _TOOL_SEARCH_SPLIT_RE.split(query.strip().lower()) if tok]
+    meaningful = [tok for tok in raw_tokens if tok not in _TOOL_SEARCH_STOPWORDS]
+    tokens = meaningful or raw_tokens
+    if not tokens:
+        return candidates
+
+    scored: list[tuple[int, int, int, Tool]] = []
+    for order, tool in enumerate(candidates):
+        name_lower = tool.name.lower()
+        name_parts = set(_TOOL_SEARCH_SPLIT_RE.split(name_lower))
+        desc_lower = (tool.description or "").lower()
+        matched = 0
+        points = 0
+        for tok in tokens:
+            if tok == name_lower:
+                matched += 1
+                points += 10
+            elif tok in name_parts:
+                matched += 1
+                points += 5
+            elif tok in name_lower:
+                matched += 1
+                points += 3
+            elif tok in desc_lower:
+                matched += 1
+                points += 1
+        if matched > 0:
+            scored.append((matched, points, -order, tool))
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return [item[3] for item in scored]
+
+
+class ToolSearchTool:
+    """Generic search-and-activate tool for deferred plugin/extension tools."""
+
+    name = "tool_search"
+    parallel_safe = True
+    description = (
+        "Search deferred plugin tools by keyword, inspect their JSON parameter schemas, "
+        "and activate matching tools so they can be called directly."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": (
+                    "Search query matching tool name or description "
+                    "(empty string lists deferred tools)."
+                ),
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Maximum number of matching tools to return and activate.",
+            },
+            "activate": {
+                "type": "boolean",
+                "description": "Whether to activate matched tools for direct calling (default: true).",
+            },
+        },
+        "required": ["query"],
+    }
+
+    def __init__(
+        self,
+        registry: ToolRegistry,
+        *,
+        max_results: int = DEFAULT_TOOL_SEARCH_MAX_RESULTS,
+    ):
+        self._registry = registry
+        self._max_results = max_results
+
+    def execute(
+        self,
+        query: str = "",
+        limit: int | None = None,
+        activate: bool = True,
+    ) -> tuple[int, str]:
+        if not isinstance(query, str):
+            return 1, "Error: 'query' must be a string."
+        if not isinstance(activate, bool):
+            return 1, "Error: 'activate' must be a boolean."
+        effective_limit = self._max_results
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+                return 1, "Error: 'limit' must be a positive integer."
+            effective_limit = min(limit, self._max_results)
+
+        pool = self._registry.searchable_deferred_tools()
+        matches = search_tools_by_query(pool.values(), query=query)
+        if not matches:
+            return 0, f"No deferred tools matched query {query!r}."
+
+        sliced = matches[:effective_limit]
+        payload = []
+        for tool in sliced:
+            if activate:
+                self._registry.activate(tool.name)
+            payload.append(
+                {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "modifies_files": bool(getattr(tool, "modifies_files", False)),
+                    "parallel_safe": bool(getattr(tool, "parallel_safe", False)),
+                    "deferred": self._registry.is_deferred(tool.name),
+                    "parameters": _strip_schema_meta(tool.parameters),
+                }
+            )
+        note = (
+            f"\n[Showing {len(sliced)} of {len(matches)} matches]"
+            if len(matches) > len(sliced)
+            else ""
+        )
+        return 0, json.dumps(payload, separators=(",", ":")) + note

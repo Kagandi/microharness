@@ -62,6 +62,7 @@ nav:
       - Interactive CLI & TUI: interactive-tui.md
       - Subagents: subagents.md
       - Agent Config Presets: presets.md
+      - Plugin System: plugins.md
       - MCP & Python Code Mode: mcp.md
   - Architecture & API:
       - Architecture & Internals: architecture.md

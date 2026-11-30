@@ -56,6 +56,7 @@ from core.tools import (
     ReadFileTool,
     Tool,
     ToolRegistry,
+    ToolSearchTool,
     WriteFileTool,
 )
 from core.tracer import Tracer
@@ -867,18 +868,26 @@ class SubagentTool:
             max_tool_tokens=self.parent_registry.max_tool_tokens,
             hooks=self.parent_registry.hooks,
         )
+        parent_discoverable = self.parent_registry.discoverable_deferred_tools()
+        parent_has_tool_search = "tool_search" in self.parent_registry
         for name, tool in self.parent_registry.registered_tools().items():
-            if name in BLOCKED_CHILD_TOOLS:
+            if name in BLOCKED_CHILD_TOOLS or name == "tool_search":
                 continue
-            if self.parent_registry.is_deferred(name) and (
-                spec.tools is None or name not in spec.tools
-            ):
-                continue
+            is_parent_deferred = self.parent_registry.is_deferred(name)
+            if is_parent_deferred:
+                if spec.tools is not None and name not in spec.tools:
+                    continue
+                if spec.tools is None and name not in parent_discoverable:
+                    continue
             if spec.read_only and getattr(tool, "modifies_files", False):
                 continue
             if spec.tools is not None and name not in spec.tools:
                 continue
-            child_registry.register(self._bind_tool_to_env(tool, child_env))
+            keep_deferred = is_parent_deferred and spec.tools is None
+            child_registry.register(
+                self._bind_tool_to_env(tool, child_env),
+                deferred=True if keep_deferred else False,
+            )
         if spec.tools is not None:
             inspection_factories: dict[str, Callable[[Environment], Tool]] = {
                 "grep": GrepTool,
@@ -891,6 +900,12 @@ class SubagentTool:
                 factory = inspection_factories.get(name)
                 if factory is not None:
                     child_registry.register(factory(child_env))
+        if (
+            child_registry.discoverable_deferred_tools()
+            and (parent_has_tool_search or (spec.tools is not None and "tool_search" in spec.tools))
+            and (spec.tools is None or "tool_search" in spec.tools)
+        ):
+            child_registry.register(ToolSearchTool(child_registry))
         return child_registry
 
     def _record_usage(

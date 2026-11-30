@@ -1,0 +1,8 @@
+{
+  "enable_mcp": true,
+  "mcp_mode": "progressive",
+  "mcp_startup_timeout": 15.0,
+  "mcp_call_timeout": 30.0,
+  "mcp_teardown_timeout": 2.0,
+  "mcp_max_search_results": 20
+}

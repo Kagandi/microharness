@@ -50,6 +50,19 @@ from core.model import (
     ProviderAwareModel,
     ReasoningAwareModel,
 )
+from core.plugins import (
+    DiscoveredPlugin,
+    PluginContext,
+    PluginContribution,
+    collect_code_mode_helpers,
+    discover_plugins,
+    load_plugin_contribution,
+    load_plugin_declarative_components,
+    load_plugin_state,
+    resolve_plugin_deferral,
+    resolve_plugin_enabled,
+    should_activate_plugin,
+)
 from core.presets import (
     AgentPreset,
     discover_preset_commands,
@@ -102,6 +115,7 @@ from core.tools import (
     ReadFileTool,
     Tool,
     ToolRegistry,
+    ToolSearchTool,
     WriteFileTool,
     discover_tool_plugins,
     is_network_tool,
@@ -179,6 +193,12 @@ class Harness:
         permission_mode: str | None = None,
         checkpoints: bool | None = None,
         tool_providers: Sequence[ToolProvider] | None = None,
+        enable_plugins: bool | None = None,
+        enable_entrypoint_plugins: bool | None = None,
+        enable_code_mode: bool | None = None,
+        plugins: Mapping[str, Mapping[str, Any]] | None = None,
+        disabled_plugins: Sequence[str] | None = None,
+        plugin_options: Mapping[str, Any] | None = None,
         enable_mcp: bool | None = None,
         mcp_mode: str | None = None,
         mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
@@ -225,6 +245,14 @@ class Harness:
                 else:
                     extra_hook_items.append(item)
 
+        merged_plugin_options: dict[str, Any] = dict(plugin_options) if plugin_options else {}
+        if enable_mcp is not None:
+            merged_plugin_options["enable_mcp"] = enable_mcp
+        if mcp_mode is not None:
+            merged_plugin_options["mcp_mode"] = mcp_mode
+        if mcp_servers is not None:
+            merged_plugin_options["mcp_servers"] = mcp_servers
+
         cfg = HarnessConfig(
             sandbox=sandbox,
             docker=docker,
@@ -250,9 +278,12 @@ class Harness:
             include_inspection_tools=include_inspection_tools,
             permission_mode=permission_mode,
             checkpoints=checkpoints,
-            enable_mcp=enable_mcp,
-            mcp_mode=mcp_mode,
-            mcp_servers=mcp_servers,
+            enable_plugins=enable_plugins,
+            enable_entrypoint_plugins=enable_entrypoint_plugins,
+            enable_code_mode=enable_code_mode,
+            plugins=plugins,
+            disabled_plugins=disabled_plugins,
+            plugin_options=merged_plugin_options,
             docker_memory=docker_memory,
             docker_cpus=docker_cpus,
             docker_pids_limit=docker_pids_limit,
@@ -289,9 +320,12 @@ class Harness:
         self.include_inspection_tools = cfg.include_inspection_tools
         self.permission_mode = cfg.permission_mode
         self.checkpoints_enabled = cfg.checkpoints
-        self.enable_mcp = cfg.enable_mcp
-        self.mcp_mode = cfg.mcp_mode
-        self.mcp_servers = cfg.mcp_servers
+        self.enable_plugins = cfg.enable_plugins
+        self.enable_entrypoint_plugins = cfg.enable_entrypoint_plugins
+        self.enable_code_mode = cfg.enable_code_mode
+        self.plugin_configs = cfg.plugins
+        self.disabled_plugins = cfg.disabled_plugins
+        self.plugin_options = cfg.plugin_options
         self.explicit_tool_providers = list(tool_providers or [])
         self.confirm_handler = confirm_handler
         self.docker_memory = cfg.docker_memory
@@ -304,6 +338,12 @@ class Harness:
         if project_claim_ignored:
             print(f"⚠️ Notice: {PROJECT_TRUST_NOTICE}", file=sys.stderr)
 
+        plugin_hook_specs: list[Mapping[str, Any]] = []
+        if not isinstance(hooks, HookRegistry):
+            for p_disc in self._discover_enabled_plugins(self.explicit_workspace_dir).values():
+                for spec in p_disc.manifest.hooks:
+                    plugin_hook_specs.append(spec)
+
         if isinstance(hooks, HookRegistry):
             self.hooks = hooks
             for name in cfg.disabled_hooks:
@@ -311,7 +351,7 @@ class Harness:
         else:
             self.hooks = build_hook_registry(
                 include_defaults=cfg.include_default_hooks,
-                hook_specs=cfg.hooks,
+                hook_specs=tuple(plugin_hook_specs) + cfg.hooks,
                 extra_hooks=extra_hook_items,
                 disabled_hooks=cfg.disabled_hooks,
                 trust_project_hooks=self.trust_project_tools,
@@ -339,6 +379,7 @@ class Harness:
         self.active_loop: AgentLoop | None = None
         self.active_env: Environment | None = None
         self._active_tool_providers: list[ToolProvider] = []
+        self._provider_deferrals: dict[int, tuple[bool, frozenset[str]]] = {}
         self._initial_git_head: str | None = None
         self.checkpoint_manager: CheckpointManager | None = None
 
@@ -734,15 +775,132 @@ class Harness:
             include_workspace=self.preset.include_workspace_agents_md,
         )
 
+    def _discover_enabled_plugins(self, workspace: Path | None) -> dict[str, DiscoveredPlugin]:
+        if not self.enable_plugins:
+            return {}
+        inherit_global = self.preset.inherit_global if self.preset is not None else True
+        inherit_project = self.preset.inherit_project if self.preset is not None else True
+        global_state = load_plugin_state(self.global_dir) if inherit_global else {"plugins": {}}
+        project_state = (
+            load_plugin_state(workspace / ".microharness")
+            if (inherit_project and workspace is not None)
+            else {"plugins": {}}
+        )
+        discovered = discover_plugins(
+            workspace=workspace,
+            global_dir=self.global_dir,
+            preset=self.preset,
+            enable_entrypoint_plugins=self.enable_entrypoint_plugins,
+            inherit_global=inherit_global,
+            inherit_project=inherit_project,
+        )
+        return {
+            pid: item
+            for pid, item in discovered.items()
+            if resolve_plugin_enabled(
+                item.manifest,
+                self.layers,
+                global_state=global_state,
+                project_state=project_state,
+                explicit_disabled=self.disabled_plugins,
+                explicit_plugins=self.plugin_configs,
+            )
+        }
+
+    def _plugin_context(
+        self,
+        plugin_disc: DiscoveredPlugin,
+        *,
+        workspace: Path | None,
+        allow_network_tools: bool = True,
+        sandboxed: bool = False,
+        docker: bool = False,
+        registry_getter: Callable[[], ToolRegistry | None] | None = None,
+        plugin_mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> PluginContext:
+        merged_explicit = dict(self.plugin_options)
+        if plugin_disc.id in self.plugin_configs:
+            merged_explicit.update(self.plugin_configs[plugin_disc.id])
+        return PluginContext(
+            plugin=plugin_disc.manifest,
+            layers=self.layers,
+            explicit_config=merged_explicit,
+            trust_project_tools=self.trust_project_tools,
+            allow_network_tools=allow_network_tools,
+            sandboxed=sandboxed,
+            docker=docker,
+            preset=self.preset,
+            global_dir=self.global_dir,
+            workspace_dir=workspace,
+            registry_getter=registry_getter,
+            plugin_mcp_servers=dict(plugin_mcp_servers or {}),
+        )
+
+    def _discover_plugin_declarative(
+        self,
+        workspace: Path | None,
+        *,
+        path_base: Path | None = None,
+        env: Environment | None = None,
+        deferred_tool_names: set[str] | None = None,
+    ) -> PluginContribution:
+        """Loads directory-based plugin components (skills, subagents, commands, tools)."""
+        skills: dict[str, Skill] = {}
+        subagents: dict[str, Subagent] = {}
+        commands: dict[str, Command] = {}
+        tools: list[Tool] = []
+        target_ws = path_base or workspace
+        for item in self._discover_enabled_plugins(workspace).values():
+            manifest = item.manifest
+            if not should_activate_plugin(manifest, self.layers, self.plugin_options):
+                continue
+            if not (
+                manifest.skills_dir
+                or manifest.subagents_dir
+                or manifest.commands_dir
+                or (env is not None and manifest.tools_dir)
+            ):
+                continue
+            part = load_plugin_declarative_components(
+                manifest,
+                workspace_dir=target_ws,
+                trust_project_tools=self.trust_project_tools,
+                enable_entrypoint_plugins=self.enable_entrypoint_plugins,
+                env=env,
+                warn_untrusted=True,
+            )
+            skills.update(part.skills)
+            subagents.update(part.subagents)
+            commands.update(part.commands)
+            if part.tools:
+                defer_all, defer_names = resolve_plugin_deferral(
+                    manifest,
+                    self.layers,
+                    explicit_plugins=self.plugin_configs,
+                )
+                for tool in part.tools:
+                    if deferred_tool_names is not None and (defer_all or tool.name in defer_names):
+                        deferred_tool_names.add(tool.name)
+                tools.extend(part.tools)
+        return PluginContribution(
+            skills=skills,
+            subagents=subagents,
+            commands=commands,
+            tools=tools,
+        )
+
     def _discover_skills(
         self,
         workspace: Path | None,
         *,
         path_base: Path | None = None,
     ) -> dict[str, Skill]:
+        merged: dict[str, Skill] = dict(
+            self._discover_plugin_declarative(workspace, path_base=path_base).skills
+        )
         if self.preset is None:
-            return discover_skills(workspace, self.global_dir, path_base=path_base)
-        merged: dict[str, Skill] = {}
+            merged.update(discover_skills(workspace, self.global_dir, path_base=path_base))
+            return merged
         if self.preset.inherit_global and self.global_dir is not None:
             merged.update(discover_skills(None, self.global_dir, path_base=path_base))
         merged.update(discover_preset_skills(self.preset, path_base=path_base))
@@ -751,11 +909,22 @@ class Harness:
         return merged
 
     def _discover_subagents(self, config_ws: Path | None) -> dict[str, Subagent]:
+        plugin_subagents = self._discover_plugin_declarative(config_ws).subagents
         if self.preset is None:
-            return discover_subagents(config_ws, self.global_dir)
-        merged: dict[str, Subagent] = (
-            dict(BUILTIN_SUBAGENTS) if self.preset.include_builtin_subagents else {}
-        )
+            merged = discover_subagents(config_ws, self.global_dir)
+            # Layer plugin subagents above builtins but below global/project user subagents.
+            out = dict(BUILTIN_SUBAGENTS)
+            out.update(plugin_subagents)
+            out.update(
+                {
+                    k: v
+                    for k, v in merged.items()
+                    if k not in BUILTIN_SUBAGENTS or v != BUILTIN_SUBAGENTS[k]
+                }
+            )
+            return out
+        merged = dict(BUILTIN_SUBAGENTS) if self.preset.include_builtin_subagents else {}
+        merged.update(plugin_subagents)
         if self.preset.inherit_global and self.global_dir is not None:
             merged.update(discover_subagents(None, self.global_dir, include_builtins=False))
         merged.update(discover_preset_subagents(self.preset))
@@ -764,9 +933,10 @@ class Harness:
         return merged
 
     def _discover_commands(self, config_ws: Path | None) -> dict[str, Command]:
+        merged: dict[str, Command] = dict(self._discover_plugin_declarative(config_ws).commands)
         if self.preset is None:
-            return discover_commands(config_ws, self.global_dir)
-        merged: dict[str, Command] = {}
+            merged.update(discover_commands(config_ws, self.global_dir))
+            return merged
         if self.preset.inherit_global and self.global_dir is not None:
             merged.update(discover_commands(None, self.global_dir))
         merged.update(discover_preset_commands(self.preset))
@@ -774,15 +944,29 @@ class Harness:
             merged.update(discover_commands(config_ws, None))
         return merged
 
-    def _discover_tool_plugins(self, config_ws: Path | None, env: Environment) -> list[Tool]:
+    def _discover_tool_plugins(
+        self,
+        config_ws: Path | None,
+        env: Environment,
+        *,
+        deferred_tool_names: set[str] | None = None,
+    ) -> list[Tool]:
+        by_name: dict[str, Tool] = {}
+        for tool in self._discover_plugin_declarative(
+            config_ws,
+            env=env,
+            deferred_tool_names=deferred_tool_names,
+        ).tools:
+            by_name[tool.name] = tool
         if self.preset is None:
-            return discover_tool_plugins(
+            for tool in discover_tool_plugins(
                 workspace_dir=config_ws,
                 global_dir=self.global_dir,
                 env=env,
                 trust_project_tools=self.trust_project_tools,
-            )
-        by_name: dict[str, Tool] = {}
+            ):
+                by_name[tool.name] = tool
+            return list(by_name.values())
         if self.preset.inherit_global and self.global_dir is not None:
             for tool in discover_tool_plugins(
                 workspace_dir=None,
@@ -816,52 +1000,105 @@ class Harness:
         registry_getter: Callable[[], ToolRegistry | None] | None = None,
     ) -> list[ToolProvider]:
         providers: list[ToolProvider] = list(self.explicit_tool_providers)
-        preset_allows_mcp = True
+        existing_names = {getattr(p, "name", "") for p in providers if getattr(p, "name", "")}
+
         preset_allows_code_mode = True
         if self.preset is not None and self.preset.tools is not None:
-            preset_allows_mcp = any(
-                name in ("mcp_search", "mcp_call", "code_mode") or name.startswith("mcp__")
-                for name in self.preset.tools
-            )
             preset_allows_code_mode = "code_mode" in self.preset.tools
         can_enable_code_mode = (
             not docker and preset_allows_code_mode and registry_getter is not None
         )
-        effective_mcp_mode = (
-            "progressive"
-            if self.mcp_mode == "code_mode" and not can_enable_code_mode
-            else self.mcp_mode
-        )
-        if (
-            self.enable_mcp
-            and self.mcp_servers
-            and preset_allows_mcp
-            and not any(getattr(p, "name", "") == "mcp" for p in providers)
-        ):
-            try:
-                from plugins.mcp import create_mcp_provider
-            except ImportError:
-                create_mcp_provider = None
-            if create_mcp_provider is not None:
-                providers.append(
-                    create_mcp_provider(
-                        servers=self.mcp_servers,
-                        mode=effective_mcp_mode,
-                        trust_project_tools=self.trust_project_tools,
-                        allow_network_tools=allow_network_tools,
-                        sandboxed=sandboxed,
-                        docker=docker,
-                    )
-                )
-        wants_code_mode = self.mcp_mode == "code_mode"
-        if (
-            wants_code_mode
-            and can_enable_code_mode
-            and not any(getattr(p, "name", "") == "code_mode" for p in providers)
-        ):
-            from core.code_mode import CodeModeToolProvider
 
-            providers.append(CodeModeToolProvider(registry_getter))
+        config_ws = (
+            self._config_workspace(self.explicit_workspace_dir)
+            if self.explicit_workspace_dir
+            else None
+        )
+        enabled_plugins = self._discover_enabled_plugins(config_ws)
+
+        plugin_mcp_servers: dict[str, dict[str, Any]] = {}
+        extra_helpers: list[Any] = []
+        wants_code_mode = bool(self.enable_code_mode)
+        deferred_plugins: list[DiscoveredPlugin] = []
+
+        def _register_contrib(item: DiscoveredPlugin, contrib: PluginContribution) -> None:
+            nonlocal wants_code_mode
+            if contrib.request_code_mode:
+                wants_code_mode = True
+            for helper in contrib.code_mode_helpers:
+                extra_helpers.append(helper)
+            for srv_name, srv_spec in contrib.mcp_servers.items():
+                plugin_mcp_servers[srv_name] = dict(srv_spec)
+            defer_spec = resolve_plugin_deferral(
+                item.manifest,
+                self.layers,
+                explicit_plugins=self.plugin_configs,
+            )
+            for prov in contrib.tool_providers:
+                pname = getattr(prov, "name", "")
+                if pname and pname in existing_names:
+                    continue
+                if pname:
+                    existing_names.add(pname)
+                self._provider_deferrals[id(prov)] = defer_spec
+                providers.append(prov)
+
+        # Pass 1: unconditional plugins (may contribute mcp_servers or ToolProviders)
+        for item in enabled_plugins.values():
+            if item.manifest.activate_on_config_keys:
+                deferred_plugins.append(item)
+                continue
+            if not (
+                item.manifest.provider
+                or item.manifest.entrypoint_object
+                or item.manifest.runtime
+                or item.manifest.mcp_servers
+            ):
+                continue
+            ctx = self._plugin_context(
+                item,
+                workspace=config_ws,
+                allow_network_tools=allow_network_tools,
+                sandboxed=sandboxed,
+                docker=docker,
+                registry_getter=registry_getter,
+            )
+            _register_contrib(item, load_plugin_contribution(item.manifest, ctx))
+
+        # Pass 2: lazily activated plugins (e.g. plugins/mcp)
+        extra_keys = ("mcp_servers",) if plugin_mcp_servers else ()
+        for item in deferred_plugins:
+            if not should_activate_plugin(
+                item.manifest,
+                self.layers,
+                self.plugin_options,
+                extra_keys_present=extra_keys,
+            ):
+                continue
+            ctx = self._plugin_context(
+                item,
+                workspace=config_ws,
+                allow_network_tools=allow_network_tools,
+                sandboxed=sandboxed,
+                docker=docker,
+                registry_getter=registry_getter,
+                plugin_mcp_servers=plugin_mcp_servers,
+            )
+            _register_contrib(item, load_plugin_contribution(item.manifest, ctx))
+
+        if wants_code_mode and can_enable_code_mode and "code_mode" not in existing_names:
+            from core.code_mode import CodeModeHelper, CodeModeToolProvider
+
+            def _merged_helpers() -> list[CodeModeHelper]:
+                by_name: dict[str, CodeModeHelper] = {}
+                for h in extra_helpers:
+                    if isinstance(h, CodeModeHelper):
+                        by_name[h.name] = h
+                for h in collect_code_mode_helpers(providers):
+                    by_name[h.name] = h
+                return list(by_name.values())
+
+            providers.append(CodeModeToolProvider(registry_getter, helpers=_merged_helpers))
         return providers
 
     def _teardown_tool_providers(self) -> None:
@@ -968,7 +1205,10 @@ class Harness:
 
         # 3. Dynamic plugins auto-discovered from global, preset, and project directories
         if self.auto_discover_tools:
-            discovered = self._discover_tool_plugins(config_ws, env)
+            deferred_plugin_tool_names: set[str] = set()
+            discovered = self._discover_tool_plugins(
+                config_ws, env, deferred_tool_names=deferred_plugin_tool_names
+            )
             for t in discovered:
                 if not effective_allow_network and is_network_tool(t):
                     continue
@@ -977,7 +1217,8 @@ class Harness:
                         f"⚠️ Warning: Discovered tool plugin '{t.name}' overrides existing tool '{t.name}'.",
                         file=sys.stderr,
                     )
-                registry.register(t)
+                is_deferred = True if t.name in deferred_plugin_tool_names else None
+                registry.register(t, deferred=is_deferred)
 
         # If defaults were disabled for a preset that defines its own subagents,
         # expose SubagentTool unless disallowed by preset.tools.
@@ -990,18 +1231,34 @@ class Harness:
             if preset_subagents:
                 registry.register(_make_subagent_tool(preset_subagents))
 
-        # 4. Lifecycle-managed ToolProviders (e.g., bundled plugins/mcp.py or custom providers)
+        # 4. Lifecycle-managed ToolProviders (e.g., bundled plugins/mcp or custom providers)
         for provider in tool_providers:
+            defer_all, defer_names = self._provider_deferrals.get(
+                id(provider), (False, frozenset())
+            )
             for t in provider.get_tools():
                 if not effective_allow_network and is_network_tool(t):
                     continue
-                registry.register(t)
+                is_deferred = True if (defer_all or t.name in defer_names) else None
+                registry.register(t, deferred=is_deferred)
 
         # 5. Preset tool allow-list (keep 'finish' intact when required)
         if self.preset is not None and self.preset.tools is not None:
             registry.filter_names(self.preset.tools)
 
-        # 6. Explicit completion tool for autonomous runs unless already supplied
+        # 6. Generic tool_search helper when discoverable deferred tools are registered
+        if (
+            registry.discoverable_deferred_tools()
+            and "tool_search" not in registry
+            and (
+                self.preset is None
+                or self.preset.tools is None
+                or "tool_search" in self.preset.tools
+            )
+        ):
+            registry.register(ToolSearchTool(registry))
+
+        # 7. Explicit completion tool for autonomous runs unless already supplied
         if require_finish_tool and "finish" not in registry:
             registry.register(FinishTool())
 
@@ -1161,6 +1418,12 @@ class Harness:
                 and (summary := provider.prompt_summary())
                 and summary.strip()
             ]
+            deferred_count = len(tool_registry.discoverable_deferred_tools())
+            if deferred_count > 0 and "tool_search" in tool_registry:
+                provider_summaries.append(
+                    f"Deferred tools available ({deferred_count} tools hidden from upfront schemas): "
+                    "use `tool_search` to inspect schemas and activate matching tools."
+                )
             active_system_prompt = self._build_system_prompt(
                 workspace,
                 system_prompt,

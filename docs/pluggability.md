@@ -89,11 +89,14 @@ class StatusTool:
         return 0, f"{service}: healthy"
 ```
 
-### Implementing a `ToolProvider`
+### Implementing a `ToolProvider` & `CodeModeHelperProvider`
 
-`ToolProvider` (`core/protocols.py`) supplies lifecycle-managed sets of tools (used internally by `plugins/mcp.py` for MCP):
+`ToolProvider` (`core/protocols.py`) supplies lifecycle-managed sets of tools (used by [`plugins/mcp/`](https://github.com/Kagandi/microharness/tree/main/plugins/mcp) and user-installed plugins in `~/.microharness/plugins/`). Providers can also implement `CodeModeHelperProvider.get_code_mode_helpers()` to contribute Python client helpers into `code_mode`:
 
 ```python
+from core.code_mode import CodeModeHelper
+
+
 class MyToolProvider:
     name = "custom-provider"
 
@@ -101,6 +104,15 @@ class MyToolProvider:
 
     def get_tools(self):
         return [StatusTool()]
+
+    def get_code_mode_helpers(self):
+        return [
+            CodeModeHelper(
+                name="service",
+                code="class _Svc:\n    def status(self, name): return tools.call('service_status', service=name)\nservice = _Svc()\n",
+                description="`service.status(name)`",
+            )
+        ]
 
     def prompt_summary(self) -> str:
         return "Custom internal service tools available."
@@ -110,6 +122,8 @@ class MyToolProvider:
 
 harness = Harness(model=my_model, tool_providers=[MyToolProvider()])
 ```
+
+See [Plugin System](plugins.md) for packaging bundles (`plugin.json`), CLI/TUI management (`microharness plugin ...`, `/plugin`), and isolated `uv`/`stdio` plugin runtimes.
 
 ---
 

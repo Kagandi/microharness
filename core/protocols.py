@@ -137,3 +137,10 @@ class ToolProvider(Protocol):
     def prompt_summary(self) -> str: ...
 
     def teardown(self) -> None: ...
+
+
+@runtime_checkable
+class CodeModeHelperProvider(Protocol):
+    """Optional capability for a ToolProvider to inject helpers into ``code_mode``."""
+
+    def get_code_mode_helpers(self) -> Sequence[Any]: ...
