@@ -72,3 +72,14 @@ In the interactive CLI or TUI:
 ```
 
 Tab autocomplete works for `/agent` names in the TUI, and live child-step action lines stream inline while a subagent executes.
+
+---
+
+## Empirical Guidelines & Cost Trade-Offs
+
+Findings from `DeepSWE-mini` multi-agent sweeps and frontier cost simulations highlight when subagent delegation helps vs. hurts:
+
+- **Match model size to role:** Small local models (e.g., `1.7B`) handle bounded read-only `explore` searches cleanly, but spin in long loops when assigned mutating `worker` edits.
+- **Avoid tight `max_steps` caps on `explore` and `reviewer`:** Small step caps (`15`–`35`) often halt `reviewer` mid-inspection before returning a synthesis. Leave `max_steps` unset or use generous insurance caps (`100`+).
+- **Cross-model review beats same-model review:** A `reviewer` sharing the implementer's model family tends to share its blind spots, whereas an asymmetric cross-model critic catches subtle edge-case bugs (e.g., `bandit`, `valibot`, `koota`). Keep in mind that sequential review waits exceeding 5 minutes expire the parent loop's `5m` KV cache.
+- **When `Main + Explore + Workers` pays off:** Orchestrating workers for small single-repo bugfixes can burn more parent output tokens planning and reviewing than solving directly—and under frontier pricing (`$5/$25` or `$4/$20` per 1M tokens), keeping a full-context frontier parent orchestrating cheap `hy4-flash` workers roughly doubles total simulated cost (`~$97 -> ~$199` across 15 `DeepSWE-mini` tasks). Subagent workers pay for themselves when delegation collapses the parent's own context and step count on large multi-module repositories, or when inverting the flow (**fast cheap main + frontier review/escalation** on unresolved failures, cutting simulated frontier cost by `41%–80%`).

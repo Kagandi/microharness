@@ -108,6 +108,19 @@ Recorded runs from `~/.microharness/experiments.csv` under Docker sandboxing (`-
 | `yaegi-go-embed-directives` | PASS (1.00) | PASS (1.00) | PASS (1.00) |
 <!-- BENCHMARK_RESULTS:END -->
 
+### Cost & Token Economics
+
+Published `DeepSWE-mini` runs prioritize affordable fast models over flagship pricing:
+
+- **`exp-hy4-skilled-v0123`** (`tencent/hy4-flash`, `$0.035/$0.0015/$0.1405` per 1M tokens): **`$0.3409` total** (`$0.0284/pass`) across 15 tasks (`100.81M` prompt tokens, `97.6%` cached, `769.7k` completion tokens). Removing bloated main-loop schemas (`--no-tool-docs` + opt-in `--inspection-tools` in `v0.1.23`) lifted the exact same 3-skill preset from `7/15 (46.7%, $0.3655)` in `v0.1.22` to **`12/15 (80.0%, $0.3409)`** in fewer steps (`1,236` vs. `1,500` for `hy4-solo`).
+- **`exp-hy4-solo-v0123`** (`tencent/hy4-flash`): **`$0.3759` total** (`$0.0376/pass`) across 15 tasks (`115.56M` prompt tokens, `97.6%` cached, `782.9k` completion tokens).
+- **`deepseek-flash-suite`** (`deepseek-flash` off-peak `$0.15/$0.003/$0.60`): **`$1.3198`** across the 15 ARM64-compatible tasks (`11/15`, `$1.44–$2.87` across all 16 tasks off-peak → peak).
+
+### Methodology & Reading Benchmark Numbers
+
+- **`N=1` variance:** Single 15-task sweeps are directional (`N=1`) engineering signals rather than statistical proof. Individual boundary edge cases routinely flip a repository between `1.00` and `0.99` (`34/35`); multi-seed `pass@k` runs are required for final comparative claims.
+- **Network isolation matters:** On `deepseek-flash`, allowing unrestricted container networking inflated the pass rate to **`13/16 (81.25%)`**, compared to **`11/16 (68.75%)`** under `--docker-network none`. Always enforce `--docker-network none` for honest local-only evaluation.
+
 ### Updating Published Results
 
 After completing a new benchmark sweep, regenerate the summary and per-task tables directly from your local experiment CSVs (without exposing local trace or workspace paths) by running:

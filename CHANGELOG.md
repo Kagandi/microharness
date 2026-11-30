@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Harness engineering & economics documentation (`docs/architecture.md`, `docs/benchmarks.md`, `docs/subagents.md`, `docs/presets.md`):** Documented `edit_file` and `--no-tool-docs` schema minimalism, deterministic tombstoning vs. LLM summarization, the `7.5`-ping prompt-cache break-even formula and gateway replica/wait caveats, DeepSWE-mini cost/token breakdowns with `N=1` variance and `--docker-network none` notes, and empirical multi-agent cost/role heuristics.
+
 ## [0.2.2] - 2026-11-30
 
 ### Added
