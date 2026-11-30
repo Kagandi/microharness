@@ -1,14 +1,6 @@
 name: Docs
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "docs/**"
-      - "mkdocs.yml"
-      - "pyproject.toml"
-      - "uv.lock"
-      - ".github/workflows/docs.yml"
   pull_request:
     branches: [main]
     paths:
@@ -17,16 +9,30 @@ on:
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/docs.yml"
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref, tag, or commit SHA to build"
+        required: false
+        type: string
+        default: ""
+      deploy:
+        description: "Deploy built documentation to GitHub Pages"
+        required: false
+        type: boolean
+        default: true
   workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref, branch, or tag to build and deploy (defaults to workflow branch)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
   pages: write
   id-token: write
-
-concurrency:
-  group: pages
-  cancel-in-progress: false
 
 jobs:
   build:
@@ -34,6 +40,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
@@ -50,20 +58,23 @@ jobs:
         run: uv run --no-sync mkdocs build --strict
 
       - name: Setup Pages
-        if: github.event_name != 'pull_request'
+        if: ${{ github.event_name == 'workflow_dispatch' || inputs.deploy == true }}
         uses: actions/configure-pages@v5
 
       - name: Upload Pages artifact
-        if: github.event_name != 'pull_request'
+        if: ${{ github.event_name == 'workflow_dispatch' || inputs.deploy == true }}
         uses: actions/upload-pages-artifact@v3
         with:
           path: site
 
   deploy:
     name: Deploy to GitHub Pages
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: ${{ github.event_name == 'workflow_dispatch' || inputs.deploy == true }}
     needs: build
     runs-on: ubuntu-latest
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
