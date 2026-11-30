@@ -48,9 +48,16 @@ This page covers the internal subsystems inside `core/` that form the harness ch
 
 When a tool output exceeds `max_tool_tokens` (default `8000` in `core/defaults.json`):
 
-1. `ToolRegistry` keeps the **head + tail** within budget.
+1. `ToolRegistry` keeps the **head + tail** within budget (`1/3` head + `2/3` tail).
 2. The complete raw output is spilled to `~/.microharness/runs/<run_id>/logs/` so the project workspace stays clean.
 3. The model receives the exact spilled log path so it can inspect specific line ranges with `read_file` on demand.
+
+### Tool Schema Minimalism (`edit_file`, `--no-tool-docs`, `--inspection-tools`)
+
+Tool schemas directly shape model behavior and prompt cost:
+
+- **Focused `edit_file(path, edits)` schema:** Retaining legacy optional `old_str`/`new_str` fields caused `hy4-flash` to emit `0/116` multi-hunk calls on `koota`; requiring `edits=[...]` flipped adoption to `50%` (`26/52` calls), cutting `edit_file` calls by `55.2%` and total steps by `35.9%`.
+- **Lean main-agent loop:** Keeping `grep`, `glob`, and `git_read` opt-in on `bash`-capable main agents (`--inspection-tools`) while omitting redundant prose tool manuals (`--no-tool-docs`) reduced `Mini-SWE` prompt tokens by `59.6%` (`227,974 -> 92,155`).
 
 ---
 
@@ -60,6 +67,7 @@ When a tool output exceeds `max_tool_tokens` (default `8000` in `core/defaults.j
 
 - **Immutable Prefix Until 80% (`trigger_ratio = 0.80`)**: Earlier turns are **never mutated** before the compaction threshold. Keeping the prefix byte-identical preserves provider KV prefix caching across turns (routinely yielding 80%+ cached prompt tokens).
 - **Proactive Compaction**: At 80% utilization, `Memory` preserves the system prompt, initial task, and recent working turns (`keep_recent_turns = 4`), collapses older tool outputs into enriched tombstones referencing their spilled log files, strips transient `<think>...</think>` / `<thinking>...</thinking>` blocks from older assistant turns, and maintains a `[Session Files Modified: ...]` ledger.
+- **Deterministic Tombstoning vs. LLM Summarization**: Compaction collapses old observations deterministically in `<1ms` for `$0` rather than calling an LLM summarizer—avoiding round-trip latency and preventing summarized paraphrases from hallucinating file paths, flags, or error offsets when raw logs remain on disk.
 
 ---
 
@@ -72,6 +80,9 @@ Prompt cache strategies are configured declaratively per provider in [`core/prov
 - **`off`**: Disables explicit cache breakpoints.
 
 Switch live during a session with `/cache [5m|1h|off]` or at startup via `--cache-ttl`.
+
+- **Break-Even Math (`5m` vs. `1h`):** An extended `1h` cache write costs a `0.75x` upfront premium over `5m` (`2.00x - 1.25x` base input rate), while a cached keep-alive ping (`max_tokens=1`) costs `0.10x`. Dividing `0.75 / 0.10 = 7.5 pings` means periodic `5m` heartbeats stay cheaper than switching to `1h` for up to `7–8` intervals (~`34–35` minutes of continuous pauses).
+- **Gateway Replicas & Subagent Wait Latency:** Even with a 100% byte-identical prompt prefix, multi-replica API gateways can drop cache hits across replicas compared to direct single-replica endpoints (`64.9%` vs. `86.0%–99.0%`). Likewise, synchronous subagent or command waits longer than 5 minutes will evict the parent's `5m` KV cache before the next parent step.
 
 ---
 
