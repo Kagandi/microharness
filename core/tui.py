@@ -568,6 +568,10 @@ class TUIState:
         self.turn_active: bool = False
         self.spinner_frame: int = 0
         self.spinner_elapsed: float = 0.0
+        self._stream_active: bool = False
+        self._stream_reasoning: str = ""
+        self._stream_text: str = ""
+        self._stream_tool_calls: dict[int, tuple[str, int]] = {}
 
     def advance_spinner(self, elapsed: float) -> None:
         """Advances the spinner frame once per whole elapsed interval."""
@@ -852,6 +856,69 @@ class TUIState:
                 self.lines.append(TUILine(text=line, tag="system"))
             self.scroll_offset = 0
 
+    def begin_stream(self) -> None:
+        """Clears ephemeral stream buffers and marks live streaming active."""
+        with self._lock:
+            self._stream_active = True
+            self._stream_reasoning = ""
+            self._stream_text = ""
+            self._stream_tool_calls = {}
+            self.scroll_offset = 0
+
+    def append_stream_reasoning(self, delta: str) -> None:
+        """Appends an incremental reasoning delta to the live stream preview."""
+        if not delta:
+            return
+        with self._lock:
+            self._stream_active = True
+            self._stream_reasoning += delta
+
+    def append_stream_text(self, delta: str) -> None:
+        """Appends an incremental assistant text delta to the live stream preview."""
+        if not delta:
+            return
+        with self._lock:
+            self._stream_active = True
+            self._stream_text += delta
+
+    def update_stream_tool(self, index: int, name: str | None, args_delta_len: int = 0) -> None:
+        """Tracks live progress of a streaming tool-call argument payload."""
+        with self._lock:
+            self._stream_active = True
+            prev_name, prev_chars = self._stream_tool_calls.get(index, ("", 0))
+            resolved_name = name or prev_name or f"tool#{index + 1}"
+            self._stream_tool_calls[index] = (
+                resolved_name,
+                prev_chars + max(0, args_delta_len),
+            )
+
+    def end_stream(self) -> None:
+        """Clears ephemeral stream buffers once the final step transcript renders."""
+        with self._lock:
+            self._stream_active = False
+            self._stream_reasoning = ""
+            self._stream_text = ""
+            self._stream_tool_calls = {}
+
+    def _build_stream_lines_locked(self) -> list[TUILine]:
+        """Builds ephemeral transcript lines for the active stream (caller holds _lock)."""
+        lines: list[TUILine] = []
+        if self._stream_reasoning.strip():
+            non_empty = [ln.strip() for ln in self._stream_reasoning.splitlines() if ln.strip()]
+            latest = non_empty[-1] if non_empty else self._stream_reasoning.strip()
+            if len(latest) > 100:
+                latest = "…" + latest[-99:]
+            lines.append(TUILine(text=f"Thinking: {latest}", tag="thought"))
+        if self._stream_text:
+            lines.append(TUILine(text="", tag="dim"))
+            for raw_line in self._stream_text.split("\n"):
+                lines.append(TUILine(text=raw_line, tag="agent"))
+        if self._stream_tool_calls:
+            for _idx, (name, arg_chars) in sorted(self._stream_tool_calls.items()):
+                suffix = f" ({arg_chars} chars)" if arg_chars > 0 else ""
+                lines.append(TUILine(text=f"Preparing {name}…{suffix}", tag="thought"))
+        return lines
+
     def update_status(
         self, stats: dict[str, Any], cache_stats: dict[str, Any] | None = None
     ) -> None:
@@ -875,6 +942,8 @@ class TUIState:
         """Wraps transcript lines to fit the specified column width."""
         with self._lock:
             lines_snapshot = list(self.lines)
+            if self._stream_active:
+                lines_snapshot.extend(self._build_stream_lines_locked())
         wrapped: list[tuple[str, str]] = []
         eff_width = max(10, width - 3)
 

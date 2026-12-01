@@ -8,16 +8,29 @@ turn abort handling.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from typing import Any
 
+from core.defaults import load_defaults
 from core.hooks import POST_TURN, PRE_TURN, HookContext, HookOutcome, HookRegistry
 from core.loop import AgentLoop
 from core.memory import Memory
-from core.protocols import CancellableModel, Model, ModelCancelledError
+from core.protocols import CancellableModel, Model, ModelCancelledError, StreamingModel
 from core.tracer import Tracer, _format_action_summary, _pair_calls_with_results, _preview
-from core.types import Message, StepTrace
+from core.types import (
+    STREAM_DONE,
+    STREAM_REASONING,
+    STREAM_TEXT,
+    STREAM_TOOL_CALL,
+    Message,
+    StepTrace,
+    StreamEvent,
+)
 
+_DEFAULTS = load_defaults()
+DEFAULT_STREAM: bool = bool(_DEFAULTS["stream"])
+STREAM_REDRAW_INTERVAL: float = float(_DEFAULTS["stream_redraw_interval"])
 MAX_STEPS_PER_TURN = 30
 THOUGHT_PREVIEW_CHARS = 80
 ERROR_PREVIEW_CHARS = 60
@@ -49,6 +62,7 @@ class TuiTurnRunner:
         tui: Any,
         cache_stats: Callable[[], dict[str, Any]],
         step_index: int = 1,
+        stream: bool = DEFAULT_STREAM,
     ):
         self.model = model
         self.loop = loop
@@ -58,6 +72,8 @@ class TuiTurnRunner:
         self.tui = tui
         self.cache_stats = cache_stats
         self.step_index = step_index
+        self.stream = bool(stream)
+        self._last_stream_redraw: float = 0.0
 
     def refresh(self) -> None:
         """Updates the status area and requests a redraw from the main UI thread."""
@@ -99,19 +115,77 @@ class TuiTurnRunner:
             self._remove_cancel_probe()
             self.refresh()
 
+    def _on_stream_event(self, event: StreamEvent) -> None:
+        """Routes incremental model stream events into TUIState and schedules throttled redraws."""
+        if event.kind == STREAM_REASONING:
+            if hasattr(self.state, "append_stream_reasoning"):
+                self.state.append_stream_reasoning(event.text)
+        elif event.kind == STREAM_TEXT:
+            if hasattr(self.state, "append_stream_text"):
+                self.state.append_stream_text(event.text)
+        elif event.kind == STREAM_TOOL_CALL:
+            if hasattr(self.state, "update_stream_tool") and event.tool_index is not None:
+                self.state.update_stream_tool(
+                    event.tool_index, event.tool_name, len(event.arguments_delta)
+                )
+        elif event.kind == STREAM_DONE:
+            if hasattr(self.state, "end_stream"):
+                self.state.end_stream()
+            if hasattr(self.tui, "request_redraw"):
+                self.tui.request_redraw()
+            elif getattr(self.tui, "stdscr", None):
+                self.tui.draw(self.tui.stdscr)
+            return
+        else:
+            return
+
+        now = time.monotonic()
+        if (
+            self._last_stream_redraw == 0.0
+            or (now - self._last_stream_redraw) >= STREAM_REDRAW_INTERVAL
+        ):
+            self._last_stream_redraw = now
+            if hasattr(self.tui, "request_redraw"):
+                self.tui.request_redraw()
+            elif getattr(self.tui, "stdscr", None):
+                self.tui.draw(self.tui.stdscr)
+
     def _step_once(self) -> bool:
         """Runs a single step and renders it. Returns False when the turn should stop."""
+        use_stream = self.stream and isinstance(self.model, StreamingModel)
+        prev_on_stream = getattr(self.loop, "on_stream", None) if use_stream else None
+        if use_stream:
+            self._last_stream_redraw = 0.0
+            if hasattr(self.state, "begin_stream"):
+                self.state.begin_stream()
+            self.loop.on_stream = self._on_stream_event
+
+        step_result: tuple[bool, StepTrace] | None = None
+        step_exc: BaseException | None = None
         try:
-            is_finished, step_trace = self.loop.step(step_index=self.step_index)
-        except ModelCancelledError:
-            self.abort_turn("cancelled by user (Esc)", at_step=self.step_index)
-            return False
-        except KeyboardInterrupt:
-            self.abort_turn("interrupted by user (Ctrl+C)", at_step=self.step_index)
-            return False
-        except Exception as exc:
-            self.state.add_error(f"Step {self.step_index} error: {exc}")
-            return False
+            step_result = self.loop.step(step_index=self.step_index)
+        except BaseException as exc:
+            step_exc = exc
+        finally:
+            if use_stream:
+                self.loop.on_stream = prev_on_stream
+                if hasattr(self.state, "end_stream"):
+                    self.state.end_stream()
+
+        if step_exc is not None:
+            if isinstance(step_exc, ModelCancelledError):
+                self.abort_turn("cancelled by user (Esc)", at_step=self.step_index)
+                return False
+            if isinstance(step_exc, KeyboardInterrupt):
+                self.abort_turn("interrupted by user (Ctrl+C)", at_step=self.step_index)
+                return False
+            if isinstance(step_exc, Exception):
+                self.state.add_error(f"Step {self.step_index} error: {step_exc}")
+                return False
+            raise step_exc
+
+        assert step_result is not None
+        is_finished, step_trace = step_result
 
         self.tracer.record_step(step_trace)
         self.step_index += 1

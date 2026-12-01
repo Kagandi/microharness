@@ -13,6 +13,12 @@ def utc_timestamp() -> str:
 
 ASSISTANT_EXTRA_KEYS: tuple[str, ...] = ("reasoning_content", "reasoning", "reasoning_details")
 
+STREAM_TEXT = "text"
+STREAM_REASONING = "reasoning"
+STREAM_TOOL_CALL = "tool_call"
+STREAM_USAGE = "usage"
+STREAM_DONE = "done"
+
 DOOM_LOOP = "doom_loop"
 HOOK_BLOCKED = "hook_blocked"
 
@@ -48,6 +54,19 @@ class ToolCall:
     name: str
     arguments: dict[str, Any]
     extra_content: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class StreamEvent:
+    """One incremental event emitted while streaming a model generation step."""
+
+    kind: str  # "text" | "reasoning" | "tool_call" | "usage" | "done"
+    text: str = ""
+    tool_index: int | None = None
+    tool_call_id: str | None = None
+    tool_name: str | None = None
+    arguments_delta: str = ""
+    usage: dict[str, Any] | None = None
 
 
 @dataclass

@@ -12,6 +12,7 @@ from core.protocols import (
     RateLimitAwareModel,
     ReasoningAwareModel,
     ResettableModel,
+    StreamingModel,
     UsageReportingModel,
 )
 from core.types import Message, ToolCall
@@ -26,6 +27,9 @@ class FullFeaturedModel:
     total_rate_limit_wait_s = 12.5
 
     def generate(self, messages, tools):
+        return "ok", []
+
+    def generate_stream(self, messages, tools, on_event=None):
         return "ok", []
 
     def reset(self):
@@ -66,6 +70,7 @@ class MinimalModel:
 class TestCapabilityProtocols(unittest.TestCase):
     ALL_PROTOCOLS = (
         Model,
+        StreamingModel,
         ResettableModel,
         CacheAwareModel,
         ReasoningAwareModel,
@@ -144,6 +149,15 @@ class TestCapabilityProtocols(unittest.TestCase):
 
         self.assertIsInstance(ValidProvider(), ToolProvider)
         self.assertNotIsInstance(MissingTeardown(), ToolProvider)
+
+    def test_builtin_models_streaming_protocol_compliance(self):
+        """Invariant: HttpChatModel satisfies StreamingModel while MockModel stays plain Model."""
+        from core.model import HttpChatModel, MockModel
+
+        http_model = HttpChatModel(base_url="http://localhost:8000/v1", model="test")
+        mock_model = MockModel([("ok", [])])
+        self.assertIsInstance(http_model, StreamingModel)
+        self.assertNotIsInstance(mock_model, StreamingModel)
 
 
 if __name__ == "__main__":
