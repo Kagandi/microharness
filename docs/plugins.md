@@ -137,13 +137,20 @@ Plugins that require third-party packages can declare `dependencies` and `runtim
       "SERVICE_API_KEY": "env:SERVICE_API_KEY"
     },
     "allow_in_sandbox": false,
-    "requires_network": true
+    "requires_network": true,
+    "sandbox": {
+      "mode": "auto",
+      "filesystem": "workspace-ro",
+      "network": "allowlist",
+      "allowed_hosts": ["api.example.com"]
+    }
   }
 }
 ```
 
 - **`protocol: "jsonrpc-stdio"`**: `core/plugins.py` launches the process via `StdioPluginToolProvider`, performs `initialize` and `tools/list` over newline-delimited JSON-RPC 2.0, exposes each returned tool (`annotations.readOnlyHint` enforced in `read-only` mode), and shuts down the subprocess on `teardown()`.
-- **`protocol: "mcp-stdio"`**: Contributes the resolved command as a stdio MCP server handled by `plugins/mcp/`.
+- **`protocol: "mcp-stdio"`**: Contributes the resolved command (with `plugin.path` granted read-only inside OS sandboxes and stripped host `os.environ`) as a stdio MCP server handled by `plugins/mcp/`.
+- **`sandbox`**: Optional granular sandbox policy (`mode`, `filesystem`, `read_paths`, `write_paths`, `network`, `allowed_hosts`, `env_passthrough`, `inherit_host_env`) enforced via `core/sandbox.py` under `--sandbox` / `--docker`.
 - **`type: "uv"`**: Uses `uv run --no-project --with <dep>...` (or a pre-created `<plugin>/.venv` via `prepare_plugin_venv`), keeping dependencies isolated per plugin.
 
 ---

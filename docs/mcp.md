@@ -1,6 +1,6 @@
 # Model Context Protocol (MCP) & Python Code Mode
 
-`microharness` ships a zero-dependency, lazy-loaded MCP first-party plugin ([`plugins/mcp/`](https://github.com/Kagandi/microharness/tree/main/plugins/mcp)) built on Python's standard library (`subprocess`, `urllib.request`, `threading`) and paired with optional Python Code Mode ([`core/code_mode.py`](https://github.com/Kagandi/microharness/blob/main/core/code_mode.py)).
+`microharness` ships a zero-dependency, lazy-loaded MCP first-party plugin ([`plugins/mcp/`](https://github.com/Kagandi/microharness/tree/main/plugins/mcp)) built on Python's standard library (`subprocess`, `urllib.request`, `threading`, plus [`core/sandbox.py`](https://github.com/Kagandi/microharness/blob/main/core/sandbox.py)) and paired with optional Python Code Mode ([`core/code_mode.py`](https://github.com/Kagandi/microharness/blob/main/core/code_mode.py)).
 
 - `core/` remains strictly MCP-agnostic: `plugins/mcp/plugin.json` declares its defaults (`plugins/mcp/defaults.json`), CLI flags (`--no-mcp`, `--mcp-mode`), `agent.md` frontmatter keys, and `CodeModeHelperProvider` (`mcp`) via the generic [Plugin System](plugins.md).
 - Only MCP **Tools** (`initialize`, `tools/list` with pagination, `tools/call`) are exposed in v1.
@@ -92,9 +92,43 @@ Both `"env"` (for `stdio`) and `"headers"` (for HTTP/SSE) support reading secret
 | `mode` | string | inherits `mcp_mode` | Per-server override: `"progressive"`, `"direct"`, or `"code_mode"` (`"direct": true` also accepted) |
 | `enabled` | bool | `true` | Set `false` in a higher layer (e.g. `.microharness/config.json`) to suppress an inherited server |
 | `required` | bool | `false` | If `true`, startup fails fast if the server errors; default `false` warns to `stderr` and continues |
-| `allow_in_sandbox` | bool | `false` | Allow host `stdio` in `--sandbox` / `--docker`, or host HTTP in `--docker` |
+| `allow_in_sandbox` | bool | `false` | Legacy bypass: allow unsandboxed host `stdio` in `--sandbox` / `--docker`, or host HTTP in `--docker` without `sandbox.allowed_hosts` |
+| `sandbox` | bool / string / object | `mode="auto"` | Granular per-server sandbox policy (`mode`, `filesystem`, `read_paths`, `write_paths`, `network`, `allowed_hosts`, `env_passthrough`, `inherit_host_env`; defaults in `plugins/mcp/defaults.json`) |
 | `startup_timeout` | float | `15.0` | Timeout in seconds for startup / `initialize` / `tools/list` (`mcp_startup_timeout` in `plugins/mcp/defaults.json`) |
 | `call_timeout` | float | `30.0` | Timeout in seconds for `tools/call` (`mcp_call_timeout` in `plugins/mcp/defaults.json`) |
+
+### Per-Server Sandbox Policy (`sandbox`)
+
+Each server entry in `mcp_servers` accepts an optional `sandbox` policy (boolean shorthand, mode string, or object; layers deep-merge per server):
+
+```jsonc
+{
+  "mcp_servers": {
+    "workspace-tools": {
+      "command": "python3",
+      "args": ["tools/mcp_server.py"],
+      "env": {
+        "TOOL_TOKEN": "env:TOOL_TOKEN"
+      },
+      "sandbox": {
+        "mode": "auto",               // "auto" | "docker" | "os" | "sandbox-exec" | "bwrap" | "off"
+        "filesystem": "workspace-ro", // "workspace" | "workspace-ro" | "none"
+        "read_paths": [],
+        "write_paths": [],
+        "network": "none",            // "none" | "allowlist" | "full" | "inherit"
+        "allowed_hosts": [],          // e.g. ["api.github.com", "*.example.com:8443"]
+        "env_passthrough": [],        // extra host env vars to forward into the sandbox
+        "inherit_host_env": false     // strip host os.environ secrets by default
+      }
+    }
+  }
+}
+```
+
+- **`mode: "auto"` (default)**: Under `--sandbox` / `--docker`, `stdio` servers are automatically sandboxed (`docker exec -i` inside the active container under `--docker`, or macOS `sandbox-exec` / Linux `bwrap` under `--sandbox`) when they are workspace-local, `project`-scoped, or declare an explicit `sandbox` policy; unannotated global host `stdio` servers are skipped unless an explicit `sandbox` policy or `allow_in_sandbox: true` is configured. Fails closed if an eligible server cannot be sandboxed.
+- **`filesystem` / `read_paths` / `write_paths`**: Controls workspace access (`"workspace"`, `"workspace-ro"`, `"none"`) and optional host paths for OS-sandboxed `stdio` servers. Automatically downgraded to read-only under `ReadOnlyEnvironment`. Under `--docker`, explicit `filesystem: "none"` or `filesystem: "workspace-ro"` fails closed when the container mounts `/workspace` read-write.
+- **`network` / `allowed_hosts`**: `stdio` servers default to `network: "none"` inside sandboxes; on macOS `sandbox-exec`, `network: "allowlist"` pairs Seatbelt localhost restrictions with a stdlib HTTP/CONNECT allowlist proxy (`_HostAllowlistProxy`). Under `--docker`, `network: "allowlist"` (for `stdio`) and explicit `network: "none"` on containers started without `--docker-network none` fail closed. For HTTP/SSE servers, `allowed_hosts` validates the target URL, HTTP redirects, and legacy SSE `endpoint` events (allowing explicitly allowlisted HTTP/SSE servers in `--docker` unless `--docker-network none` or `--no-network-tools` disables network tools).
+- **`env_passthrough` / `inherit_host_env`**: Sandboxed processes strip host `os.environ` secrets by default (`sandbox_safe_env_keys` in `core/defaults.json`), passing only resolved `env` entries (`env:VAR`) and declared `env_passthrough` variable names (passed to `docker exec` via `-e KEY` environment forwarding so values stay out of host process `argv`).
 
 ---
 
@@ -104,16 +138,17 @@ Both `"env"` (for `stdio`) and `"headers"` (for HTTP/SSE) support reading secret
 | :--- | :--- | :--- | :--- |
 | `"progressive"` *(default)* | `mcp_search`, `mcp_call` | • 1-line-per-server prompt index (`~20` tokens/server)<br>• Works in `--docker`, `--permission-mode read-only`, and `worker` subagents<br>• Per-tool `readOnlyHint` enforcement in `ask` / `read-only` mode<br>• Reliable typed JSON args even on smaller models | • +1 discovery step (`mcp_search`) before calling an unfamiliar tool<br>• Multi-step loops require 1 LLM turn per tool call; large outputs enter `Memory` (up to `max_tool_tokens`) |
 | `"direct"` | `mcp__<server>__<tool>` | • Zero `mcp_search` discovery overhead<br>• Native `modifies_files` / `parallel_safe` flags per tool in `ToolRegistry` | • Injects every tool's full JSON schema into every prompt turn (can add 5k–15k+ tokens for 30+ tool servers like `chrome-devtools-mcp`) |
-| `"code_mode"` | `mcp_search`, `code_mode` (`mcp_call` deferred) | • Batch loops, pagination, and joins inside a single Python turn<br>• Filter/distill huge outputs (e.g. DOM/API responses) in Python before printing to `Memory`<br>• Also works standalone without `mcp_servers` for batching local tools (`read_file`, `grep`, etc.) | • Runs host Python (not a VM sandbox); disabled in `--docker`, `read-only`, and child subagents, and always prompts in `ask` mode<br>• Collapses individual tool traces behind `● CodeMode (N lines)`<br>• Weaker models can hit script/syntax errors on simple 1-call tasks |
+| `"code_mode"` | `mcp_search`, `code_mode` (`mcp_call` deferred) | • Batch loops, pagination, and joins inside a single Python turn<br>• Filter/distill huge outputs (e.g. DOM/API responses) in Python before printing to `Memory`<br>• Runs inside `--docker` (including `--docker-network none`) and OS `--sandbox` over the `stdio` JSON-RPC bridge<br>• Also works standalone without `mcp_servers` for batching local tools (`read_file`, `grep`, etc.) | • Disabled in `read-only` and child subagents; always prompts in `ask` mode<br>• Collapses individual tool traces behind `● CodeMode (N lines)`<br>• Weaker models can hit script/syntax errors on simple 1-call tasks |
 
-*(Note: `"code_mode"` is an execution/orchestration mode rather than a VM security sandbox — see [Security and Environment Boundaries](#security-and-environment-boundaries).)*
+*(Note: Under `--docker` and OS `--sandbox`, `code_mode` executes inside the container or OS sandbox over newline-delimited JSON-RPC `stdio`; on unsandboxed host runs it uses the local authenticated `127.0.0.1` bridge — see [Security and Environment Boundaries](#security-and-environment-boundaries).)*
 
 Top-level config keys (also configurable via CLI flags or `agent.md` frontmatter):
 
 - `"enable_mcp"`: `true` (default) or `false` (`--no-mcp`)
 - `"mcp_mode"`: `"progressive"` (default), `"direct"`, or `"code_mode"` (`--mcp-mode <mode>`) — `"code_mode"` enables the `code_mode` Python batching tool (works both with MCP and standalone for local tools)
+- `"code_mode_bridge"` / `"code_mode_sandbox"`: Optional top-level overrides (defaults in `core/defaults.json`: `"auto"` bridge and `{mode: "auto", filesystem: "workspace", network: "none"}` sandbox; project-level overrides require `--trust-project-tools`). Explicit `"code_mode_sandbox"` policies fail closed if the requested sandbox backend is unavailable.
 
-When `"mcp_mode": "code_mode"` is active, scripts execute via `python3` in the workspace with pre-injected helpers talking over a loopback HTTP bridge (`127.0.0.1` + per-run `Bearer` token) backed by `ToolRegistry.dispatch()`:
+When `"mcp_mode": "code_mode"` is active, scripts execute via Python in the active environment (container `docker exec -i` or OS sandbox over `stdio` JSON-RPC, or host subprocess over `127.0.0.1` loopback HTTP) with pre-injected helpers backed by `ToolRegistry.dispatch()`:
 
 - `tools.list()`, `tools.call(name, **kwargs)`, `tools.try_call(name, **kwargs)`
 - `mcp.search(query="", server=None, limit=None)`, `mcp.call(server, tool, **kwargs)`, `mcp.call_json(server, tool, **kwargs)`
@@ -129,15 +164,15 @@ When `"mcp_mode": "code_mode"` is active, scripts execute via `python3` in the w
 
 2. **Why `"progressive"` is the default (not `"direct"` or `"code_mode"`)**
    - **`progressive` vs `direct`**: Modern MCP servers often ship 20–50 tools (e.g. `chrome-devtools-mcp` ships 33 tools = ~19–29 KB of JSON schemas). Progressive disclosure replaces all of those up-front schemas with a 1-line index + ranked `mcp_search`, preserving prompt tokens across multi-turn sessions while keeping `"direct"` available per server for small 1–2 tool servers.
-   - **`progressive` vs `code_mode`**: Host Python execution carries a wider security/permission surface (`modifies_files=True`, blocked in `read-only` and `--docker`) and adds subprocess/bridge complexity that isn't justified for simple 1–2 tool queries. Making `"progressive"` the default gives safe, granular `readOnlyHint` enforcement everywhere out of the box, while `"code_mode"` remains one flag away for heavy batching.
+   - **`progressive` vs `code_mode`**: Python script execution carries a wider execution surface (`modifies_files=True`, blocked in `read-only`) and adds subprocess/bridge complexity that isn't justified for simple 1–2 tool queries. Making `"progressive"` the default gives safe, granular `readOnlyHint` enforcement everywhere out of the box, while `"code_mode"` remains one flag away (and now runs inside `--docker` and OS `--sandbox` via `stdio` JSON-RPC) for heavy batching.
 
 3. **Why `deferred` tool registration exists (`ToolRegistry`)**
-   - Under `mcp_mode="code_mode"`, `mcp_call` is registered with `deferred=True`: hidden from `to_openai_schemas()` and `to_system_prompt_snippet()`, yet still dispatchable through `ToolRegistry.dispatch()` over `_ToolBridgeServer`.
+   - Under `mcp_mode="code_mode"`, `mcp_call` is registered with `deferred=True`: hidden from `to_openai_schemas()` and `to_system_prompt_snippet()`, yet still dispatchable through `ToolRegistry.dispatch()` over `_ToolBridgeDispatcher`.
    - Routing `code_mode` through `ToolRegistry.dispatch()` rather than calling Python objects directly guarantees `PRE_TOOL`/`POST_TOOL` hooks, `GuardedEnvironment` confirmations, and output spillover apply identically across direct, progressive, and scripted calls.
 
-4. **Why `code_mode` uses a loopback host bridge instead of a Wasm/V8 isolate**
-   - Capability-isolated runtimes (V8 isolates, Pyodide Wasm, Deno) require non-stdlib runtimes. Under the zero-dependency rule, `core/code_mode.py` runs `[sys.executable, "-c", ...]` with an allowlisted `os.environ` (stripping parent API keys/tokens) and a per-run `secrets.token_urlsafe(32)` bearer token on `127.0.0.1` — explicitly treating host `code_mode` under the same trust model as `bash` rather than pretending it is a VM sandbox.
-   - True capability-sandboxed `code_mode` (or dependency-bearing plugins) belongs in external isolated plugins (tracked in [Issue #43](https://github.com/Kagandi/microharness/issues/43)).
+4. **Why `code_mode` pairs an authenticated `stdio` JSON-RPC bridge with OS/Docker sandboxing**
+   - Capability-isolated Wasm/V8 runtimes require third-party dependencies. Under the zero-dependency rule, `core/code_mode.py` + `core/sandbox.py` isolate execution using `docker exec -i` (under `--docker`, including `--docker-network none`) or OS sandboxes (`sandbox-exec` / `bwrap` under `--sandbox`) communicating over newline-delimited JSON-RPC `stdio` (isolating `fd 0`/`fd 1` for protocol traffic while redirecting script `stdout` to `stderr`), falling back to an allowlisted `os.environ` + `127.0.0.1` bearer-token bridge only on unsandboxed host runs.
+   - All sandbox operational defaults (`code_mode_bridge`, `code_mode_sandbox_*`, `sandbox_safe_env_keys`, `mcp_sandbox_*`) live declaratively in `core/defaults.json` and `plugins/mcp/defaults.json`.
 
 5. **KV-cache vs. eager observation pruning**
    - Ranked `mcp_search` (stopword-filtered token scoring, `$schema` stripped, compact JSON) keeps schema lookup small (~3 KB instead of 29 KB fallback dumps).
@@ -186,8 +221,7 @@ harness = Harness(
   - `read-only` (and `read_only=True` subagents): blocks `code_mode` and any MCP tool where `annotations.readOnlyHint` is not `true` (`mcp_search` and `readOnlyHint: true` tools remain allowed).
   - `ask`: prompts for confirmation before running `code_mode` or any MCP tool without `readOnlyHint: true`.
 - **Network / Sandbox / Docker**:
-  - `--no-network-tools` (or `--docker-network none`) skips `http` / `sse` MCP servers.
-  - `--sandbox` isolates the working directory only (`bash` and `code_mode` still run on the host; use `--docker` for OS/filesystem/network sandboxing). `code_mode` strips inherited host secrets from `os.environ` (`API_KEY`/`TOKEN` etc. stay invisible to scripts while bridged tools still run in parent), but is not a capability-isolated VM sandbox.
-  - `--sandbox` skips host `stdio` servers unless `"allow_in_sandbox": true`.
-  - `--docker` skips host `stdio` and host `http` / `sse` servers (unless `"allow_in_sandbox": true`), disables `code_mode`, and automatically downgrades `mcp_mode="code_mode"` to `"progressive"`.
+  - `--no-network-tools` (or `--docker-network none`) skips all `http` / `sse` MCP servers (even if `allow_in_sandbox` or `sandbox.allowed_hosts` is set) and disables network access for sandboxed `stdio` servers.
+  - `--sandbox` automatically runs sandbox-capable `stdio` MCP servers (workspace-local, `project`-scoped, or explicitly declaring `sandbox`) and `code_mode` inside an OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) scoped to the workspace with `network="none"` and stripped host secrets by default; unannotated global host `stdio` servers are skipped unless `"sandbox"` or `"allow_in_sandbox": true` is set.
+  - `--docker` runs sandbox-capable `stdio` MCP servers and `code_mode` inside the active container via `docker exec -i` (`code_mode` communicates over the authenticated `stdio` JSON-RPC bridge so `--docker-network none` remains completely airtight); unannotated global host `stdio` servers and host `http` / `sse` servers stay skipped in `--docker` unless `sandbox` (`sandbox.allowed_hosts` for HTTP/SSE) or `"allow_in_sandbox": true` is configured (and network tools are enabled).
 - **Subagents**: `explore` and `reviewer` keep their minimal local tool allowlist; `worker` inherits active MCP tools (never `code_mode`, which is blocked in child subagents so child tool allowlists cannot be bypassed).

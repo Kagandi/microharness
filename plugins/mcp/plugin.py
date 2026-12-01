@@ -58,9 +58,7 @@ def create_mcp_plugin(ctx: PluginContext) -> PluginContribution:
         )
         preset_allows_code_mode = "code_mode" in ctx.preset.tools
 
-    can_enable_code_mode = (
-        not ctx.docker and preset_allows_code_mode and ctx.registry_getter is not None
-    )
+    can_enable_code_mode = preset_allows_code_mode and ctx.registry_getter is not None
     effective_mcp_mode = (
         "progressive" if mcp_mode == "code_mode" and not can_enable_code_mode else mcp_mode
     )

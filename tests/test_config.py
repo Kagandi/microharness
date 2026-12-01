@@ -606,11 +606,28 @@ class TestDeclarativeDefaults(unittest.TestCase):
         self.assertEqual(DEFAULT_MAX_HOOK_OUTPUT_CHARS, raw["max_hook_output_chars"])
         self.assertEqual(DEFAULT_MAX_EMPTY_NUDGES, raw["max_empty_nudges"])
         self.assertEqual(SEARCH_LIMIT, raw["session_search_limit"])
-        from core.code_mode import DEFAULT_CODE_MODE_MAX_TIMEOUT, DEFAULT_CODE_MODE_TIMEOUT
+        from core.code_mode import (
+            DEFAULT_CODE_MODE_BRIDGE,
+            DEFAULT_CODE_MODE_MAX_TIMEOUT,
+            DEFAULT_CODE_MODE_SANDBOX_FILESYSTEM,
+            DEFAULT_CODE_MODE_SANDBOX_MODE,
+            DEFAULT_CODE_MODE_SANDBOX_NETWORK,
+            DEFAULT_CODE_MODE_TEARDOWN_TIMEOUT,
+            DEFAULT_CODE_MODE_TIMEOUT,
+        )
         from core.plugins import DEFAULT_PLUGIN_INSTALL_TIMEOUT, DEFAULT_PLUGIN_RUNTIME_TIMEOUT
+        from core.sandbox import (
+            DEFAULT_SANDBOX_PROXY_TIMEOUT,
+            DEFAULT_SANDBOX_SAFE_ENV_KEYS,
+            DEFAULT_SANDBOX_TEARDOWN_TIMEOUT,
+        )
         from plugins.mcp import (
             DEFAULT_MCP_CALL_TIMEOUT,
             DEFAULT_MCP_MAX_SEARCH_RESULTS,
+            DEFAULT_MCP_SANDBOX_FILESYSTEM,
+            DEFAULT_MCP_SANDBOX_INHERIT_HOST_ENV,
+            DEFAULT_MCP_SANDBOX_MODE,
+            DEFAULT_MCP_SANDBOX_NETWORK,
             DEFAULT_MCP_STARTUP_TIMEOUT,
             DEFAULT_MCP_TEARDOWN_TIMEOUT,
         )
@@ -618,6 +635,14 @@ class TestDeclarativeDefaults(unittest.TestCase):
 
         self.assertEqual(DEFAULT_CODE_MODE_TIMEOUT, raw["code_mode_timeout"])
         self.assertEqual(DEFAULT_CODE_MODE_MAX_TIMEOUT, raw["code_mode_max_timeout"])
+        self.assertEqual(DEFAULT_CODE_MODE_TEARDOWN_TIMEOUT, raw["code_mode_teardown_timeout"])
+        self.assertEqual(DEFAULT_CODE_MODE_BRIDGE, raw["code_mode_bridge"])
+        self.assertEqual(DEFAULT_CODE_MODE_SANDBOX_MODE, raw["code_mode_sandbox_mode"])
+        self.assertEqual(DEFAULT_CODE_MODE_SANDBOX_FILESYSTEM, raw["code_mode_sandbox_filesystem"])
+        self.assertEqual(DEFAULT_CODE_MODE_SANDBOX_NETWORK, raw["code_mode_sandbox_network"])
+        self.assertEqual(DEFAULT_SANDBOX_SAFE_ENV_KEYS, tuple(raw["sandbox_safe_env_keys"]))
+        self.assertEqual(DEFAULT_SANDBOX_PROXY_TIMEOUT, raw["sandbox_proxy_timeout"])
+        self.assertEqual(DEFAULT_SANDBOX_TEARDOWN_TIMEOUT, raw["sandbox_teardown_timeout"])
         self.assertEqual(DEFAULT_PLUGIN_INSTALL_TIMEOUT, raw["plugin_install_timeout"])
         self.assertEqual(DEFAULT_PLUGIN_RUNTIME_TIMEOUT, raw["plugin_runtime_timeout"])
         self.assertNotIn("mcp_startup_timeout", raw)
@@ -629,6 +654,12 @@ class TestDeclarativeDefaults(unittest.TestCase):
         self.assertEqual(DEFAULT_MCP_CALL_TIMEOUT, mcp_raw["mcp_call_timeout"])
         self.assertEqual(DEFAULT_MCP_TEARDOWN_TIMEOUT, mcp_raw["mcp_teardown_timeout"])
         self.assertEqual(DEFAULT_MCP_MAX_SEARCH_RESULTS, mcp_raw["mcp_max_search_results"])
+        self.assertEqual(DEFAULT_MCP_SANDBOX_MODE, mcp_raw["mcp_sandbox_mode"])
+        self.assertEqual(DEFAULT_MCP_SANDBOX_FILESYSTEM, mcp_raw["mcp_sandbox_filesystem"])
+        self.assertEqual(DEFAULT_MCP_SANDBOX_NETWORK, mcp_raw["mcp_sandbox_network"])
+        self.assertEqual(
+            DEFAULT_MCP_SANDBOX_INHERIT_HOST_ENV, mcp_raw["mcp_sandbox_inherit_host_env"]
+        )
         mem = Memory(system_prompt="s", user_prompt="u")
         self.assertEqual(mem.max_context_tokens, 262144)
         self.assertEqual(mem.trigger_ratio, 0.80)

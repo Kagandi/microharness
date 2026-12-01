@@ -1005,9 +1005,7 @@ class Harness:
         preset_allows_code_mode = True
         if self.preset is not None and self.preset.tools is not None:
             preset_allows_code_mode = "code_mode" in self.preset.tools
-        can_enable_code_mode = (
-            not docker and preset_allows_code_mode and registry_getter is not None
-        )
+        can_enable_code_mode = preset_allows_code_mode and registry_getter is not None
 
         config_ws = (
             self._config_workspace(self.explicit_workspace_dir)
@@ -1098,7 +1096,40 @@ class Harness:
                     by_name[h.name] = h
                 return list(by_name.values())
 
-            providers.append(CodeModeToolProvider(registry_getter, helpers=_merged_helpers))
+            trusted_layers: list[Mapping[str, Any]] = [self.layers.global_config]
+            if self.layers.preset_scope == "global" or self.trust_project_tools:
+                trusted_layers.append(self.layers.preset_config)
+            if self.trust_project_tools:
+                trusted_layers.append(self.layers.project_config)
+
+            raw_bridge: Any = None
+            raw_sandbox: Any = None
+            for layer in trusted_layers:
+                if not isinstance(layer, Mapping):
+                    continue
+                if layer.get("code_mode_bridge") is not None:
+                    raw_bridge = layer["code_mode_bridge"]
+                if "code_mode_sandbox" in layer and layer["code_mode_sandbox"] is not None:
+                    layer_sb = layer["code_mode_sandbox"]
+                    if isinstance(raw_sandbox, dict) and isinstance(layer_sb, Mapping):
+                        raw_sandbox = {**raw_sandbox, **layer_sb}
+                    elif isinstance(layer_sb, Mapping):
+                        raw_sandbox = dict(layer_sb)
+                    else:
+                        raw_sandbox = layer_sb
+
+            cm_kwargs: dict[str, Any] = {
+                "helpers": _merged_helpers,
+                "sandboxed": sandboxed,
+                "docker": docker,
+                "allow_network_tools": allow_network_tools,
+            }
+            if raw_bridge is not None:
+                cm_kwargs["bridge"] = str(raw_bridge)
+            if raw_sandbox is not None:
+                cm_kwargs["sandbox_policy"] = raw_sandbox
+
+            providers.append(CodeModeToolProvider(registry_getter, **cm_kwargs))
         return providers
 
     def _teardown_tool_providers(self) -> None:

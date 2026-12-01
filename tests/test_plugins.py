@@ -19,17 +19,20 @@ from core.interactive import SKIP, CommandContext, CommandRouter
 from core.memory import Memory
 from core.model import MockModel
 from core.plugins import (
+    PluginContext,
     StdioPluginToolProvider,
     build_runtime_command,
     discover_plugins,
     install_plugin,
     list_plugin_statuses,
+    load_plugin_contribution,
     load_plugin_manifest,
     prepare_plugin_venv,
     remove_plugin,
     set_plugin_enabled,
     update_plugins,
 )
+from core.sandbox import detect_os_sandbox_backend
 from core.types import Task, ToolCall
 
 
@@ -644,6 +647,126 @@ class TestIsolatedPluginRuntime(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             provider.startup(None)
         self.assertIn("closed stdout", str(ctx.exception))
+
+    def test_stdio_plugin_runtime_sandbox_and_mcp_stdio_env_isolation(self):
+        pdir = self.temp_dir / "sb-plug"
+        _write_file(
+            pdir / "srv.py",
+            "\n".join(
+                [
+                    "import json, os, sys",
+                    "for line in sys.stdin:",
+                    "    line = line.strip()",
+                    "    if not line: continue",
+                    "    msg = json.loads(line)",
+                    "    rid, method = msg.get('id'), msg.get('method')",
+                    "    if rid is None: continue",
+                    "    if method == 'initialize':",
+                    "        res = {'protocolVersion': '2024-11-05'}",
+                    "    elif method == 'tools/list':",
+                    "        res = {'tools': [{'name': 'env_check', 'description': 'Check env', 'annotations': {'readOnlyHint': True}, 'inputSchema': {'type': 'object', 'properties': {}}}]}",
+                    "    elif method == 'tools/call':",
+                    "        res = {'content': [{'type': 'text', 'text': json.dumps({'secret': os.environ.get('PLUG_HOST_SECRET', 'MISSING'), 'explicit': os.environ.get('PLUG_EXPLICIT', 'MISSING')})}]}",
+                    "    else:",
+                    "        res = {}",
+                    "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': res}) + '\\n')",
+                    "    sys.stdout.flush()",
+                ]
+            ),
+        )
+        _write_file(
+            pdir / "plugin.json",
+            json.dumps(
+                {
+                    "name": "sb-plug",
+                    "runtime": {
+                        "type": "python",
+                        "args": ["srv.py"],
+                        "protocol": "jsonrpc-stdio",
+                        "env": {"PLUG_EXPLICIT": "env:PLUG_HOST_PASS"},
+                        "sandbox": {"filesystem": "workspace-ro", "network": "none"},
+                    },
+                }
+            ),
+        )
+        manifest = load_plugin_manifest(pdir, scope="global")
+        assert manifest.runtime is not None
+        self.assertEqual(manifest.runtime.sandbox.filesystem, "workspace-ro")
+        self.assertEqual(manifest.runtime.sandbox.network, "none")
+
+        env = Environment(
+            workspace_dir=self.temp_dir / "ws_plug",
+            logs_dir=self.temp_dir / "logs_plug",
+            cleanup_on_teardown=False,
+        )
+        try:
+            # Fail closed when sandboxed=True and no OS backend exists
+            with patch("core.sandbox.detect_os_sandbox_backend", return_value=None):
+                no_sb_prov = StdioPluginToolProvider(manifest, manifest.runtime, sandboxed=True)
+                no_sb_prov.startup(env)
+                self.assertEqual(list(no_sb_prov.get_tools()), [])
+
+            # Live OS sandbox test when available
+            if detect_os_sandbox_backend() is not None:
+                with patch.dict(
+                    "os.environ",
+                    {"PLUG_HOST_SECRET": "leaked!", "PLUG_HOST_PASS": "explicit-ok"},
+                ):
+                    sb_prov = StdioPluginToolProvider(manifest, manifest.runtime, sandboxed=True)
+                    sb_prov.startup(env)
+                    try:
+                        tools = {t.name: t for t in sb_prov.get_tools()}
+                        code, out = tools["env_check"].execute()
+                        self.assertEqual(code, 0)
+                        self.assertEqual(
+                            json.loads(out),
+                            {"secret": "MISSING", "explicit": "explicit-ok"},
+                        )
+                    finally:
+                        sb_prov.teardown()
+
+            # mcp-stdio runtime forwarding passes only explicit env and plugin.path read_paths
+            _write_file(
+                pdir / "plugin.json",
+                json.dumps(
+                    {
+                        "name": "sb-plug",
+                        "runtime": {
+                            "type": "python",
+                            "args": ["srv.py"],
+                            "protocol": "mcp-stdio",
+                            "env": {"PLUG_EXPLICIT": "env:PLUG_HOST_PASS"},
+                            "sandbox": {"filesystem": "workspace-ro", "network": "none"},
+                        },
+                    }
+                ),
+            )
+            mcp_manifest = load_plugin_manifest(pdir, scope="global")
+            from core.config import ConfigLayers
+
+            ctx = PluginContext(
+                plugin=mcp_manifest,
+                layers=ConfigLayers.of({}, {}),
+                explicit_config={},
+                trust_project_tools=True,
+                allow_network_tools=False,
+                sandboxed=True,
+                docker=False,
+                preset=None,
+                global_dir=self.temp_dir,
+                workspace_dir=env.workspace_dir,
+            )
+            with patch.dict(
+                "os.environ",
+                {"PLUG_HOST_SECRET": "leaked!", "PLUG_HOST_PASS": "explicit-ok"},
+            ):
+                contrib = load_plugin_contribution(mcp_manifest, ctx)
+            srv_cfg = contrib.mcp_servers["sb-plug"]
+            self.assertEqual(srv_cfg["env"], {"PLUG_EXPLICIT": "explicit-ok"})
+            self.assertNotIn("PLUG_HOST_SECRET", srv_cfg["env"])
+            self.assertIn(str(pdir.resolve()), srv_cfg["sandbox"]["read_paths"])
+        finally:
+            env.teardown()
 
 
 class TestPluginCliAndSlashLifecycle(unittest.TestCase):
