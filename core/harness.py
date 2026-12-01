@@ -73,7 +73,7 @@ from core.presets import (
     resolve_preset,
 )
 from core.prompts import DEFAULT_SYSTEM_PROMPT, build_system_prompt, load_agents_instructions
-from core.protocols import ToolProvider
+from core.protocols import StreamCallback, StreamingModel, ToolProvider
 from core.providers import (
     ModelRequest,
     build_model_from_spec,
@@ -88,6 +88,7 @@ from core.providers import (
     resolve_provider,
 )
 from core.session import (
+    CliStreamRenderer,
     find_recent_sessions,
     load_session,
     rate_limit_wait,
@@ -207,6 +208,7 @@ class Harness:
         docker_cpus: float | None = None,
         docker_pids_limit: int | None = None,
         preset: AgentPreset | str | Path | None = None,
+        stream: bool | None = None,
     ):
         self.model = model
         self.explicit_workspace_dir = Path(workspace_dir).resolve() if workspace_dir else None
@@ -287,6 +289,7 @@ class Harness:
             docker_memory=docker_memory,
             docker_cpus=docker_cpus,
             docker_pids_limit=docker_pids_limit,
+            stream=stream,
         ).resolve(self.layers)
 
         self.sandbox = cfg.sandbox
@@ -331,6 +334,7 @@ class Harness:
         self.docker_memory = cfg.docker_memory
         self.docker_cpus = cfg.docker_cpus
         self.docker_pids_limit = cfg.docker_pids_limit
+        self.stream: bool = cfg.stream
 
         self.trust_project_tools, project_claim_ignored = resolve_project_tool_trust(
             trust_project_tools, self.layers
@@ -457,6 +461,15 @@ class Harness:
         if isinstance(self.active_env, GuardedEnvironment):
             self.active_env.mode = normalized
         return normalized
+
+    def get_stream(self) -> bool:
+        """Returns whether live SSE streaming is enabled for this harness."""
+        return bool(getattr(self, "stream", True))
+
+    def set_stream(self, enabled: bool) -> bool:
+        """Enables or disables live SSE streaming for subsequent steps."""
+        self.stream = bool(enabled)
+        return self.stream
 
     def undo(self) -> UndoResult:
         """Reverts workspace changes (and turn memory) to the latest pre-turn checkpoint."""
@@ -1495,8 +1508,17 @@ class Harness:
         deadline: float | None = None,
         on_finish: Callable[[str], None] | None = None,
         require_finish_tool: bool = False,
+        on_stream: StreamCallback | None = None,
     ) -> tuple[bool, str, int]:
         """Drives the agent loop for up to max_steps with retries."""
+        effective_stream = on_stream
+        if (
+            effective_stream is None
+            and self.stream
+            and self.verbose
+            and isinstance(self.model, StreamingModel)
+        ):
+            effective_stream = CliStreamRenderer()
         outcome = run_steps(
             self.model,
             loop,
@@ -1508,6 +1530,7 @@ class Harness:
             retry_delay=self.step_retry_delay,
             on_finish=on_finish,
             require_finish_tool=require_finish_tool,
+            on_stream=effective_stream,
         )
         return outcome.finished, outcome.reason, outcome.next_step
 
@@ -1780,6 +1803,7 @@ class Harness:
                 tui=tui,
                 cache_stats=self.get_cache_stats,
                 step_index=turns.step_index,
+                stream=self.stream,
             )
             router.ctx.runner = runner
 

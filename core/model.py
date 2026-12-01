@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import copy
+import http.client
+import itertools
 import json
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field
 from typing import Any
 
 from core import config
@@ -25,6 +28,8 @@ from core.protocols import (
     RateLimitAwareModel,
     ReasoningAwareModel,
     ResettableModel,
+    StreamCallback,
+    StreamingModel,
     UsageReportingModel,
 )
 from core.providers import (
@@ -36,7 +41,16 @@ from core.providers import (
     resolve_provider,
     seed_user_providers,
 )
-from core.types import ASSISTANT_EXTRA_KEYS, Message, ToolCall
+from core.types import (
+    ASSISTANT_EXTRA_KEYS,
+    STREAM_REASONING,
+    STREAM_TEXT,
+    STREAM_TOOL_CALL,
+    STREAM_USAGE,
+    Message,
+    StreamEvent,
+    ToolCall,
+)
 from core.usage import UsageTelemetry
 
 
@@ -128,12 +142,16 @@ __all__ = [
     "RateLimitError",
     "ReasoningAwareModel",
     "ResettableModel",
+    "StreamCallback",
+    "StreamEvent",
+    "StreamingModel",
     "UsageReportingModel",
     "RetryPolicy",
     "build_model_from_spec",
     "extract_retry_delay",
     "find_provider_by_endpoint",
     "get_available_models_from_config",
+    "iter_sse_data",
     "load_builtin_providers",
     "load_provider_registry",
     "normalize_cache_ttl",
@@ -187,6 +205,214 @@ def _extract_context_window(entry: Any) -> int | None:
     return None
 
 
+def iter_sse_data(
+    lines: Iterable[bytes | str],
+    *,
+    on_line: Callable[[], None] | None = None,
+) -> Iterator[str]:
+    """Yields JSON/text payloads from an OpenAI-compatible Server-Sent Events stream.
+
+    Invokes ``on_line`` on every incoming line (including keepalive comments and
+    blank delimiters) so cooperative cancellation and deadlines can abort a
+    stalled or slow stream promptly. Stops immediately when ``[DONE]`` arrives.
+    """
+    data_lines: list[str] = []
+    for raw_item in lines:
+        if on_line is not None:
+            on_line()
+        raw_str = (
+            raw_item.decode("utf-8", errors="replace")
+            if isinstance(raw_item, (bytes, bytearray))
+            else str(raw_item)
+        )
+        line = raw_str.rstrip("\r\n")
+        if line == "":
+            if data_lines:
+                payload = "\n".join(data_lines)
+                data_lines.clear()
+                if payload.strip() == "[DONE]":
+                    return
+                yield payload
+            continue
+        if line.startswith(":"):
+            continue
+        field_name, sep, value = line.partition(":")
+        if not sep:
+            field_name, value = line, ""
+        elif value.startswith(" "):
+            value = value[1:]
+        if field_name == "data":
+            data_lines.append(value)
+
+    if data_lines:
+        payload = "\n".join(data_lines)
+        if payload.strip() != "[DONE]":
+            yield payload
+
+
+def _merge_reasoning_details(acc: list[Any], incoming: list[Any]) -> str:
+    """Merges incremental ``reasoning_details`` entries in-place and returns new text."""
+    extracted: list[str] = []
+    for item in incoming:
+        if not isinstance(item, dict):
+            acc.append(item)
+            continue
+
+        for text_key in ("text", "summary"):
+            text_val = item.get(text_key)
+            if isinstance(text_val, str) and text_val:
+                extracted.append(text_val)
+
+        item_type = item.get("type")
+        existing: dict[str, Any] | None = None
+        if "index" in item and item["index"] is not None:
+            target_idx = item["index"]
+            for candidate in acc:
+                if not isinstance(candidate, dict):
+                    continue
+                if candidate.get("index") == target_idx and (
+                    item_type is None
+                    or candidate.get("type") is None
+                    or candidate.get("type") == item_type
+                ):
+                    existing = candidate
+                    break
+        elif "id" in item and item["id"] is not None:
+            target_id = item["id"]
+            for candidate in acc:
+                if not isinstance(candidate, dict):
+                    continue
+                if candidate.get("id") == target_id and (
+                    item_type is None
+                    or candidate.get("type") is None
+                    or candidate.get("type") == item_type
+                ):
+                    existing = candidate
+                    break
+        elif (
+            acc
+            and isinstance(acc[-1], dict)
+            and acc[-1].get("type") == item_type
+            and item_type in ("reasoning.text", "reasoning.summary")
+            and "index" not in acc[-1]
+            and "id" not in acc[-1]
+        ):
+            existing = acc[-1]
+
+        if existing is None:
+            acc.append(copy.deepcopy(item))
+            continue
+
+        for key, val in item.items():
+            if key in ("text", "summary"):
+                if isinstance(val, str):
+                    prev = existing.get(key)
+                    if prev is None or isinstance(prev, str):
+                        existing[key] = (prev or "") + val
+            elif key == "data":
+                if isinstance(val, str) and val:
+                    prev = existing.get("data")
+                    if not prev:
+                        existing["data"] = val
+                    elif isinstance(prev, str) and prev != val and "index" in item:
+                        existing["data"] = prev + val
+            elif val is not None:
+                existing[key] = copy.deepcopy(val)
+
+    return "".join(extracted)
+
+
+def _extract_reasoning_display(extra_fields: dict[str, Any]) -> str:
+    """Extracts human-readable reasoning text from opaque assistant replay fields."""
+    rc = extra_fields.get("reasoning_content")
+    if isinstance(rc, str) and rc:
+        return rc
+    r = extra_fields.get("reasoning")
+    if isinstance(r, str) and r:
+        return r
+    rd = extra_fields.get("reasoning_details")
+    if isinstance(rd, list):
+        parts: list[str] = []
+        for item in rd:
+            if not isinstance(item, dict):
+                continue
+            for key in ("text", "summary"):
+                val = item.get(key)
+                if isinstance(val, str) and val:
+                    parts.append(val)
+        return "".join(parts)
+    return ""
+
+
+_STREAM_REJECTION_HINTS: tuple[str, ...] = (
+    "stream",
+    "stream_options",
+    "include_usage",
+    "unknown",
+    "unrecognized",
+    "unsupported",
+    "extra",
+    "additional",
+)
+
+
+def _is_stream_rejection_candidate(status_code: int | None, body: str) -> bool:
+    """True when an HTTP error plausibly rejects streaming or ``stream_options``."""
+    if status_code == 501:
+        return True
+    if status_code not in (400, 422):
+        return False
+    lowered = (body or "").lower()
+    return any(hint in lowered for hint in _STREAM_REJECTION_HINTS)
+
+
+def _is_explicit_stream_rejection(status_code: int | None, body: str) -> bool:
+    """True when an HTTP rejection explicitly rejects ``stream: true`` rather than ``stream_options``."""
+    if status_code == 501:
+        return True
+    lowered = (body or "").lower()
+    if "stream_options" in lowered or "include_usage" in lowered:
+        return False
+    return "stream" in lowered
+
+
+class _StreamRejectedError(RuntimeError):
+    """Internal sentinel raised when an endpoint rejects a streaming request."""
+
+    def __init__(
+        self,
+        status_code: int,
+        body: str,
+        original: Exception,
+        *,
+        emitted_any: bool = False,
+    ):
+        super().__init__(str(original))
+        self.status_code = status_code
+        self.body = body
+        self.original = original
+        self.emitted_any = emitted_any
+
+
+@dataclass
+class _StreamAccumulator:
+    """Mutable per-attempt SSE accumulation state across chunks."""
+
+    content_parts: list[str] = field(default_factory=list)
+    reasoning_content_parts: list[str] = field(default_factory=list)
+    reasoning_parts: list[str] = field(default_factory=list)
+    reasoning_opaque: Any = None
+    reasoning_details: list[Any] = field(default_factory=list)
+    tool_calls: dict[int, dict[str, Any]] = field(default_factory=dict)
+    tool_id_to_index: dict[str, int] = field(default_factory=dict)
+    last_usage: dict[str, Any] | None = None
+    emitted_any: bool = False
+
+    @property
+    def has_content_or_tools(self) -> bool:
+        return bool(self.content_parts or self.tool_calls)
+
+
 class HttpChatModel(UsageTelemetry):
     """A generic HTTP model client for any OpenAI-compatible completions endpoint.
 
@@ -215,6 +441,8 @@ class HttpChatModel(UsageTelemetry):
         auth_scheme: str = "bearer",
         auth_options: dict[str, Any] | None = None,
         auth_secrets: dict[str, Any] | None = None,
+        supports_streaming: bool | None = None,
+        supports_stream_usage: bool | None = None,
     ):
         clean_url = base_url.rstrip("/")
         # Automatically handle both base URL and full /chat/completions URL
@@ -244,11 +472,33 @@ class HttpChatModel(UsageTelemetry):
         self.reasoning_effort = normalize_reasoning_effort(reasoning_effort)
         self.reasoning_format = (reasoning_format or default_reasoning_format).lower()
         self.cache_strategy = (cache_strategy or default_cache_strategy).lower()
+        raw_streaming = (
+            supports_streaming
+            if supports_streaming is not None
+            else profile.get("supports_streaming")
+        )
+        self.supports_streaming: bool = (
+            config._coerce_bool(raw_streaming)
+            if raw_streaming is not None
+            else config._coerce_bool(_DEFAULTS["stream"])
+        )
+        raw_stream_usage = (
+            supports_stream_usage
+            if supports_stream_usage is not None
+            else profile.get("supports_stream_usage")
+        )
+        self.supports_stream_usage: bool = (
+            config._coerce_bool(raw_stream_usage)
+            if raw_stream_usage is not None
+            else config._coerce_bool(_DEFAULTS["stream_include_usage"])
+        )
         self._init_cache_telemetry(cache_ttl)
         self._cancel_probe: Callable[[], bool] | None = None
         self._last_assistant_fields: dict[str, Any] = {}
         self._context_window_probed: bool = False
         self._cached_context_window: int | None = None
+        self._streaming_rejected: bool = False
+        self._stream_usage_rejected: bool = False
 
     def _models_endpoint(self) -> str | None:
         """Returns the sibling `/models` URL when `endpoint` ends with `/chat/completions`."""
@@ -375,7 +625,12 @@ class HttpChatModel(UsageTelemetry):
         return headers
 
     def _build_payload(
-        self, messages: list[Message], tools: list[dict[str, Any]]
+        self,
+        messages: list[Message],
+        tools: list[dict[str, Any]],
+        *,
+        stream: bool = False,
+        include_usage: bool = False,
     ) -> dict[str, Any]:
         formatted_messages: list[dict[str, Any]] = []
         system_cached = False
@@ -442,6 +697,12 @@ class HttpChatModel(UsageTelemetry):
             else:
                 payload["tools"] = tools
             payload["tool_choice"] = "auto"
+
+        if stream:
+            payload["stream"] = True
+            if include_usage:
+                payload["stream_options"] = {"include_usage": True}
+
         return payload
 
     def _secrets_for_attempt(self) -> dict[str, Any]:
@@ -450,6 +711,44 @@ class HttpChatModel(UsageTelemetry):
         if "api_key" not in secrets and self.api_key:
             secrets["api_key"] = self.api_key
         return secrets
+
+    def _build_signed_request(
+        self,
+        body_bytes: bytes,
+        headers: dict[str, str] | None = None,
+    ) -> urllib.request.Request:
+        """Builds and signs a POST request so timestamped auth stays fresh across retries."""
+        base_headers = self._build_headers()
+        if headers:
+            base_headers.update(headers)
+        secrets = self._secrets_for_attempt()
+        # Fail closed: every non-local request is signed, so a bearer
+        # client without a key raises instead of sending an unsigned
+        # request. Local endpoints (the Connection.is_local substrings)
+        # keep their legacy keyless behavior.
+        endpoint_lower = (self.endpoint or "").lower()
+        is_local = (
+            "localhost" in endpoint_lower
+            or "127.0.0.1" in endpoint_lower
+            or "::1" in endpoint_lower
+        )
+        if is_local:
+            signed_headers = base_headers
+        else:
+            signed_headers = get_signer(self.auth_scheme).sign(
+                method="POST",
+                url=self.endpoint,
+                headers=base_headers,
+                body=body_bytes,
+                options=self.auth_options,
+                secrets=secrets,
+            )
+        return urllib.request.Request(
+            self.endpoint,
+            data=body_bytes,
+            headers=signed_headers,
+            method="POST",
+        )
 
     def _send_request(self, payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
         """Posts the payload, retrying transient failures under :attr:`retry`.
@@ -463,37 +762,7 @@ class HttpChatModel(UsageTelemetry):
         for attempt in range(self.retry.max_attempts):
             # Honour a pending cancel before spending another request on it.
             self._raise_if_cancelled("before retry attempt")
-            base_headers = self._build_headers()
-            if headers:
-                base_headers.update(headers)
-            secrets = self._secrets_for_attempt()
-            # Fail closed: every non-local request is signed, so a bearer
-            # client without a key raises instead of sending an unsigned
-            # request. Local endpoints (the Connection.is_local substrings)
-            # keep their legacy keyless behavior.
-            endpoint_lower = (self.endpoint or "").lower()
-            is_local = (
-                "localhost" in endpoint_lower
-                or "127.0.0.1" in endpoint_lower
-                or "::1" in endpoint_lower
-            )
-            if is_local:
-                signed_headers = base_headers
-            else:
-                signed_headers = get_signer(self.auth_scheme).sign(
-                    method="POST",
-                    url=self.endpoint,
-                    headers=base_headers,
-                    body=body_bytes,
-                    options=self.auth_options,
-                    secrets=secrets,
-                )
-            request = urllib.request.Request(
-                self.endpoint,
-                data=body_bytes,
-                headers=signed_headers,
-                method="POST",
-            )
+            request = self._build_signed_request(body_bytes, headers)
             try:
                 with urllib.request.urlopen(
                     request, timeout=self._request_timeout(attempt)
@@ -620,14 +889,8 @@ class HttpChatModel(UsageTelemetry):
         """Returns opaque assistant fields captured from the last response."""
         return dict(self._last_assistant_fields)
 
-    def generate(
-        self, messages: list[Message], tools: list[dict[str, Any]]
-    ) -> tuple[str, list[ToolCall]]:
-        self._last_assistant_fields = {}
-        headers = self._build_headers()
-        payload = self._build_payload(messages, tools)
-        res_body = self._send_request(payload, headers)
-
+    def _finalize_completion_response(self, res_body: dict[str, Any]) -> tuple[str, list[ToolCall]]:
+        """Extracts usage, opaque replay metadata, text, and tool calls from a JSON response."""
         self._update_usage(res_body.get("usage", {}))
 
         choice = res_body["choices"][0]["message"]
@@ -636,8 +899,420 @@ class HttpChatModel(UsageTelemetry):
             if choice.get(key) is not None:
                 self._last_assistant_fields[key] = choice[key]
         tool_calls = self._parse_tool_calls(choice.get("tool_calls"))
-
         return content, tool_calls
+
+    def _emit_synthetic_events(
+        self,
+        content: str,
+        tool_calls: list[ToolCall],
+        on_event: StreamCallback | None,
+    ) -> None:
+        """Emits equivalent StreamEvents for a non-streaming completion response."""
+        if on_event is None:
+            return
+        reasoning_text = _extract_reasoning_display(self._last_assistant_fields)
+        if reasoning_text:
+            on_event(StreamEvent(kind=STREAM_REASONING, text=reasoning_text))
+        if content:
+            on_event(StreamEvent(kind=STREAM_TEXT, text=content))
+        for idx, tc in enumerate(tool_calls):
+            args_str = (
+                json.dumps(tc.arguments)
+                if isinstance(tc.arguments, dict)
+                else str(tc.arguments or "{}")
+            )
+            on_event(
+                StreamEvent(
+                    kind=STREAM_TOOL_CALL,
+                    tool_index=idx,
+                    tool_call_id=tc.id,
+                    tool_name=tc.name,
+                    arguments_delta=args_str,
+                )
+            )
+        if self.last_usage:
+            on_event(StreamEvent(kind=STREAM_USAGE, usage=dict(self.last_usage)))
+
+    def _generate_blocking_with_events(
+        self,
+        messages: list[Message],
+        tools: list[dict[str, Any]],
+        on_event: StreamCallback | None,
+    ) -> tuple[str, list[ToolCall]]:
+        content, tool_calls = self.generate(messages, tools)
+        self._emit_synthetic_events(content, tool_calls, on_event)
+        return content, tool_calls
+
+    def _check_stream_health(self) -> None:
+        self._raise_if_cancelled("during stream")
+        if self.deadline is not None and time.time() >= self.deadline:
+            raise TimeoutError("Task timeout reached during model stream")
+
+    @staticmethod
+    def _raise_stream_chunk_error(endpoint: str, error: Any) -> None:
+        if isinstance(error, dict):
+            raw_code = error.get("code") if error.get("code") is not None else error.get("status")
+            try:
+                code = int(raw_code) if raw_code is not None else None
+            except (TypeError, ValueError):
+                code = None
+            err_msg = error.get("message") or json.dumps(error)
+        else:
+            code = None
+            err_msg = str(error)
+        if code in (RATE_LIMIT_STATUS, PAYMENT_REQUIRED_STATUS):
+            raise RateLimitError(f"Stream error from {endpoint} (HTTP {code}): {err_msg}")
+        if code is not None and 400 <= code < 500:
+            raise NonRetryableModelError(
+                f"Stream error from {endpoint} (HTTP {code}): {err_msg}",
+                status_code=code,
+            )
+        raise RuntimeError(f"Stream error from {endpoint}: {err_msg}")
+
+    def _process_sse_chunk(
+        self,
+        chunk: dict[str, Any],
+        acc: _StreamAccumulator,
+        on_event: StreamCallback | None,
+    ) -> None:
+        def emit(event: StreamEvent) -> None:
+            acc.emitted_any = True
+            if on_event is not None:
+                on_event(event)
+
+        if chunk.get("error"):
+            self._raise_stream_chunk_error(self.endpoint, chunk["error"])
+
+        raw_usage = chunk.get("usage")
+        if isinstance(raw_usage, dict) and raw_usage:
+            acc.last_usage = dict(raw_usage)
+            emit(StreamEvent(kind=STREAM_USAGE, usage=dict(raw_usage)))
+
+        choices = chunk.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return
+
+        choice0 = choices[0]
+        delta = choice0.get("delta")
+        if not isinstance(delta, dict):
+            msg_fallback = choice0.get("message")
+            if isinstance(msg_fallback, dict) and not acc.has_content_or_tools:
+                delta = msg_fallback
+            else:
+                return
+
+        raw_content = delta.get("content")
+        if isinstance(raw_content, str) and raw_content:
+            acc.content_parts.append(raw_content)
+            emit(StreamEvent(kind=STREAM_TEXT, text=raw_content))
+        elif isinstance(raw_content, list):
+            parts = [
+                part.get("text", "")
+                for part in raw_content
+                if isinstance(part, dict)
+                and part.get("type", "text") == "text"
+                and isinstance(part.get("text"), str)
+                and part.get("text")
+            ]
+            if parts:
+                chunk_text = "".join(parts)
+                acc.content_parts.append(chunk_text)
+                emit(StreamEvent(kind=STREAM_TEXT, text=chunk_text))
+
+        rc_delta = ""
+        raw_rc = delta.get("reasoning_content")
+        if isinstance(raw_rc, str) and raw_rc:
+            acc.reasoning_content_parts.append(raw_rc)
+            rc_delta = raw_rc
+
+        r_delta = ""
+        raw_r = delta.get("reasoning")
+        if isinstance(raw_r, str) and raw_r:
+            acc.reasoning_parts.append(raw_r)
+            r_delta = raw_r
+        elif raw_r is not None and not isinstance(raw_r, str):
+            acc.reasoning_opaque = copy.deepcopy(raw_r)
+
+        rd_delta = ""
+        raw_rd = delta.get("reasoning_details")
+        if isinstance(raw_rd, list) and raw_rd:
+            rd_delta = _merge_reasoning_details(acc.reasoning_details, raw_rd)
+
+        display_delta = rc_delta or r_delta or rd_delta
+        if display_delta:
+            emit(StreamEvent(kind=STREAM_REASONING, text=display_delta))
+
+        raw_tool_calls = delta.get("tool_calls")
+        if isinstance(raw_tool_calls, list):
+            for tc_delta in raw_tool_calls:
+                if not isinstance(tc_delta, dict):
+                    continue
+                raw_idx = tc_delta.get("index")
+                tc_id = tc_delta.get("id") if isinstance(tc_delta.get("id"), str) else ""
+                fn = tc_delta.get("function")
+                fn_dict = fn if isinstance(fn, dict) else {}
+                fn_name = fn_dict.get("name") if isinstance(fn_dict.get("name"), str) else ""
+                raw_args = fn_dict.get("arguments")
+                if isinstance(raw_args, str):
+                    args_delta = raw_args
+                elif isinstance(raw_args, dict):
+                    args_delta = json.dumps(raw_args)
+                else:
+                    args_delta = ""
+
+                if type(raw_idx) is int and raw_idx >= 0:
+                    idx = raw_idx
+                elif tc_id and tc_id in acc.tool_id_to_index:
+                    idx = acc.tool_id_to_index[tc_id]
+                elif tc_id or fn_name or not acc.tool_calls:
+                    idx = (max(acc.tool_calls) + 1) if acc.tool_calls else 0
+                else:
+                    idx = max(acc.tool_calls)
+
+                entry = acc.tool_calls.setdefault(
+                    idx,
+                    {"id": "", "name": "", "arguments_parts": [], "extra_content": None},
+                )
+                if tc_id and not entry["id"]:
+                    entry["id"] = tc_id
+                    acc.tool_id_to_index[tc_id] = idx
+                elif tc_id:
+                    acc.tool_id_to_index.setdefault(tc_id, idx)
+                if fn_name:
+                    if not entry["name"]:
+                        entry["name"] = fn_name
+                    elif fn_name == entry["name"]:
+                        # Ignore gateways/shims that repeat the full function name on every chunk.
+                        pass
+                    elif tc_id and tc_id == entry["id"] and fn_name.startswith(entry["name"]):
+                        # Handle cumulative prefix echoes carrying the same call id.
+                        entry["name"] = fn_name
+                    else:
+                        entry["name"] += fn_name
+                if args_delta:
+                    entry["arguments_parts"].append(args_delta)
+                extra_content = tc_delta.get("extra_content")
+                if isinstance(extra_content, dict):
+                    prev_extra = entry["extra_content"]
+                    entry["extra_content"] = (
+                        {**prev_extra, **copy.deepcopy(extra_content)}
+                        if isinstance(prev_extra, dict)
+                        else copy.deepcopy(extra_content)
+                    )
+                if tc_id or fn_name or args_delta:
+                    emit(
+                        StreamEvent(
+                            kind=STREAM_TOOL_CALL,
+                            tool_index=idx,
+                            tool_call_id=entry["id"] or None,
+                            tool_name=entry["name"] or None,
+                            arguments_delta=args_delta,
+                        )
+                    )
+
+    def _consume_sse_response(
+        self,
+        resp: Any,
+        on_event: StreamCallback | None,
+        acc: _StreamAccumulator,
+    ) -> tuple[str, list[ToolCall]]:
+        self._check_stream_health()
+        raw_headers = getattr(resp, "headers", None)
+        content_type = ""
+        if raw_headers is not None and hasattr(raw_headers, "get"):
+            raw_ct = raw_headers.get("Content-Type") or raw_headers.get("content-type")
+            if isinstance(raw_ct, str):
+                content_type = raw_ct.lower()
+
+        if "application/json" in content_type and "text/event-stream" not in content_type:
+            raw_bytes = resp.read()
+            body_text = (
+                raw_bytes.decode("utf-8", errors="replace")
+                if isinstance(raw_bytes, (bytes, bytearray))
+                else str(raw_bytes)
+            )
+            res_body = json.loads(body_text)
+            if isinstance(res_body, dict) and res_body.get("error"):
+                self._raise_stream_chunk_error(self.endpoint, res_body["error"])
+            content, tool_calls = self._finalize_completion_response(res_body)
+            self._emit_synthetic_events(content, tool_calls, on_event)
+            return content, tool_calls
+
+        line_iter = iter(resp)
+        first_non_empty: str | None = None
+        for raw_item in line_iter:
+            self._check_stream_health()
+            decoded = (
+                raw_item.decode("utf-8", errors="replace")
+                if isinstance(raw_item, (bytes, bytearray))
+                else str(raw_item)
+            )
+            if decoded.strip():
+                first_non_empty = decoded
+                break
+
+        if first_non_empty is None:
+            self._update_usage({})
+            return "", []
+
+        if first_non_empty.lstrip().startswith("{"):
+            tail = [
+                item.decode("utf-8", errors="replace")
+                if isinstance(item, (bytes, bytearray))
+                else str(item)
+                for item in line_iter
+            ]
+            res_body = json.loads(first_non_empty + "".join(tail))
+            if isinstance(res_body, dict) and res_body.get("error"):
+                self._raise_stream_chunk_error(self.endpoint, res_body["error"])
+            content, tool_calls = self._finalize_completion_response(res_body)
+            self._emit_synthetic_events(content, tool_calls, on_event)
+            return content, tool_calls
+
+        def _check_rest() -> Iterator[bytes | str]:
+            for item in line_iter:
+                self._check_stream_health()
+                yield item
+
+        combined_lines = itertools.chain([first_non_empty], _check_rest())
+        for data_payload in iter_sse_data(combined_lines):
+            try:
+                chunk = json.loads(data_payload)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(
+                    f"Malformed SSE JSON chunk from {self.endpoint}: {data_payload!r}"
+                ) from exc
+            if isinstance(chunk, dict):
+                self._process_sse_chunk(chunk, acc, on_event)
+
+        assistant_fields: dict[str, Any] = {}
+        if acc.reasoning_content_parts:
+            assistant_fields["reasoning_content"] = "".join(acc.reasoning_content_parts)
+        if acc.reasoning_parts:
+            assistant_fields["reasoning"] = "".join(acc.reasoning_parts)
+        elif acc.reasoning_opaque is not None:
+            assistant_fields["reasoning"] = acc.reasoning_opaque
+        if acc.reasoning_details:
+            assistant_fields["reasoning_details"] = acc.reasoning_details
+        self._last_assistant_fields = assistant_fields
+
+        self._update_usage(acc.last_usage or {})
+
+        raw_list: list[dict[str, Any]] = []
+        for idx in sorted(acc.tool_calls):
+            entry = acc.tool_calls[idx]
+            args_str = "".join(entry["arguments_parts"]) or "{}"
+            tc_dict: dict[str, Any] = {
+                "id": entry["id"] or f"call_{idx}",
+                "type": "function",
+                "function": {
+                    "name": entry["name"],
+                    "arguments": args_str,
+                },
+            }
+            if entry["extra_content"] is not None:
+                tc_dict["extra_content"] = entry["extra_content"]
+            raw_list.append(tc_dict)
+        return "".join(acc.content_parts), self._parse_tool_calls(raw_list)
+
+    def _execute_stream_attempt(
+        self,
+        messages: list[Message],
+        tools: list[dict[str, Any]],
+        *,
+        include_usage: bool,
+        on_event: StreamCallback | None,
+    ) -> tuple[str, list[ToolCall]]:
+        payload = self._build_payload(messages, tools, stream=True, include_usage=include_usage)
+        body_bytes = json.dumps(payload).encode("utf-8")
+        headers = {"Accept": "text/event-stream"}
+
+        for attempt in range(self.retry.max_attempts):
+            self._raise_if_cancelled("before retry attempt")
+            request = self._build_signed_request(body_bytes, headers)
+            acc = _StreamAccumulator()
+            try:
+                with urllib.request.urlopen(
+                    request, timeout=self._request_timeout(attempt)
+                ) as resp:
+                    return self._consume_sse_response(resp, on_event, acc)
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", errors="replace")
+                if exc.code in (RATE_LIMIT_STATUS, PAYMENT_REQUIRED_STATUS):
+                    self._wait_out_rate_limit(exc, body, attempt)
+                    continue
+                if exc.code in TRANSIENT_STATUS and self.retry.can_retry(attempt):
+                    self._sleep_before_retry(self.retry.backoff(attempt), f" HTTP {exc.code}")
+                    continue
+                msg = f"Model API returned HTTP {exc.code} from {self.endpoint}:\n{body}"
+                if _is_stream_rejection_candidate(exc.code, body):
+                    err_exc: Exception = (
+                        NonRetryableModelError(msg, status_code=exc.code)
+                        if exc.code in (400, 422)
+                        else RuntimeError(msg)
+                    )
+                    raise _StreamRejectedError(exc.code, body, err_exc, emitted_any=False) from exc
+                if 400 <= exc.code < 500:
+                    raise NonRetryableModelError(msg, status_code=exc.code) from exc
+                raise RuntimeError(msg) from exc
+            except TimeoutError:
+                if acc.emitted_any:
+                    raise
+                self._handle_timeout(attempt)
+            except urllib.error.URLError as exc:
+                if acc.emitted_any:
+                    raise ConnectionError(
+                        f"Stream connection lost to {self.endpoint}: {exc.reason}"
+                    ) from exc
+                self._handle_url_error(exc, attempt)
+            except (http.client.HTTPException, OSError) as exc:
+                if not acc.emitted_any and self.retry.can_retry(attempt):
+                    self._sleep_before_retry(self.retry.backoff(attempt), f" stream error: {exc}")
+                    continue
+                raise ConnectionError(f"Stream interrupted from {self.endpoint}: {exc}") from exc
+        raise RuntimeError(f"Model request to {self.endpoint} exhausted all attempts.")
+
+    def generate_stream(
+        self,
+        messages: list[Message],
+        tools: list[dict[str, Any]],
+        on_event: StreamCallback | None = None,
+    ) -> tuple[str, list[ToolCall]]:
+        """Generates a completion via SSE streaming, falling back cleanly when unsupported."""
+        self._last_assistant_fields = {}
+        if not self.supports_streaming or self._streaming_rejected:
+            return self._generate_blocking_with_events(messages, tools, on_event)
+
+        want_usage = self.supports_stream_usage and not self._stream_usage_rejected
+        try:
+            return self._execute_stream_attempt(
+                messages, tools, include_usage=want_usage, on_event=on_event
+            )
+        except _StreamRejectedError as exc:
+            if exc.emitted_any:
+                raise exc.original from exc
+            if want_usage and not _is_explicit_stream_rejection(exc.status_code, exc.body):
+                try:
+                    result = self._execute_stream_attempt(
+                        messages, tools, include_usage=False, on_event=on_event
+                    )
+                    self._stream_usage_rejected = True
+                    return result
+                except _StreamRejectedError as retry_exc:
+                    if retry_exc.emitted_any:
+                        raise retry_exc.original from retry_exc
+            result = self._generate_blocking_with_events(messages, tools, on_event)
+            self._streaming_rejected = True
+            return result
+
+    def generate(
+        self, messages: list[Message], tools: list[dict[str, Any]]
+    ) -> tuple[str, list[ToolCall]]:
+        self._last_assistant_fields = {}
+        headers = self._build_headers()
+        payload = self._build_payload(messages, tools)
+        res_body = self._send_request(payload, headers)
+        return self._finalize_completion_response(res_body)
 
 
 class MockModel(UsageTelemetry):

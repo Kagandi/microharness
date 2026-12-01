@@ -4,7 +4,9 @@
     "default_model": "gemini-2.5-flash",
     "env_keys": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     "reasoning_format": "standard",
-    "cache_strategy": "implicit"
+    "cache_strategy": "implicit",
+    "supports_streaming": true,
+    "supports_stream_usage": true
   },
   "openrouter": {
     "endpoint": "https://openrouter.ai/api/v1",
@@ -15,7 +17,9 @@
       "X-Title": "microharness"
     },
     "reasoning_format": "openrouter",
-    "cache_strategy": "anthropic_block"
+    "cache_strategy": "anthropic_block",
+    "supports_streaming": true,
+    "supports_stream_usage": true
   },
   "vercel": {
     "endpoint": "https://ai-gateway.vercel.sh/v1",
@@ -26,7 +30,9 @@
       "X-Title": "microharness"
     },
     "reasoning_format": "gateway",
-    "cache_strategy": "gateway_auto"
+    "cache_strategy": "gateway_auto",
+    "supports_streaming": true,
+    "supports_stream_usage": true
   },
   "openai": {
     "endpoint": "https://api.openai.com/v1",
@@ -34,7 +40,9 @@
     "env_keys": ["OPENAI_API_KEY"],
     "context_tokens": 128000,
     "reasoning_format": "standard",
-    "cache_strategy": "implicit"
+    "cache_strategy": "implicit",
+    "supports_streaming": true,
+    "supports_stream_usage": true
   },
   "anthropic": {
     "endpoint": "https://api.anthropic.com/v1",
@@ -44,7 +52,9 @@
       "anthropic-version": "2023-06-01"
     },
     "reasoning_format": "standard",
-    "cache_strategy": "anthropic_block"
+    "cache_strategy": "anthropic_block",
+    "supports_streaming": true,
+    "supports_stream_usage": true
   },
   "bedrock": {
     "endpoint": "https://bedrock-runtime.{region}.amazonaws.com/openai/v1",
@@ -52,6 +62,8 @@
     "env_keys": ["BEDROCK_API_KEY"],
     "reasoning_format": "explicit_none",
     "cache_strategy": "openai_breakpoint",
+    "supports_streaming": true,
+    "supports_stream_usage": true,
     "auth": {"scheme": "sigv4", "service": "bedrock"}
   },
   "deepseek": {
@@ -59,48 +71,62 @@
     "default_model": "deepseek-chat",
     "env_keys": ["DEEPSEEK_API_KEY"],
     "reasoning_format": "standard",
-    "cache_strategy": "implicit"
+    "cache_strategy": "implicit",
+    "supports_streaming": true,
+    "supports_stream_usage": true
   },
   "ollama": {
     "endpoint": "http://localhost:11434/v1",
     "default_model": "qwen2.5-coder:7b",
     "env_keys": [],
     "reasoning_format": "none",
-    "cache_strategy": "none"
+    "cache_strategy": "none",
+    "supports_streaming": true,
+    "supports_stream_usage": true
   },
   "lmstudio": {
     "endpoint": "http://localhost:1234/v1",
     "default_model": "qwen2.5-coder-7b-instruct",
     "env_keys": [],
     "reasoning_format": "standard",
-    "cache_strategy": "none"
+    "cache_strategy": "none",
+    "supports_streaming": true,
+    "supports_stream_usage": true
   },
   "vllm": {
     "endpoint": "http://localhost:8000/v1",
     "default_model": "qwen2.5-coder-7b-instruct",
     "env_keys": [],
     "reasoning_format": "standard",
-    "cache_strategy": "none"
+    "cache_strategy": "none",
+    "supports_streaming": true,
+    "supports_stream_usage": true
   },
   "llamacpp": {
     "endpoint": "http://localhost:8080/v1",
     "default_model": "local-model",
     "env_keys": [],
     "reasoning_format": "standard",
-    "cache_strategy": "none"
+    "cache_strategy": "none",
+    "supports_streaming": true,
+    "supports_stream_usage": true
   },
   "local": {
     "endpoint": "http://localhost:1234/v1",
     "default_model": "qwen2.5-coder-7b-instruct",
     "env_keys": [],
     "reasoning_format": "standard",
-    "cache_strategy": "none"
+    "cache_strategy": "none",
+    "supports_streaming": true,
+    "supports_stream_usage": true
   },
   "groq": {
     "endpoint": "https://api.groq.com/openai/v1",
     "default_model": "llama-3.3-70b-versatile",
     "env_keys": ["GROQ_API_KEY"],
     "reasoning_format": "standard",
-    "cache_strategy": "none"
+    "cache_strategy": "none",
+    "supports_streaming": true,
+    "supports_stream_usage": true
   }
 }

@@ -358,6 +358,7 @@ class Tracer:
         self.finish_reason: str = "running"
         self.patch_diff: str | None = None
         self.telemetry: dict[str, Any] = {}
+        self._suppress_next_text: bool = False
 
     def log(self, text: str) -> None:
         if self.verbose:
@@ -395,6 +396,8 @@ class Tracer:
 
     def record_step(self, step: StepTrace) -> None:
         """Persists a completed step, then renders it when verbose output is on."""
+        suppress_text = self._suppress_next_text
+        self._suppress_next_text = False
         ts = _resolve_step_timestamp(step)
         if hasattr(step, "timestamp") and not (
             isinstance(step.timestamp, str) and step.timestamp.strip()
@@ -406,21 +409,21 @@ class Tracer:
         if not self.verbose:
             return
         if self.compact:
-            self._render_compact_step(step)
+            self._render_compact_step(step, suppress_text=suppress_text)
         else:
-            self._render_verbose_step(step)
+            self._render_verbose_step(step, suppress_text=suppress_text)
 
-    def _render_compact_step(self, step: StepTrace) -> None:
+    def _render_compact_step(self, step: StepTrace, *, suppress_text: bool = False) -> None:
         """One clean line per action, so an interactive session stays readable."""
         text = step.model_response.get("content") or ""
         tool_calls = step.model_response.get("tool_calls") or []
 
         if not tool_calls:
-            if text.strip():
+            if text.strip() and not suppress_text:
                 print(f"\n{text.strip()}\n")
             return
 
-        if text.strip():
+        if text.strip() and not suppress_text:
             print(_dim(f"● Thinking: {_preview(text)}"))
         for call, result in _pair_calls_with_results(tool_calls, step.tool_results):
             summary = _format_call(call, self.formatters)
@@ -435,7 +438,7 @@ class Tracer:
         if step.compaction_applied:
             print(_dim("🧹 [Context compacted to conserve budget]"))
 
-    def _render_verbose_step(self, step: StepTrace) -> None:
+    def _render_verbose_step(self, step: StepTrace, *, suppress_text: bool = False) -> None:
         """Full step detail: divider, token counts, model text, and raw tool output."""
         text = step.model_response.get("content") or ""
         tool_calls = step.model_response.get("tool_calls") or []
@@ -446,7 +449,7 @@ class Tracer:
         )
         print(f"\n{divider}")
 
-        if text:
+        if text and not suppress_text:
             print(f"{text.strip()}\n")
         if step.compaction_applied:
             print(_dim("🧹 [Memory Compaction]: Pruned older observations to preserve context.\n"))

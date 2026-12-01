@@ -26,7 +26,8 @@ from core.auth_store import (
     remove_auth_credential,
     save_auth_credential,
 )
-from core.config import read_jsonc
+from core.config import _coerce_bool, read_jsonc
+from core.defaults import load_defaults
 from core.protocols import Model
 
 PROVIDER_ALIASES: dict[str, str] = {
@@ -746,6 +747,8 @@ class Connection:
     headers: dict[str, Any] = field(default_factory=dict)
     reasoning_format: str = "standard"
     cache_strategy: str = "implicit"
+    supports_streaming: bool = True
+    supports_stream_usage: bool = True
     auth_scheme: str = "bearer"
     auth_options: dict = field(default_factory=dict)
     auth_error: str | None = None
@@ -882,6 +885,16 @@ def resolve_connection(
                 f"Run `aws sso login` (or set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY)."
             )
 
+    defaults = load_defaults()
+    raw_streaming = profile.get("supports_streaming")
+    supports_streaming = _coerce_bool(
+        defaults["stream"] if raw_streaming is None else raw_streaming
+    )
+    raw_stream_usage = profile.get("supports_stream_usage")
+    supports_stream_usage = _coerce_bool(
+        defaults["stream_include_usage"] if raw_stream_usage is None else raw_stream_usage
+    )
+
     resolved_provider = provider_name or profile.get("name")
     return Connection(
         model=(
@@ -904,6 +917,8 @@ def resolve_connection(
         headers=headers,
         reasoning_format=profile.get("reasoning_format", "standard"),
         cache_strategy=profile.get("cache_strategy", "implicit"),
+        supports_streaming=supports_streaming,
+        supports_stream_usage=supports_stream_usage,
         auth_scheme=auth_scheme,
         auth_options=auth_options,
         auth_error=auth_error,
@@ -987,6 +1002,8 @@ def build_model_from_spec(
         reasoning_effort=reasoning_effort,
         reasoning_format=connection.reasoning_format,
         cache_strategy=connection.cache_strategy,
+        supports_streaming=connection.supports_streaming,
+        supports_stream_usage=connection.supports_stream_usage,
         provider=connection.provider,
         auth_scheme=effective_scheme,
         auth_options=connection.auth_options,

@@ -11,7 +11,9 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol, runtime_checkable
 
-from core.types import Message, ToolCall
+from core.types import Message, StreamEvent, ToolCall
+
+StreamCallback = Callable[[StreamEvent], None]
 
 
 @runtime_checkable
@@ -20,6 +22,18 @@ class Model(Protocol):
 
     def generate(
         self, messages: list[Message], tools: list[dict[str, Any]]
+    ) -> tuple[str, list[ToolCall]]: ...
+
+
+@runtime_checkable
+class StreamingModel(Model, Protocol):
+    """Supports incremental token, reasoning, and tool-call streaming."""
+
+    def generate_stream(
+        self,
+        messages: list[Message],
+        tools: list[dict[str, Any]],
+        on_event: StreamCallback | None = None,
     ) -> tuple[str, list[ToolCall]]: ...
 
 
@@ -58,18 +72,19 @@ class DeadlineAwareModel(Model, Protocol):
 class ModelCancelledError(RuntimeError):
     """Raised when a cancel probe reports that the user aborted the request.
 
-    Only raised while the model is *waiting* (retry backoff). An in-flight HTTP
-    read cannot be interrupted this way; see SPEC.md section 5.
+    Raised while waiting (retry backoff) or cooperatively between chunks of an
+    active SSE stream. An unchunked blocking HTTP read cannot be interrupted
+    this way; see SPEC.md section 5.
     """
 
 
 @runtime_checkable
 class CancellableModel(Model, Protocol):
-    """Can abandon a pending wait when the user cancels.
+    """Can abandon a pending wait or active SSE stream when the user cancels.
 
-    The probe is invoked from the model's own retry/backoff path, so it must be
-    cheap and must not block. ``None`` disables probing entirely, which is the
-    default outside interactive sessions.
+    The probe is invoked from the model's retry/backoff path and between SSE
+    stream lines, so it must be cheap and must not block. ``None`` disables
+    probing entirely, which is the default outside interactive sessions.
     """
 
     def set_cancel_probe(self, probe: Callable[[], bool] | None) -> None: ...

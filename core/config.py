@@ -337,6 +337,7 @@ class HarnessConfig:
     docker_memory: str | None = None
     docker_cpus: float | None = None
     docker_pids_limit: int | None = None
+    stream: bool | None = None
 
     def resolve(self, layers: ConfigLayers) -> "ResolvedConfig":
         """Applies the precedence cascade and normalizes validated settings."""
@@ -507,6 +508,12 @@ class HarnessConfig:
             docker_memory=docker_memory,
             docker_cpus=docker_cpus,
             docker_pids_limit=docker_pids_limit,
+            stream=c.pick(
+                "stream",
+                self.stream,
+                _coerce_bool,
+                defaults["stream"],
+            ),
         )
 
 
@@ -547,6 +554,7 @@ class ResolvedConfig:
     docker_memory: str | None = None
     docker_cpus: float | None = None
     docker_pids_limit: int | None = None
+    stream: bool = True
 
 
 def resolve_plugin_configs(

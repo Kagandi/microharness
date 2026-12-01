@@ -302,6 +302,12 @@ def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Reasoning/thinking effort level: 'low', 'medium', 'high', 'xhigh', 'max', numeric token budget, or 'off' (env: REASONING_EFFORT or config.json)",
     )
+    parser.add_argument(
+        "--stream",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable live SSE token streaming (--stream / --no-stream; default from config)",
+    )
 
 
 def _add_benchmark_arguments(parser: argparse.ArgumentParser) -> None:
@@ -618,6 +624,7 @@ class CliContext:
     docker_cpus: float | None = None
     docker_pids_limit: int | None = None
     preset: AgentPreset | None = None
+    stream: bool | None = None
 
     @property
     def enable_mcp(self) -> bool | None:
@@ -662,6 +669,7 @@ class CliContext:
             docker_cpus=self.docker_cpus,
             docker_pids_limit=self.docker_pids_limit,
             preset=self.preset,
+            stream=self.stream,
         )
         if self.model_spec is not None:
             harness.apply_model_context_tokens(self.model_spec)
@@ -1042,6 +1050,7 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         docker_cpus=docker_cpus,
         docker_pids_limit=docker_pids_limit,
         preset=preset,
+        stream=getattr(args, "stream", None),
     )
 
 
@@ -1747,6 +1756,7 @@ def main(argv: list[str] | None = None) -> None:
         docker_cpus=context.docker_cpus,
         docker_pids_limit=context.docker_pids_limit,
         preset=context.preset,
+        stream=context.stream,
         verbose=True,
     )
     if context.model_spec is not None:

@@ -1292,6 +1292,8 @@ class TestVercelAIGatewayProvider(unittest.TestCase):
                 },
                 "reasoning_format": "gateway",
                 "cache_strategy": "gateway_auto",
+                "supports_streaming": True,
+                "supports_stream_usage": True,
             },
         )
 
