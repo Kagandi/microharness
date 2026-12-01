@@ -963,39 +963,69 @@ def _collect_command_runtime_roots(cmd: Sequence[str]) -> list[Path]:
         return []
     forbidden = _forbidden_auto_read_roots()
     candidates: list[Path] = []
+    seen_candidates: set[Path] = set()
     raw_bin = cmd[0]
     found = shutil.which(raw_bin)
     exe_str = found or raw_bin
-    for candidate_path in (Path(exe_str).absolute(),):
-        candidates.append(candidate_path)
+
+    def _add_candidate(path: Path) -> None:
+        if path not in seen_candidates:
+            seen_candidates.add(path)
+            candidates.append(path)
+
+    cur = Path(os.path.abspath(exe_str))
+    _add_candidate(cur)
+    for _ in range(32):
         try:
-            candidates.append(candidate_path.resolve())
+            if not os.path.islink(cur):
+                break
+            link_target = os.readlink(cur)
         except OSError:
-            pass
+            break
+        nxt_raw = (
+            link_target
+            if os.path.isabs(link_target)
+            else os.path.join(str(cur.parent), link_target)
+        )
+        nxt = Path(os.path.normpath(nxt_raw))
+        _add_candidate(nxt)
+        cur = nxt
+
+    try:
+        _add_candidate(Path(os.path.abspath(exe_str)).resolve())
+    except OSError:
+        pass
 
     roots: list[Path] = []
     seen: set[Path] = set()
 
     def _add_root(path: Path) -> None:
+        norm = Path(os.path.normpath(str(path)))
         try:
-            resolved = path.resolve()
+            resolved = norm.resolve()
         except OSError:
             return
         if resolved in forbidden or not resolved.exists():
             return
-        if resolved not in seen:
-            seen.add(resolved)
-            roots.append(resolved)
+        # Keep both the symlinked path (e.g. uv version aliases) and canonical target
+        for cand_root in (norm, resolved):
+            if cand_root in forbidden or not cand_root.exists():
+                continue
+            if cand_root not in seen:
+                seen.add(cand_root)
+                roots.append(cand_root)
 
     for exe in candidates:
         parent = exe.parent
         prefix = parent.parent if parent.name == "bin" else parent
-        if prefix not in forbidden and prefix.exists():
+        try:
+            prefix_resolved = prefix.resolve()
+        except OSError:
+            prefix_resolved = prefix
+        if prefix_resolved not in forbidden and prefix.exists():
             _add_root(prefix)
-        elif parent not in forbidden and parent.exists():
+        else:
             _add_root(parent)
-        elif exe.exists():
-            _add_root(exe)
 
     if _looks_like_python_cmd(cmd):
         for py_root in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix):

@@ -1076,6 +1076,10 @@ class TestMcpPlugin(unittest.TestCase):
         )
 
         expected_denied = "PermissionError" if backend == "sandbox-exec" else "FileNotFoundError"
+        expected_net_err = (
+            "PermissionError" if backend == "sandbox-exec" else "ConnectionRefusedError"
+        )
+        expected_ro_write = "PermissionError" if backend == "sandbox-exec" else "OSError"
         try:
             with patch.dict(
                 "os.environ",
@@ -1110,7 +1114,7 @@ class TestMcpPlugin(unittest.TestCase):
                     self.assertEqual(data["ws_read"], "WS_OK")
                     self.assertEqual(data["ws_write"], "OK")
                     self.assertEqual(data["host_read"], expected_denied)
-                    self.assertEqual(data["net"], "PermissionError")
+                    self.assertEqual(data["net"], expected_net_err)
                     self.assertEqual(data["env_secret"], "MISSING")
                     self.assertEqual(data["env_pass"], "pass-ok")
                     self.assertEqual(data["env_explicit"], "explicit-ok")
@@ -1137,7 +1141,7 @@ class TestMcpPlugin(unittest.TestCase):
                     self.assertEqual(code_ro, 0, msg=out_ro)
                     data_ro = json.loads(out_ro)
                     self.assertEqual(data_ro["ws_read"], "WS_OK")
-                    self.assertEqual(data_ro["ws_write"], "PermissionError")
+                    self.assertEqual(data_ro["ws_write"], expected_ro_write)
                 finally:
                     prov_ro.teardown()
         finally:

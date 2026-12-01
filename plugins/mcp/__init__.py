@@ -532,9 +532,9 @@ class _StdioMcpTransport:
                         proc.stdin.close()
                 except OSError:
                     pass
+            if prepared is not None and prepared.backend == "docker":
+                prepared.cleanup_container_exec()
             if proc.poll() is None:
-                if prepared is not None and prepared.backend == "docker":
-                    prepared.cleanup_container_exec()
                 try:
                     if self._use_process_group:
                         os.killpg(proc.pid, signal.SIGTERM)

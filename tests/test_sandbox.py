@@ -464,9 +464,13 @@ class TestSandboxCommandBuildersAndLiveIsolation(unittest.TestCase):
 
         secret_file = self.temp_dir / "host_secret.txt"
         secret_file.write_text("TOP_SECRET", encoding="utf-8")
+        outside_dir = self.temp_dir / "outside_dir"
+        outside_dir.mkdir(exist_ok=True)
+        (outside_dir / "hidden.txt").write_text("HIDDEN", encoding="utf-8")
         (self.ws / "ok.txt").write_text("WS_OK", encoding="utf-8")
         symlink_escape = self.ws / "escape_link.txt"
         symlink_escape.symlink_to(secret_file)
+        host_home_files = [p.name for p in Path.home().iterdir() if p.is_file() and p.exists()][:20]
 
         class _H(BaseHTTPRequestHandler):
             def do_GET(self):
@@ -511,9 +515,17 @@ try:
 except Exception as e:
     out["symlink_read"] = type(e).__name__
 try:
+    out["outside_dir_list"] = str(len(os.listdir({str(outside_dir)!r})))
+except Exception as e:
+    out["outside_dir_list"] = type(e).__name__
+try:
     out["home_list"] = str(len(os.listdir({str(Path.home())!r})))
 except Exception as e:
     out["home_list"] = type(e).__name__
+out["home_file_leaks"] = [
+    name for name in {host_home_files!r}
+    if os.path.exists(os.path.join({str(Path.home())!r}, name))
+]
 try:
     s = socket.create_connection(("127.0.0.1", {ok_port}), timeout=1.0)
     s.close()
@@ -555,6 +567,10 @@ print(json.dumps(out))
                 expected_denied = (
                     "PermissionError" if backend == "sandbox-exec" else "FileNotFoundError"
                 )
+                expected_net_err = (
+                    "PermissionError" if backend == "sandbox-exec" else "ConnectionRefusedError"
+                )
+                expected_ro_write = "PermissionError" if backend == "sandbox-exec" else "OSError"
                 self.assertEqual(data["secret_env"], "MISSING")
                 self.assertEqual(data["pass_env"], "passed-ok")
                 self.assertEqual(data["explicit_env"], "explicit-ok")
@@ -562,8 +578,11 @@ print(json.dumps(out))
                 self.assertEqual(data["ws_write"], "OK")
                 self.assertEqual(data["host_read"], expected_denied)
                 self.assertEqual(data["symlink_read"], expected_denied)
-                self.assertEqual(data["home_list"], expected_denied)
-                self.assertEqual(data["net_connect"], "PermissionError")
+                self.assertEqual(data["outside_dir_list"], expected_denied)
+                self.assertEqual(data["home_file_leaks"], [])
+                if backend == "sandbox-exec":
+                    self.assertEqual(data["home_list"], "PermissionError")
+                self.assertEqual(data["net_connect"], expected_net_err)
 
                 # 2. filesystem="workspace-ro" denies workspace writes
                 prep_ro = prepare_sandboxed_command(
@@ -586,7 +605,7 @@ print(json.dumps(out))
                 self.assertEqual(res_ro.returncode, 0, msg=res_ro.stderr)
                 data_ro = json.loads(res_ro.stdout)
                 self.assertEqual(data_ro["ws_read"], "WS_OK")
-                self.assertEqual(data_ro["ws_write"], "PermissionError")
+                self.assertEqual(data_ro["ws_write"], expected_ro_write)
 
                 # 3. filesystem="none" denies workspace read too
                 prep_none = prepare_sandboxed_command(

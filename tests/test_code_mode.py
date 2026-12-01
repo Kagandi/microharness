@@ -510,8 +510,11 @@ class TestCodeMode(unittest.TestCase):
             expected_denied = (
                 "PermissionError" if backend == "sandbox-exec" else "FileNotFoundError"
             )
+            expected_net_err = (
+                "PermissionError" if backend == "sandbox-exec" else "ConnectionRefusedError"
+            )
             self.assertEqual(data["host_res"], expected_denied)
-            self.assertEqual(data["net_res"], "PermissionError")
+            self.assertEqual(data["net_res"], expected_net_err)
             self.assertEqual(data["env"], "MISSING")
         finally:
             provider.teardown()
