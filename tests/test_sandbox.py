@@ -246,6 +246,31 @@ class TestSandboxPolicyAndAllowlist(unittest.TestCase):
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    def test_collect_command_runtime_roots_preserves_symlink_alias_prefixes(self):
+        from core.sandbox import _collect_command_runtime_roots
+
+        temp_dir = Path(tempfile.mkdtemp(prefix="test_rt_roots_")).resolve()
+        try:
+            real_root = temp_dir / "python_real"
+            (real_root / "bin").mkdir(parents=True, exist_ok=True)
+            real_bin = real_root / "bin" / "python3.11"
+            real_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            alias_root = temp_dir / "python_alias"
+            alias_root.symlink_to(real_root)
+
+            venv_root = temp_dir / "venv"
+            (venv_root / "bin").mkdir(parents=True, exist_ok=True)
+            venv_bin = venv_root / "bin" / "python"
+            venv_bin.symlink_to(alias_root / "bin" / "python3.11")
+
+            roots = _collect_command_runtime_roots([str(venv_bin), "-V"])
+            self.assertIn(venv_root, roots)
+            self.assertIn(alias_root, roots)
+            self.assertIn(real_root, roots)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
 
 class TestSandboxCommandBuildersAndLiveIsolation(unittest.TestCase):
     def setUp(self):
@@ -522,10 +547,15 @@ try:
     out["home_list"] = str(len(os.listdir({str(Path.home())!r})))
 except Exception as e:
     out["home_list"] = type(e).__name__
-out["home_file_leaks"] = [
-    name for name in {host_home_files!r}
-    if os.path.exists(os.path.join({str(Path.home())!r}, name))
-]
+_leaks = []
+for _name in {host_home_files!r}:
+    try:
+        with open(os.path.join({str(Path.home())!r}, _name), "rb") as _hf:
+            _hf.read(1)
+        _leaks.append(_name)
+    except Exception:
+        pass
+out["home_file_leaks"] = _leaks
 try:
     s = socket.create_connection(("127.0.0.1", {ok_port}), timeout=1.0)
     s.close()

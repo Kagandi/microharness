@@ -10,17 +10,34 @@ session, and the TUI all share one policy.
 from __future__ import annotations
 
 import json
+import os
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, TextIO
 
 from core.defaults import load_defaults
 from core.hooks import POST_TURN, PRE_TURN, HookContext, HookOutcome, HookRegistry
 from core.loop import AgentLoop
 from core.model import NonRetryableModelError, RateLimitError
-from core.protocols import DeadlineAwareModel, Model, ModelCancelledError, RateLimitAwareModel
-from core.types import ASSISTANT_EXTRA_KEYS, HOOK_BLOCKED, Message
+from core.protocols import (
+    DeadlineAwareModel,
+    Model,
+    ModelCancelledError,
+    RateLimitAwareModel,
+    StreamCallback,
+)
+from core.types import (
+    ASSISTANT_EXTRA_KEYS,
+    HOOK_BLOCKED,
+    STREAM_DONE,
+    STREAM_REASONING,
+    STREAM_TEXT,
+    STREAM_TOOL_CALL,
+    Message,
+    StreamEvent,
+)
 from core.types import DOOM_LOOP as DOOM_LOOP
 
 if TYPE_CHECKING:
@@ -58,6 +75,103 @@ class StepOutcome:
     reason: str
     next_step: int
     detail: str | None = None
+
+
+class CliStreamRenderer:
+    """Streams incremental reasoning, assistant prose, and tool-call announcements to stdout."""
+
+    def __init__(self, out: TextIO | None = None):
+        self.out = out
+        self._in_reasoning: bool = False
+        self._in_text: bool = False
+        self._emitted_text: bool = False
+        self._pending_tools: dict[int, str] = {}
+        self._announced_tools: set[int] = set()
+        self._needs_newline: bool = False
+
+    def _stream(self) -> TextIO:
+        return self.out if self.out is not None else sys.stdout
+
+    @staticmethod
+    def _dim(out: TextIO, text: str) -> str:
+        if not os.environ.get("NO_COLOR") and hasattr(out, "isatty") and out.isatty():
+            return f"\033[2m{text}\033[0m"
+        return text
+
+    def _flush_pending_tools(self, out: TextIO) -> None:
+        if not self._pending_tools:
+            return
+        wrote = False
+        for idx, name in sorted(self._pending_tools.items()):
+            if idx in self._announced_tools:
+                continue
+            self._announced_tools.add(idx)
+            if self._needs_newline:
+                out.write("\n")
+                self._needs_newline = False
+            self._in_reasoning = False
+            self._in_text = False
+            out.write(self._dim(out, f"⏳ Calling {name}...\n"))
+            wrote = True
+        self._pending_tools.clear()
+        if wrote:
+            out.flush()
+
+    def handle_event(self, event: StreamEvent) -> None:
+        """Writes one incremental stream event and flushes immediately."""
+        out = self._stream()
+        if event.kind == STREAM_REASONING:
+            if not event.text:
+                return
+            if not self._in_reasoning:
+                if self._needs_newline:
+                    out.write("\n")
+                out.write(self._dim(out, "💭 "))
+                self._in_reasoning = True
+                self._in_text = False
+            out.write(self._dim(out, event.text))
+            self._needs_newline = not event.text.endswith("\n")
+            out.flush()
+        elif event.kind == STREAM_TEXT:
+            if not event.text:
+                return
+            if self._in_reasoning:
+                if self._needs_newline:
+                    out.write("\n")
+                self._in_reasoning = False
+            self._in_text = True
+            out.write(event.text)
+            self._emitted_text = True
+            self._needs_newline = not event.text.endswith("\n")
+            out.flush()
+        elif event.kind == STREAM_TOOL_CALL:
+            if event.tool_index is not None and event.tool_name:
+                self._pending_tools[event.tool_index] = event.tool_name
+        elif event.kind == STREAM_DONE:
+            self._flush_pending_tools(out)
+            if self._needs_newline:
+                out.write("\n")
+                self._needs_newline = False
+                out.flush()
+
+    def __call__(self, event: StreamEvent) -> None:
+        self.handle_event(event)
+
+    def finish_step(self) -> bool:
+        """Ends the active streamed step cleanly and returns whether assistant prose was printed."""
+        out = self._stream()
+        self._flush_pending_tools(out)
+        if self._needs_newline:
+            out.write("\n")
+            out.flush()
+        emitted_text = self._emitted_text
+        self._in_reasoning = False
+        self._in_text = False
+        self._emitted_text = False
+        self._pending_tools.clear()
+        self._announced_tools.clear()
+        self._needs_newline = False
+        return emitted_text
 
 
 def rate_limit_wait(model: Model) -> float:
@@ -116,6 +230,7 @@ def run_steps(
     max_empty_nudges: int = DEFAULT_MAX_EMPTY_NUDGES,
     finish_nudge: str = DEFAULT_FINISH_NUDGE,
     propagate_interrupts: bool = False,
+    on_stream: StreamCallback | None = None,
 ) -> StepOutcome:
     """Drives the agent loop for up to ``max_steps`` steps, retrying transient errors.
 
@@ -140,6 +255,16 @@ def run_steps(
             tracer.log(f"\n🛑 {detail}")
             return StepOutcome(False, pre_turn.stop_reason or HOOK_BLOCKED, step_idx, detail=detail)
 
+    prev_on_stream = getattr(loop, "on_stream", None) if on_stream is not None else None
+    if on_stream is not None:
+        loop.on_stream = on_stream
+
+    def _finish_stream_step() -> bool:
+        finish_fn = getattr(on_stream, "finish_step", None) if on_stream is not None else None
+        if callable(finish_fn):
+            return bool(finish_fn())
+        return False
+
     turn_outcome: StepOutcome | None = None
     try:
         while max_steps is None or (step_idx - start_step) < max_steps:
@@ -155,22 +280,26 @@ def run_steps(
             try:
                 is_finished, step_trace = loop.step(step_index=step_idx)
             except KeyboardInterrupt:
+                _finish_stream_step()
                 if propagate_interrupts:
                     raise
                 tracer.log("\n⚠️ Interrupted by user (Ctrl+C).")
                 turn_outcome = StepOutcome(False, INTERRUPTED, step_idx)
                 return turn_outcome
             except ModelCancelledError:
+                _finish_stream_step()
                 if propagate_interrupts:
                     raise
                 tracer.log("\n⚠️ Cancelled by user (Esc).")
                 turn_outcome = StepOutcome(False, INTERRUPTED, step_idx)
                 return turn_outcome
             except TimeoutError as exc:
+                _finish_stream_step()
                 tracer.log(f"\n⚠️ Task reached maximum allowed timeout: {exc}")
                 turn_outcome = StepOutcome(False, TIMEOUT, step_idx)
                 return turn_outcome
             except RateLimitError as exc:
+                _finish_stream_step()
                 tracer.log(
                     f"\n🛑 Step {step_idx} rate limited (HTTP 429): {exc}\n"
                     "Progress has been saved. You can resume this benchmark with --resume once rate limits reset."
@@ -178,16 +307,21 @@ def run_steps(
                 turn_outcome = StepOutcome(False, RATE_LIMITED, step_idx)
                 return turn_outcome
             except NonRetryableModelError as exc:
+                _finish_stream_step()
                 tracer.log(f"\n❌ Step {step_idx} failed with non-retryable model error: {exc}")
                 turn_outcome = StepOutcome(False, ERROR, step_idx)
                 return turn_outcome
             except Exception as exc:
+                _finish_stream_step()
                 if _retry_step(exc, step_idx, step_attempts + 1, max_retries, retry_delay, tracer):
                     step_attempts += 1
                     continue
                 turn_outcome = StepOutcome(False, ERROR, step_idx)
                 return turn_outcome
 
+            streamed_text = _finish_stream_step()
+            if streamed_text and hasattr(tracer, "_suppress_next_text"):
+                tracer._suppress_next_text = True
             tracer.record_step(step_trace)
             step_attempts = 0
             completed_step = step_idx
@@ -240,6 +374,8 @@ def run_steps(
         turn_outcome = StepOutcome(False, MAX_STEPS_EXCEEDED, step_idx)
         return turn_outcome
     finally:
+        if on_stream is not None:
+            loop.on_stream = prev_on_stream
         if isinstance(hooks, HookRegistry):
             post_step_idx = turn_outcome.next_step if turn_outcome is not None else step_idx
             post_meta = (

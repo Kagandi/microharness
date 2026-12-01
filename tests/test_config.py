@@ -143,6 +143,29 @@ class TestHarnessConfigCascade(unittest.TestCase):
         self.assertIsNone(cfg.docker_memory)
         self.assertIsNone(cfg.docker_cpus)
         self.assertIsNone(cfg.docker_pids_limit)
+        self.assertEqual(cfg.stream, True)
+
+    def test_stream_setting_cascade_and_bool_coercion(self):
+        """Invariant: stream resolves via explicit > project > global > defaults.json."""
+        self.assertEqual(
+            self._resolve(HarnessConfig(), global_cfg={"stream": False}).stream,
+            False,
+        )
+        self.assertEqual(
+            self._resolve(
+                HarnessConfig(),
+                global_cfg={"stream": "false"},
+                project_cfg={"stream": "true"},
+            ).stream,
+            True,
+        )
+        self.assertEqual(
+            self._resolve(
+                HarnessConfig(stream=False),
+                project_cfg={"stream": True},
+            ).stream,
+            False,
+        )
 
     def test_explicit_beats_config_file(self):
         """Invariant: explicit arguments win over both config layers."""
@@ -586,8 +609,10 @@ class TestDeclarativeDefaults(unittest.TestCase):
             DEFAULT_MAX_HOOK_OUTPUT_CHARS,
         )
         from core.memory import Memory
+        from core.model import HttpChatModel
         from core.session import DEFAULT_MAX_EMPTY_NUDGES, SEARCH_LIMIT
         from core.tools import DEFAULT_MAX_TOOL_TOKENS, DEFAULT_TOOL_SEARCH_MAX_RESULTS
+        from core.tui_session import DEFAULT_STREAM, STREAM_REDRAW_INTERVAL
 
         raw = json.loads(DEFAULTS_PATH.read_text(encoding="utf-8"))
         loaded = load_defaults()
@@ -606,6 +631,11 @@ class TestDeclarativeDefaults(unittest.TestCase):
         self.assertEqual(DEFAULT_MAX_HOOK_OUTPUT_CHARS, raw["max_hook_output_chars"])
         self.assertEqual(DEFAULT_MAX_EMPTY_NUDGES, raw["max_empty_nudges"])
         self.assertEqual(SEARCH_LIMIT, raw["session_search_limit"])
+        self.assertEqual(DEFAULT_STREAM, raw["stream"])
+        self.assertEqual(STREAM_REDRAW_INTERVAL, raw["stream_redraw_interval"])
+        default_http = HttpChatModel(base_url="http://localhost:8000/v1", model="test")
+        self.assertEqual(default_http.supports_streaming, raw["stream"])
+        self.assertEqual(default_http.supports_stream_usage, raw["stream_include_usage"])
         from core.code_mode import (
             DEFAULT_CODE_MODE_BRIDGE,
             DEFAULT_CODE_MODE_MAX_TIMEOUT,

@@ -19,6 +19,7 @@ Both `~/.microharness/config.json` and `.microharness/config.json` support **JSO
   "max_context_tokens": 64000,
   "trigger_ratio": 0.80,
   "max_tool_tokens": 8000,
+  "stream": true,
   "sandbox": false,
   "models": {
     "fast": {
@@ -52,6 +53,11 @@ A `models` entry can specify `max_context_tokens`, and a provider profile in `pr
 4. Global `max_context_tokens` / `max_tokens` / `context_tokens` (default `262144` in `core/defaults.json`)
 
 Switching models dynamically with `/model` applies the new model's context cap immediately.
+
+### Streaming & Provider Capabilities
+
+- `"stream"` (default `true` in `core/defaults.json`; toggle via `--stream` / `--no-stream` or `Harness(..., stream=...)`) controls live Server-Sent Events (SSE) token, reasoning, and tool-call streaming.
+- Provider profiles in `core/providers.json` (or `~/.microharness/providers.json`) accept `"supports_streaming"` and `"supports_stream_usage"` (both `true` by default) to disable SSE streaming or `stream_options: {"include_usage": true}` for incompatible endpoints; `HttpChatModel` also auto-falls back and latches on rejection.
 
 ### Configuration Precedence
 

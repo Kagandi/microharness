@@ -507,6 +507,8 @@ def render_context_breakdown(
     stats: dict[str, Any],
     reasoning: str | None,
     cache: dict[str, Any],
+    *,
+    streaming: bool | None = None,
 ) -> list[str]:
     """Renders the detailed multi-line context report."""
     roles = stats["by_role"]
@@ -519,6 +521,8 @@ def render_context_breakdown(
         f"  • Reasoning Effort: {reasoning.upper() if reasoning else 'OFF'}",
         f"  • Prompt Caching: {(cache.get('cache_ttl') or 'OFF').upper()}",
     ]
+    if streaming is not None:
+        lines.append(f"  • Streaming: {'ON' if streaming else 'OFF'}")
     total = cache.get("total_prompt_tokens")
     if total:
         lines.append(
@@ -607,6 +611,20 @@ class CommandRouter:
             self.ctx.harness.get_cache_stats(),
         ):
             ui.status(line)
+        stream_enabled = getattr(self.ctx.harness, "stream", None)
+        if isinstance(stream_enabled, bool):
+            from core.protocols import StreamingModel
+
+            active_model = getattr(self.ctx.harness, "model", None)
+            if not stream_enabled:
+                stream_label = "OFF"
+            elif isinstance(active_model, StreamingModel) and getattr(
+                active_model, "supports_streaming", True
+            ):
+                stream_label = "ON"
+            else:
+                stream_label = "OFF (unsupported by active model)"
+            ui.status(f"⚡ Streaming: {stream_label}")
         ui.refresh()
         return SKIP
 

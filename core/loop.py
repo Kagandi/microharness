@@ -7,8 +7,9 @@ from typing import Any
 from core.hooks import POST_STEP, PRE_STEP, HookContext, HookOutcome, HookRegistry
 from core.memory import Memory
 from core.model import AssistantMetadataModel, Model, UsageReportingModel
+from core.protocols import StreamCallback, StreamingModel
 from core.tools import ToolRegistry
-from core.types import HOOK_BLOCKED, StepTrace, ToolResult
+from core.types import HOOK_BLOCKED, STREAM_DONE, StepTrace, StreamEvent, ToolResult
 from core.usage import normalize_usage
 
 
@@ -26,6 +27,7 @@ class AgentLoop:
         tools: ToolRegistry,
         *,
         hooks: HookRegistry | None = None,
+        on_stream: StreamCallback | None = None,
     ):
         self.model = model
         self.memory = memory
@@ -34,10 +36,16 @@ class AgentLoop:
         self.hooks: HookRegistry | None = (
             resolved_hooks if isinstance(resolved_hooks, HookRegistry) else None
         )
+        self.on_stream: StreamCallback | None = on_stream
         self._hook_state: dict[str, Any] = {}
         self.last_post_step_outcome: HookOutcome | None = None
 
-    def step(self, step_index: int) -> tuple[bool, StepTrace]:
+    def step(
+        self,
+        step_index: int,
+        *,
+        on_stream: StreamCallback | None = None,
+    ) -> tuple[bool, StepTrace]:
         """Executes a single tool-calling turn.
 
         Returns:
@@ -80,10 +88,19 @@ class AgentLoop:
         prompt_snapshot = [msg.to_dict() for msg in prompt_messages]
 
         # 3. Model generation
-        content, tool_calls = self.model.generate(
-            messages=prompt_messages,
-            tools=self.tools.to_openai_schemas(),
-        )
+        stream_cb = on_stream if on_stream is not None else self.on_stream
+        if stream_cb is not None and isinstance(self.model, StreamingModel):
+            content, tool_calls = self.model.generate_stream(
+                messages=prompt_messages,
+                tools=self.tools.to_openai_schemas(),
+                on_event=stream_cb,
+            )
+            stream_cb(StreamEvent(kind=STREAM_DONE))
+        else:
+            content, tool_calls = self.model.generate(
+                messages=prompt_messages,
+                tools=self.tools.to_openai_schemas(),
+            )
         assistant_fields = (
             self.model.get_last_assistant_fields()
             if isinstance(self.model, AssistantMetadataModel)

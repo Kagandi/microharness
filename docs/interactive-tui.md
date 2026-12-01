@@ -57,6 +57,7 @@ All built-in slash commands execute locally with **zero model calls**:
 
 - **`@file` expansion**: Mentioning `@path/to/file.py` in a user prompt expands and injects file context cleanly via `core/discovery.py`.
 - **Floating Tab Autocomplete**: Typing `/` or `@` in the TUI opens interactive completion for slash commands, models, providers, subagents, and workspace files.
+- **Live SSE Streaming**: Models implementing `StreamingModel` (such as `HttpChatModel`) stream reasoning previews, assistant text tokens, and tool-call preparation live into both the TUI (`TUIState` / `TuiTurnRunner`) and CLI (`CliStreamRenderer`), falling back cleanly to blocking JSON when an endpoint rejects `stream: true` (or when `--no-stream` / `"stream": false` is configured).
 - **Turn Visuals & Scrolling**: Supports mouse and keyboard scrolling, Markdown rendering, unified `Enter`/`Tab` input behavior, and live subagent child-step action lines.
 
 ---
@@ -66,7 +67,7 @@ All built-in slash commands execute locally with **zero model calls**:
 The two cancel keys behave differently while a turn is active:
 
 - **`Ctrl+C` (Immediate Abort)**: Aborts the active step immediately, including an in-flight model request. The incomplete tool turn is dropped cleanly and the session remains usable.
-- **`Esc` (Cooperative Cancel)**: Takes effect at the next step boundary and immediately abandons retry/backoff waits (for example during rate-limit throttling), printing `Cancelling… aborting the pending model request`.
+- **`Esc` (Cooperative Cancel)**: Takes effect between SSE stream chunks (closing the active HTTP stream cleanly), during retry/backoff waits (for example during rate-limit throttling), and at step boundaries, printing `Cancelling… aborting the pending model request`.
 
-!!! info "Why `Esc` does not interrupt an active HTTP read"
-    The HTTP socket timeout covers time-to-first-byte for slow reasoning models, so shortening it would break legitimate responses. Use `Ctrl+C` when you want to kill an in-flight request immediately.
+!!! info "Why `Esc` cannot interrupt before the first byte of a blocking read"
+    The HTTP socket timeout covers time-to-first-byte for slow reasoning models, so shortening it would break legitimate responses. Once an SSE stream begins delivering lines or keepalives, `Esc` aborts cooperatively between chunks; use `Ctrl+C` when you want to kill a stalled request immediately.
