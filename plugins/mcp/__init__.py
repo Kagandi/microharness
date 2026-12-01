@@ -1,7 +1,8 @@
 """First-party zero-dependency Model Context Protocol (MCP) tool provider.
 
-Implements JSON-RPC 2.0 over ``stdio`` (``subprocess.Popen``) and Streamable HTTP
-(``urllib.request``) using only Python's standard library. Exposes configured MCP
+Implements JSON-RPC 2.0 over ``stdio`` (``subprocess.Popen``, optionally inside
+Docker ``exec -i`` or OS sandboxes ``sandbox-exec`` / ``bwrap``), Streamable HTTP,
+and legacy HTTP+SSE using only Python's standard library. Exposes configured MCP
 servers via progressive disclosure (``mcp_search`` + ``mcp_call``) by default,
 or directly as ``mcp__<server>__<tool>`` tools when ``direct`` mode is enabled.
 """
@@ -13,6 +14,7 @@ import json
 import os
 import queue
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -29,6 +31,15 @@ from core import __version__ as _CORE_VERSION
 from core.code_mode import CodeModeHelper
 from core.config import _coerce_bool, _parse_optional_positive_number
 from core.environment import Environment, is_read_only_environment
+from core.sandbox import (
+    PreparedSandboxCommand,
+    SandboxPolicy,
+    is_workspace_local_command,
+    prepare_sandboxed_command,
+    resolve_sandbox_backend,
+    unwrap_inner_env,
+    validate_url_allowed_hosts,
+)
 from core.tools import Tool
 from core.tracer import register_action_formatter
 from plugins.mcp.config import get_mcp_default, normalize_mcp_mode
@@ -38,6 +49,10 @@ DEFAULT_MCP_STARTUP_TIMEOUT: float = float(get_mcp_default("mcp_startup_timeout"
 DEFAULT_MCP_CALL_TIMEOUT: float = float(get_mcp_default("mcp_call_timeout"))
 DEFAULT_MCP_TEARDOWN_TIMEOUT: float = float(get_mcp_default("mcp_teardown_timeout"))
 DEFAULT_MCP_MAX_SEARCH_RESULTS: int = int(get_mcp_default("mcp_max_search_results"))
+DEFAULT_MCP_SANDBOX_MODE: str = str(get_mcp_default("mcp_sandbox_mode"))
+DEFAULT_MCP_SANDBOX_FILESYSTEM: str = str(get_mcp_default("mcp_sandbox_filesystem"))
+DEFAULT_MCP_SANDBOX_NETWORK: str = str(get_mcp_default("mcp_sandbox_network"))
+DEFAULT_MCP_SANDBOX_INHERIT_HOST_ENV: bool = bool(get_mcp_default("mcp_sandbox_inherit_host_env"))
 
 _MCP_CLIENT_CODE = """\
 import json as _json
@@ -168,7 +183,7 @@ class McpServerConfig:
     """Validated MCP server entry parsed from layered configuration."""
 
     name: str
-    transport: str  # "stdio" | "http"
+    transport: str  # "stdio" | "http" | "sse"
     scope: str = "global"
     description: str = ""
     command: str = ""
@@ -182,6 +197,7 @@ class McpServerConfig:
     allow_in_sandbox: bool = False
     startup_timeout: float = DEFAULT_MCP_STARTUP_TIMEOUT
     call_timeout: float = DEFAULT_MCP_CALL_TIMEOUT
+    sandbox: SandboxPolicy = field(default_factory=SandboxPolicy)
 
     @classmethod
     def from_mapping(cls, name: str, raw: Mapping[str, Any]) -> McpServerConfig:
@@ -235,6 +251,14 @@ class McpServerConfig:
             raw_cwd = raw.get("cwd")
             if raw_cwd is not None and not isinstance(raw_cwd, str):
                 raise ValueError(f"MCP server '{name}' 'cwd' must be a string.")
+            sandbox = SandboxPolicy.from_raw(
+                raw.get("sandbox"),
+                field_prefix=f"mcp_servers['{name}'].sandbox",
+                default_mode=DEFAULT_MCP_SANDBOX_MODE,
+                default_filesystem=DEFAULT_MCP_SANDBOX_FILESYSTEM,
+                default_network=DEFAULT_MCP_SANDBOX_NETWORK,
+                default_inherit_host_env=DEFAULT_MCP_SANDBOX_INHERIT_HOST_ENV,
+            )
             return cls(
                 name=name,
                 transport="stdio",
@@ -249,6 +273,7 @@ class McpServerConfig:
                 allow_in_sandbox=allow_in_sandbox,
                 startup_timeout=startup_timeout,
                 call_timeout=call_timeout,
+                sandbox=sandbox,
             )
 
         if not isinstance(raw_url, str) or not raw_url.strip():
@@ -277,6 +302,14 @@ class McpServerConfig:
         raw_headers = raw.get("headers")
         if raw_headers is not None and not isinstance(raw_headers, Mapping):
             raise ValueError(f"MCP server '{name}' 'headers' must be an object.")
+        sandbox = SandboxPolicy.from_raw(
+            raw.get("sandbox"),
+            field_prefix=f"mcp_servers['{name}'].sandbox",
+            default_mode=DEFAULT_MCP_SANDBOX_MODE,
+            default_filesystem=DEFAULT_MCP_SANDBOX_FILESYSTEM,
+            default_network="inherit",
+            default_inherit_host_env=DEFAULT_MCP_SANDBOX_INHERIT_HOST_ENV,
+        )
         return cls(
             name=name,
             transport=transport,
@@ -289,6 +322,7 @@ class McpServerConfig:
             allow_in_sandbox=allow_in_sandbox,
             startup_timeout=startup_timeout,
             call_timeout=call_timeout,
+            sandbox=sandbox,
         )
 
 
@@ -303,12 +337,47 @@ def _extract_rpc_result(payload: dict[str, Any]) -> Any:
     return payload.get("result")
 
 
+class _AllowlistRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevents HTTP redirects from escaping ``sandbox.allowed_hosts``."""
+
+    def __init__(self, allowed_hosts: tuple[str, ...]):
+        self._allowed_hosts = allowed_hosts
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        ok, reason = validate_url_allowed_hosts(newurl, self._allowed_hosts)
+        if not ok:
+            raise urllib.error.URLError(
+                f"Redirect to {newurl!r} blocked by sandbox allowed_hosts: {reason}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _build_http_opener(allowed_hosts: tuple[str, ...]) -> urllib.request.OpenerDirector:
+    if allowed_hosts:
+        return urllib.request.build_opener(_AllowlistRedirectHandler(allowed_hosts))
+    return urllib.request.build_opener()
+
+
 class _StdioMcpTransport:
     """Newline-delimited JSON-RPC 2.0 transport over subprocess stdio."""
 
-    def __init__(self, config: McpServerConfig, logs_dir: Path | None = None):
+    def __init__(
+        self,
+        config: McpServerConfig,
+        logs_dir: Path | None = None,
+        prepared: PreparedSandboxCommand | None = None,
+    ):
         self.config = config
         self._logs_dir = logs_dir
+        self._prepared = prepared
         self._proc: subprocess.Popen[str] | None = None
         self._stderr_file: Any = None
         self._reader_thread: threading.Thread | None = None
@@ -317,11 +386,20 @@ class _StdioMcpTransport:
         self._next_id = 1
         self._pending: dict[int, queue.Queue[dict[str, Any]]] = {}
         self._closed = False
+        self._use_process_group = False
 
     def start(self) -> None:
-        cmd = [self.config.command, *self.config.args]
-        merged_env = dict(os.environ)
-        merged_env.update(self.config.env)
+        if self._prepared is not None:
+            cmd = self._prepared.cmd
+            merged_env: dict[str, str] | None = self._prepared.env
+            cwd = self._prepared.cwd
+            self._use_process_group = os.name == "posix" and self._prepared.backend != "docker"
+        else:
+            cmd = [self.config.command, *self.config.args]
+            merged_env = dict(os.environ)
+            merged_env.update(self.config.env)
+            cwd = self.config.cwd
+            self._use_process_group = os.name == "posix"
 
         stderr_target: Any = subprocess.DEVNULL
         if self._logs_dir is not None:
@@ -341,12 +419,13 @@ class _StdioMcpTransport:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=stderr_target,
-            cwd=self.config.cwd,
+            cwd=cwd,
             env=merged_env,
             text=True,
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            start_new_session=self._use_process_group,
         )
         self._reader_thread = threading.Thread(
             target=self._read_loop,
@@ -444,6 +523,8 @@ class _StdioMcpTransport:
             self._proc = None
             stderr_file = self._stderr_file
             self._stderr_file = None
+            prepared = self._prepared
+            self._prepared = None
         if proc is not None:
             with self._write_lock:
                 try:
@@ -451,13 +532,21 @@ class _StdioMcpTransport:
                         proc.stdin.close()
                 except OSError:
                     pass
+            if prepared is not None and prepared.backend == "docker":
+                prepared.cleanup_container_exec()
             if proc.poll() is None:
                 try:
-                    proc.terminate()
+                    if self._use_process_group:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    else:
+                        proc.terminate()
                     proc.wait(timeout=DEFAULT_MCP_TEARDOWN_TIMEOUT)
                 except (OSError, subprocess.TimeoutExpired):
                     try:
-                        proc.kill()
+                        if self._use_process_group:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        else:
+                            proc.kill()
                         proc.wait(timeout=DEFAULT_MCP_TEARDOWN_TIMEOUT)
                     except (OSError, subprocess.TimeoutExpired):
                         pass
@@ -471,6 +560,8 @@ class _StdioMcpTransport:
                 stderr_file.close()
             except OSError:
                 pass
+        if prepared is not None:
+            prepared.cleanup()
         self._fail_pending("MCP client closed")
 
 
@@ -525,8 +616,17 @@ class _HttpMcpTransport:
         self._lock = threading.Lock()
         self._next_id = 1
         self._session_id: str | None = None
+        self._opener = _build_http_opener(config.sandbox.allowed_hosts)
 
     def start(self) -> None:
+        if self.config.sandbox.allowed_hosts:
+            ok, reason = validate_url_allowed_hosts(
+                self.config.url, self.config.sandbox.allowed_hosts
+            )
+            if not ok:
+                raise RuntimeError(
+                    f"MCP HTTP server '{self.config.name}' blocked by sandbox allowed_hosts: {reason}"
+                )
         return None
 
     def _post(
@@ -537,6 +637,14 @@ class _HttpMcpTransport:
         expect_response: bool,
         req_id: int | None = None,
     ) -> dict[str, Any] | None:
+        if self.config.sandbox.allowed_hosts:
+            ok, reason = validate_url_allowed_hosts(
+                self.config.url, self.config.sandbox.allowed_hosts
+            )
+            if not ok:
+                raise RuntimeError(
+                    f"MCP HTTP request to '{self.config.name}' blocked by sandbox allowed_hosts: {reason}"
+                )
         headers: dict[str, str] = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -549,7 +657,7 @@ class _HttpMcpTransport:
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(self.config.url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with self._opener.open(req, timeout=timeout) as resp:
                 session_header = resp.headers.get("Mcp-Session-Id")
                 if session_header:
                     with self._lock:
@@ -607,7 +715,7 @@ class _HttpMcpTransport:
         headers = {"Mcp-Session-Id": session_id, **self.config.headers}
         req = urllib.request.Request(self.config.url, headers=headers, method="DELETE")
         try:
-            with urllib.request.urlopen(req, timeout=DEFAULT_MCP_TEARDOWN_TIMEOUT):
+            with self._opener.open(req, timeout=DEFAULT_MCP_TEARDOWN_TIMEOUT):
                 pass
         except Exception:
             pass
@@ -627,8 +735,17 @@ class _SseMcpTransport:
         self._resp: Any = None
         self._reader_thread: threading.Thread | None = None
         self._closed = False
+        self._opener = _build_http_opener(config.sandbox.allowed_hosts)
 
     def start(self) -> None:
+        if self.config.sandbox.allowed_hosts:
+            ok, reason = validate_url_allowed_hosts(
+                self.config.url, self.config.sandbox.allowed_hosts
+            )
+            if not ok:
+                raise RuntimeError(
+                    f"MCP SSE server '{self.config.name}' blocked by sandbox allowed_hosts: {reason}"
+                )
         self._reader_thread = threading.Thread(
             target=self._read_loop,
             name=f"mcp-sse-{self.config.name}",
@@ -655,7 +772,7 @@ class _SseMcpTransport:
         req = urllib.request.Request(self.config.url, headers=headers, method="GET")
         resp: Any = None
         try:
-            resp = urllib.request.urlopen(req)
+            resp = self._opener.open(req)
             with self._lock:
                 if self._closed:
                     return
@@ -664,27 +781,38 @@ class _SseMcpTransport:
             event_name = "message"
             data_lines: list[str] = []
 
-            def _handle_event() -> None:
+            def _handle_event() -> bool:
                 nonlocal event_name, data_lines
                 if not data_lines:
                     event_name = "message"
-                    return
+                    return True
                 data = "\n".join(data_lines).strip()
                 curr_event = event_name
                 event_name = "message"
                 data_lines = []
                 if not data:
-                    return
+                    return True
                 if curr_event == "endpoint" or (
                     self._post_url is None and not data.startswith("{")
                 ):
-                    self._post_url = urllib.parse.urljoin(self.config.url, data)
+                    post_url = urllib.parse.urljoin(self.config.url, data)
+                    if self.config.sandbox.allowed_hosts:
+                        ok, reason = validate_url_allowed_hosts(
+                            post_url, self.config.sandbox.allowed_hosts
+                        )
+                        if not ok:
+                            self._connect_error = RuntimeError(
+                                f"MCP SSE endpoint {post_url!r} blocked by sandbox allowed_hosts: {reason}"
+                            )
+                            self._endpoint_ready.set()
+                            return False
+                    self._post_url = post_url
                     self._endpoint_ready.set()
-                    return
+                    return True
                 try:
                     msg = json.loads(data)
                 except json.JSONDecodeError:
-                    return
+                    return True
                 if isinstance(msg, dict):
                     req_id = msg.get("id")
                     if isinstance(req_id, int) and ("result" in msg or "error" in msg):
@@ -692,18 +820,21 @@ class _SseMcpTransport:
                             waiter = self._pending.pop(req_id, None)
                         if waiter is not None:
                             waiter.put(msg)
+                return True
 
             for raw_line in resp:
                 if self._closed:
                     break
                 line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
                 if not line:
-                    _handle_event()
+                    if not _handle_event():
+                        break
                 elif line.startswith("event:"):
                     event_name = line[6:].strip() or "message"
                 elif line.startswith("data:"):
                     data_lines.append(line[5:].lstrip())
-            _handle_event()
+            else:
+                _handle_event()
         except Exception as exc:
             if not self._closed:
                 self._connect_error = RuntimeError(
@@ -730,11 +861,19 @@ class _SseMcpTransport:
     def _post_message(self, payload: dict[str, Any], timeout: float) -> dict[str, Any] | None:
         if self._closed or not self._post_url:
             raise RuntimeError(f"MCP SSE server '{self.config.name}' is not connected.")
+        if self.config.sandbox.allowed_hosts:
+            ok, reason = validate_url_allowed_hosts(
+                self._post_url, self.config.sandbox.allowed_hosts
+            )
+            if not ok:
+                raise RuntimeError(
+                    f"MCP SSE POST to {self._post_url!r} blocked by sandbox allowed_hosts: {reason}"
+                )
         headers = {"Content-Type": "application/json", **self.config.headers}
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(self._post_url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with self._opener.open(req, timeout=timeout) as resp:
                 raw_bytes = resp.read()
         except urllib.error.HTTPError as exc:
             with exc:
@@ -798,6 +937,8 @@ class _SseMcpTransport:
             self._closed = True
             resp = self._resp
             reader = self._reader_thread
+            self._resp = None
+            self._reader_thread = None
         if resp is not None:
             raw = getattr(getattr(resp, "fp", None), "raw", None)
             sock = getattr(raw, "_sock", None)
@@ -865,10 +1006,16 @@ def _format_mcp_call_result(result: Any) -> tuple[int, str]:
 class _McpServerConnection:
     """Manages one connected MCP server session and its advertised tools."""
 
-    def __init__(self, config: McpServerConfig, logs_dir: Path | None = None):
+    def __init__(
+        self,
+        config: McpServerConfig,
+        logs_dir: Path | None = None,
+        prepared: PreparedSandboxCommand | None = None,
+    ):
         self.config = config
+        self.sandbox_backend: str = prepared.backend if prepared is not None else config.transport
         self._transport: _StdioMcpTransport | _HttpMcpTransport | _SseMcpTransport = (
-            _StdioMcpTransport(config, logs_dir=logs_dir)
+            _StdioMcpTransport(config, logs_dir=logs_dir, prepared=prepared)
             if config.transport == "stdio"
             else (
                 _SseMcpTransport(config) if config.transport == "sse" else _HttpMcpTransport(config)
@@ -1160,6 +1307,12 @@ class McpToolProvider:
         self.connections: dict[str, _McpServerConnection] = {}
         self._env: Environment | None = None
 
+    def _fail_or_warn(self, required: bool, message: str) -> None:
+        if required:
+            self.teardown()
+            raise RuntimeError(message)
+        print(f"⚠️ Warning: {message}", file=sys.stderr)
+
     def startup(self, env: Any) -> None:
         self.teardown()
         self._env = env if isinstance(env, Environment) else None
@@ -1180,29 +1333,97 @@ class McpToolProvider:
                 )
                 continue
 
-            if cfg.transport in ("http", "sse") and not self.allow_network_tools:
-                print(
-                    f"⚠️ Warning: Skipping network MCP server '{name}' because network tools are disabled.",
-                    file=sys.stderr,
+            prepared: PreparedSandboxCommand | None = None
+            if cfg.transport in ("http", "sse"):
+                if not self.allow_network_tools:
+                    print(
+                        f"⚠️ Warning: Skipping network MCP server '{name}' because network tools are disabled.",
+                        file=sys.stderr,
+                    )
+                    continue
+                if cfg.sandbox.network == "none":
+                    self._fail_or_warn(
+                        cfg.required,
+                        f"Skipping network MCP server '{name}' because sandbox network policy is 'none'.",
+                    )
+                    continue
+                if cfg.sandbox.allowed_hosts:
+                    ok, reason = validate_url_allowed_hosts(cfg.url, cfg.sandbox.allowed_hosts)
+                    if not ok:
+                        self._fail_or_warn(
+                            cfg.required,
+                            f"MCP HTTP server '{name}' denied by sandbox allowed_hosts: {reason}",
+                        )
+                        continue
+                if self.docker and not cfg.allow_in_sandbox and not cfg.sandbox.allowed_hosts:
+                    print(
+                        f"⚠️ Warning: Skipping host HTTP MCP server '{name}' in Docker mode.",
+                        file=sys.stderr,
+                    )
+                    continue
+            else:
+                inner_env = unwrap_inner_env(env)
+                workspace_dir = (
+                    inner_env.workspace_dir if isinstance(inner_env, Environment) else None
                 )
-                continue
-
-            if cfg.transport == "stdio" and self.sandboxed and not cfg.allow_in_sandbox:
-                print(
-                    f"⚠️ Warning: Skipping host stdio MCP server '{name}' in sandbox/Docker mode.",
-                    file=sys.stderr,
+                is_sandbox_capable = (
+                    cfg.sandbox.explicit
+                    or cfg.scope == "project"
+                    or is_workspace_local_command([cfg.command, *cfg.args], workspace_dir)
                 )
-                continue
-
-            if cfg.transport in ("http", "sse") and self.docker and not cfg.allow_in_sandbox:
-                print(
-                    f"⚠️ Warning: Skipping host HTTP MCP server '{name}' in Docker mode.",
-                    file=sys.stderr,
+                if (
+                    (self.sandboxed or self.docker)
+                    and not is_sandbox_capable
+                    and not cfg.allow_in_sandbox
+                ):
+                    print(
+                        f"⚠️ Warning: Skipping host stdio MCP server '{name}' in sandbox/Docker mode "
+                        "(configure 'sandbox' policy or 'allow_in_sandbox: true' to enable).",
+                        file=sys.stderr,
+                    )
+                    continue
+                if cfg.sandbox.network in ("full", "allowlist") and not self.allow_network_tools:
+                    self._fail_or_warn(
+                        cfg.required,
+                        f"MCP stdio server '{name}' requires network ({cfg.sandbox.network}) "
+                        "but network tools are disabled.",
+                    )
+                    continue
+                backend, reason = resolve_sandbox_backend(
+                    cfg.sandbox,
+                    env=env,
+                    sandboxed=self.sandboxed,
+                    docker=self.docker,
+                    allow_in_sandbox=cfg.allow_in_sandbox,
                 )
-                continue
+                if backend is None:
+                    self._fail_or_warn(
+                        cfg.required,
+                        f"Skipping stdio MCP server '{name}': {reason}.",
+                    )
+                    continue
+                try:
+                    prepared = prepare_sandboxed_command(
+                        [cfg.command, *cfg.args],
+                        backend=backend,
+                        policy=cfg.sandbox,
+                        env=env,
+                        cwd=cfg.cwd,
+                        explicit_env=cfg.env,
+                        allow_network_tools=self.allow_network_tools,
+                        inherit_host_env_when_unsandboxed=True,
+                    )
+                except Exception as exc:
+                    self._fail_or_warn(
+                        cfg.required,
+                        f"MCP server '{name}' failed sandbox setup: {exc}",
+                    )
+                    continue
 
             conn = _McpServerConnection(
-                cfg, logs_dir=logs_dir if isinstance(logs_dir, Path) else None
+                cfg,
+                logs_dir=logs_dir if isinstance(logs_dir, Path) else None,
+                prepared=prepared,
             )
             try:
                 conn.start()

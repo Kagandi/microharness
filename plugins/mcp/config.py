@@ -126,7 +126,11 @@ def resolve_mcp_server_configs(
             elif "command" in raw_spec:
                 for key in ("url", "headers", "transport", "type"):
                     entry.pop(key, None)
+            prev_sandbox = entry.get("sandbox")
+            next_sandbox = raw_spec.get("sandbox")
             entry.update(raw_spec)
+            if isinstance(prev_sandbox, Mapping) and isinstance(next_sandbox, Mapping):
+                entry["sandbox"] = {**prev_sandbox, **next_sandbox}
             if scope is not None:
                 entry["scope"] = scope
             elif "scope" not in entry:

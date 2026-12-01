@@ -33,6 +33,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -59,6 +60,13 @@ from core.defaults import get_default
 from core.environment import Environment, is_read_only_environment
 from core.hooks import HookProtocol, parse_hook_specs
 from core.protocols import CodeModeHelperProvider, ToolProvider
+from core.sandbox import (
+    DEFAULT_SANDBOX_TEARDOWN_TIMEOUT,
+    PreparedSandboxCommand,
+    SandboxPolicy,
+    prepare_sandboxed_command,
+    resolve_sandbox_backend,
+)
 from core.skills import Skill, _load_skill
 from core.subagents import Subagent, _load_subagent
 from core.tools import Tool, load_tool_plugin
@@ -216,6 +224,7 @@ class PluginRuntimeSpec:
     requires_network: bool = False
     startup_timeout: float = DEFAULT_PLUGIN_RUNTIME_TIMEOUT
     call_timeout: float = DEFAULT_PLUGIN_RUNTIME_TIMEOUT
+    sandbox: SandboxPolicy = field(default_factory=SandboxPolicy)
 
     @classmethod
     def from_mapping(
@@ -288,6 +297,13 @@ class PluginRuntimeSpec:
             default=DEFAULT_PLUGIN_RUNTIME_TIMEOUT,
         )
 
+        requires_network = _coerce_bool(raw.get("requires_network", False))
+        sandbox = SandboxPolicy.from_raw(
+            raw.get("sandbox"),
+            field_prefix=f"plugins['{plugin_id}'].runtime.sandbox",
+            default_network="inherit" if requires_network else "none",
+        )
+
         return cls(
             type=raw_type,
             command=command,
@@ -298,9 +314,10 @@ class PluginRuntimeSpec:
             dependencies=tuple(merged_deps),
             protocol=raw_protocol,
             allow_in_sandbox=_coerce_bool(raw.get("allow_in_sandbox", False)),
-            requires_network=_coerce_bool(raw.get("requires_network", False)),
+            requires_network=requires_network,
             startup_timeout=startup_timeout,
             call_timeout=call_timeout,
+            sandbox=sandbox,
         )
 
 
@@ -1133,6 +1150,7 @@ class StdioPluginToolProvider:
         trust_project_tools: bool = False,
         allow_network_tools: bool = True,
         sandboxed: bool = False,
+        docker: bool = False,
         enable_entrypoint_plugins: bool = False,
     ):
         self.name = plugin.id
@@ -1141,8 +1159,11 @@ class StdioPluginToolProvider:
         self.trust_project_tools = trust_project_tools
         self.allow_network_tools = allow_network_tools
         self.sandboxed = sandboxed
+        self.docker = docker
         self.enable_entrypoint_plugins = enable_entrypoint_plugins
         self._proc: subprocess.Popen[str] | None = None
+        self._prepared: PreparedSandboxCommand | None = None
+        self._use_process_group = False
         self._reader_thread: threading.Thread | None = None
         self._pending: dict[int, queue.Queue[dict[str, Any]]] = {}
         self._lock = threading.Lock()
@@ -1161,22 +1182,55 @@ class StdioPluginToolProvider:
             return
         if self.runtime.requires_network and not self.allow_network_tools:
             return
-        if self.sandboxed and not self.runtime.allow_in_sandbox:
+        if self.runtime.sandbox.network in ("full", "allowlist") and not self.allow_network_tools:
             return
 
-        cmd, proc_env, cwd = build_runtime_command(self.plugin, self.runtime)
-        self._proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=str(cwd) if cwd is not None else None,
-            env=proc_env,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
+        backend, reason = resolve_sandbox_backend(
+            self.runtime.sandbox,
+            env=env,
+            sandboxed=self.sandboxed,
+            docker=self.docker,
+            allow_in_sandbox=self.runtime.allow_in_sandbox,
         )
+        if backend is None:
+            print(
+                f"⚠️ Warning: Skipping plugin '{self.name}' stdio runtime: {reason}.",
+                file=sys.stderr,
+            )
+            return
+
+        cmd, _, cwd = build_runtime_command(self.plugin, self.runtime)
+        explicit_env = _resolve_env_dict(self.runtime.env)
+        prepared = prepare_sandboxed_command(
+            cmd,
+            backend=backend,
+            policy=self.runtime.sandbox,
+            env=env,
+            cwd=str(cwd) if cwd is not None else None,
+            explicit_env=explicit_env,
+            extra_read_paths=(str(self.plugin.path),),
+            allow_network_tools=self.allow_network_tools,
+            inherit_host_env_when_unsandboxed=True,
+        )
+        self._prepared = prepared
+        self._use_process_group = os.name == "posix" and prepared.backend != "docker"
+        try:
+            self._proc = subprocess.Popen(
+                prepared.cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=prepared.cwd,
+                env=prepared.env,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                start_new_session=self._use_process_group,
+            )
+        except Exception:
+            self.teardown()
+            raise
         self._reader_thread = threading.Thread(
             target=self._read_loop,
             name=f"microharness-plugin-{self.name}",
@@ -1349,6 +1403,8 @@ class StdioPluginToolProvider:
     def teardown(self) -> None:
         proc = self._proc
         self._proc = None
+        prepared = self._prepared
+        self._prepared = None
         self._tool_specs = []
         if proc is not None:
             try:
@@ -1357,14 +1413,34 @@ class StdioPluginToolProvider:
             except Exception:
                 pass
             if proc.poll() is None:
+                if prepared is not None and prepared.backend == "docker":
+                    prepared.cleanup_container_exec()
                 try:
-                    proc.terminate()
-                    proc.wait(timeout=2.0)
+                    if self._use_process_group:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    else:
+                        proc.terminate()
+                    proc.wait(timeout=DEFAULT_SANDBOX_TEARDOWN_TIMEOUT)
                 except Exception:
                     try:
-                        proc.kill()
+                        if self._use_process_group:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        else:
+                            proc.kill()
                     except Exception:
                         pass
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            try:
+                if proc.stderr is not None:
+                    proc.stderr.close()
+            except Exception:
+                pass
+        if prepared is not None:
+            prepared.cleanup()
 
 
 def _iter_plugin_entries(folder: Path | None, *, pattern: str | None = None) -> list[Path]:
@@ -1484,17 +1560,22 @@ def load_plugin_contribution(
 
     if plugin.runtime is not None and not contrib.tool_providers:
         if plugin.runtime.protocol == "mcp-stdio":
-            cmd, proc_env, cwd = build_runtime_command(plugin, plugin.runtime)
+            cmd, _, cwd = build_runtime_command(plugin, plugin.runtime)
+            sandbox_dict = plugin.runtime.sandbox.to_dict()
+            plugin_path_str = str(plugin.path)
+            if plugin_path_str not in sandbox_dict["read_paths"]:
+                sandbox_dict["read_paths"].append(plugin_path_str)
             mcp_servers[plugin.id] = {
                 "command": cmd[0],
                 "args": cmd[1:],
-                "env": proc_env,
+                "env": _resolve_env_dict(plugin.runtime.env),
                 "cwd": str(cwd) if cwd else None,
                 "scope": plugin.scope,
                 "description": plugin.description,
                 "allow_in_sandbox": plugin.runtime.allow_in_sandbox,
                 "startup_timeout": plugin.runtime.startup_timeout,
                 "call_timeout": plugin.runtime.call_timeout,
+                "sandbox": sandbox_dict,
             }
             contrib.mcp_servers = mcp_servers
         else:
@@ -1505,6 +1586,7 @@ def load_plugin_contribution(
                     trust_project_tools=ctx.trust_project_tools,
                     allow_network_tools=ctx.allow_network_tools,
                     sandboxed=ctx.sandboxed,
+                    docker=ctx.docker,
                     enable_entrypoint_plugins=True,
                 )
             ]
