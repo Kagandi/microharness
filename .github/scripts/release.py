@@ -14,9 +14,23 @@ import tomllib
 _SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 _PYPROJECT_VERSION_RE = re.compile(r'^(version\s*=\s*")([^"]+)(")', re.MULTILINE)
 _DUNDER_VERSION_RE = re.compile(r'^(__version__\s*=\s*")([^"]+)(")', re.MULTILINE)
-_DOCS_INDEX_HEADING_RE = re.compile(r"^(# microharness \(`v)([^`]+)(`\))", re.MULTILINE)
+_DOCS_INDEX_HEADING_RE = re.compile(
+    r"^(# microharness \(`v)([^`]+)(`)(?:\s*·\s*([^)]+))?(\))",
+    re.MULTILINE,
+)
+_DOCS_STATUS_BADGE_RE = re.compile(
+    r"(\[!\[Status:\s*)([^\]]+)(\]\(https://img\.shields\.io/badge/status-)([^)]+)(\.svg\)\])"
+)
 _UNRELEASED_HEADING_RE = re.compile(r"^## \[Unreleased\][ \t]*$", re.MULTILINE)
 _SECTION_HEADING_RE = re.compile(r"^## \[([^\]]+)\]", re.MULTILINE)
+
+_DEV_STATUS_STAGES: dict[str, tuple[str, str]] = {
+    "Development Status :: 2 - Pre-Alpha": ("Pre-Alpha", "red"),
+    "Development Status :: 3 - Alpha": ("Alpha", "red"),
+    "Development Status :: 4 - Beta": ("Beta", "orange"),
+    "Development Status :: 5 - Production/Stable": ("Stable", "brightgreen"),
+    "Development Status :: 6 - Mature": ("Mature", "green"),
+}
 
 
 class ReleaseError(RuntimeError):
@@ -59,6 +73,59 @@ def read_package_version(repo_root: Path) -> str:
         raise ReleaseError("Missing [project].version in pyproject.toml.")
     parse_semver(version)
     return version
+
+
+def read_development_status(repo_root: Path) -> tuple[str, str] | None:
+    """Read PyPI Development Status label and badge color from pyproject.toml classifiers."""
+    pyproject_path = repo_root / "pyproject.toml"
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    classifiers = data.get("project", {}).get("classifiers", [])
+    if not isinstance(classifiers, list):
+        return None
+    for classifier in classifiers:
+        if isinstance(classifier, str) and classifier in _DEV_STATUS_STAGES:
+            return _DEV_STATUS_STAGES[classifier]
+    return None
+
+
+def update_docs_index(
+    text: str,
+    version: str,
+    stage: tuple[str, str] | None = None,
+) -> str:
+    """Update the version (and optional release stage heading/badge) in docs/index.md."""
+    matches = list(_DOCS_INDEX_HEADING_RE.finditer(text))
+    if len(matches) != 1:
+        raise ReleaseError(
+            f"Expected exactly 1 docs/index.md heading version match, found {len(matches)}."
+        )
+    match = matches[0]
+    existing_stage = match.group(4)
+    stage_suffix = ""
+    if stage is not None and existing_stage is not None:
+        stage_suffix = f" · {stage[0]}"
+    elif existing_stage is not None:
+        stage_suffix = f" · {existing_stage}"
+
+    updated_heading = f"{match.group(1)}{version}{match.group(3)}{stage_suffix}{match.group(5)}"
+    updated = f"{text[: match.start()]}{updated_heading}{text[match.end() :]}"
+
+    if stage is not None:
+        badge_matches = list(_DOCS_STATUS_BADGE_RE.finditer(updated))
+        if len(badge_matches) > 1:
+            raise ReleaseError(
+                f"Expected at most 1 docs/index.md status badge match, found {len(badge_matches)}."
+            )
+        if len(badge_matches) == 1:
+            b = badge_matches[0]
+            label, color = stage
+            escaped_label = label.replace("-", "--")
+            updated = (
+                f"{updated[: b.start()]}"
+                f"{b.group(1)}{label}{b.group(3)}{escaped_label}-{color}{b.group(5)}"
+                f"{updated[b.end() :]}"
+            )
+    return updated
 
 
 def _replace_unique(
@@ -157,6 +224,7 @@ def prepare_release(
     """Bump package versions and promote changelogs atomically for a release."""
     current_version = read_package_version(repo_root)
     next_version = compute_next_version(current_version, target)
+    stage = read_development_status(repo_root)
     effective_date = release_date or dt.datetime.now(dt.timezone.utc).date().isoformat()
 
     pyproject_path = repo_root / "pyproject.toml"
@@ -190,11 +258,10 @@ def prepare_release(
             next_version,
             "core/__init__.py __version__",
         ),
-        docs_index_path: _replace_unique(
+        docs_index_path: update_docs_index(
             docs_index_path.read_text(encoding="utf-8"),
-            _DOCS_INDEX_HEADING_RE,
             next_version,
-            "docs/index.md heading version",
+            stage=stage,
         ),
         changelog_path: promote_changelog(
             changelog_text,

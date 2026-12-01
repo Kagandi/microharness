@@ -183,3 +183,22 @@ jobs:
 
       - name: Publish to PyPI (with PEP 740 provenance attestations)
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  deploy_docs:
+    name: Deploy release documentation
+    needs: [test, build, create_release, publish]
+    if: >-
+      always() &&
+      needs.test.result == 'success' &&
+      needs.build.result == 'success' &&
+      (needs.create_release.result == 'success' || needs.create_release.result == 'skipped') &&
+      needs.publish.result == 'success' &&
+      (github.event_name != 'workflow_dispatch' || !inputs.dry_run)
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/docs.yml
+    with:
+      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.ref }}
+      deploy: true

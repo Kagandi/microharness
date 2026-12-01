@@ -199,6 +199,50 @@ class TestReleaseScript(unittest.TestCase):
             notes = output_path.read_text(encoding="utf-8")
             self.assertIn("Benchmark docs exporter", notes)
 
+    def test_prepare_release_updates_docs_stage_heading_and_badge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_repo_fixture(root, version="0.2.2")
+            (root / "pyproject.toml").write_text(
+                '[project]\nname = "microharness"\nversion = "0.2.2"\n'
+                'classifiers = ["Development Status :: 5 - Production/Stable"]\n',
+                encoding="utf-8",
+            )
+            (root / "docs" / "index.md").write_text(
+                "# microharness (`v0.2.2` · Beta)\n\n"
+                "[![Status: Beta](https://img.shields.io/badge/status-Beta-orange.svg)]"
+                "(https://pypi.org/project/microharness/)\n",
+                encoding="utf-8",
+            )
+
+            next_version = release.prepare_release(
+                repo_root=root,
+                target="minor",
+                release_date="2026-12-01",
+            )
+            self.assertEqual(next_version, "0.3.0")
+            self.assertEqual(
+                (root / "docs" / "index.md").read_text(encoding="utf-8"),
+                "# microharness (`v0.3.0` · Stable)\n\n"
+                "[![Status: Stable](https://img.shields.io/badge/status-Stable-brightgreen.svg)]"
+                "(https://pypi.org/project/microharness/)\n",
+            )
+
+    def test_update_docs_index_rejects_duplicate_heading_or_badge(self):
+        with self.assertRaises(release.ReleaseError):
+            release.update_docs_index(
+                "# microharness (`v0.2.2`)\n# microharness (`v0.2.2`)\n",
+                "0.3.0",
+            )
+        with self.assertRaises(release.ReleaseError):
+            release.update_docs_index(
+                "# microharness (`v0.2.2` · Beta)\n"
+                "[![Status: Beta](https://img.shields.io/badge/status-Beta-orange.svg)]\n"
+                "[![Status: Beta](https://img.shields.io/badge/status-Beta-orange.svg)]\n",
+                "0.3.0",
+                stage=("Stable", "brightgreen"),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,9 @@
-# microharness (`v0.2.2`)
+# microharness (`v0.2.2` · Beta)
 
 **A minimalist, zero-dependency, and pluggable AI agent microframework in Python.**
 
 [![PyPI version](https://img.shields.io/pypi/v/microharness.svg)](https://pypi.org/project/microharness/)
+[![Status: Beta](https://img.shields.io/badge/status-Beta-orange.svg)](https://pypi.org/project/microharness/)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/Kagandi/microharness/blob/main/LICENSE)
 

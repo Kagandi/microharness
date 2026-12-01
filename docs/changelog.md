@@ -13,6 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Harness engineering & economics documentation (`docs/architecture.md`, `docs/benchmarks.md`, `docs/subagents.md`, `docs/presets.md`):** Documented `edit_file` and `--no-tool-docs` schema minimalism, deterministic tombstoning vs. LLM summarization, the `7.5`-ping prompt-cache break-even formula and gateway replica/wait caveats, DeepSWE-mini cost/token breakdowns with `N=1` variance and `--docker-network none` notes, and empirical multi-agent cost/role heuristics.
 
 ### Changed
+- **Release-synced documentation deployment & stage indicator (`.github/workflows/docs.yml`, `.github/workflows/publish.yml`, `.github/scripts/release.py`, `docs/index.md`):** Stopped auto-deploying unreleased `main` docs to GitHub Pages on push (keeping `mkdocs build --strict` on PRs), wired release documentation deployment into `publish.yml` + manual `workflow_dispatch`, and added a PyPI `Development Status` stage badge and heading label synced automatically from `pyproject.toml`.
 - **Migrated `plugins/mcp` onto the generic plugin contract (`plugins/mcp/`, `core/config.py`, `core/harness.py`, `core/defaults.json`):** Converted `plugins/mcp.py` into a `plugins/mcp/` bundle with `plugin.json`, `defaults.json`, `config.py`, and `plugin.py`, moving `MCP_MODES`, `resolve_mcp_server_configs`, `--no-mcp`/`--mcp-mode` CLI flags, `mcp_*` defaults, and the `mcp` `code_mode` helper out of `core/`.
 
 ## [0.2.2] - 2026-11-30
