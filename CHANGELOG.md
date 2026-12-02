@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
 ### Added
 - **Pure-stdlib SSE token, reasoning, and tool-call streaming (`core/model.py`, `core/protocols.py`, `core/types.py`, `core/loop.py`, `core/tui_session.py`, `core/tui.py`, `core/session.py`, `core/harness.py`, `main.py`):** Added runtime-checkable `StreamingModel` (`generate_stream`) and `StreamEvent` callbacks with stdlib `iter_sse_data` SSE parsing in `HttpChatModel` (reassembling fragmented JSON tool calls, `usage` telemetry via `stream_options`, and `reasoning_content` / `reasoning` / `reasoning_details` replay fields), cooperative mid-stream `Esc` cancellation and deadline checks, automatic fallback when `stream_options` or `stream: true` is rejected, live TUI (`TUIState`, `TuiTurnRunner`) and CLI (`CliStreamRenderer`) streaming, `--stream` / `--no-stream` CLI flags, and declarative flags in `core/defaults.json` and `core/providers.json`.
 - **User-facing plugin system (`core/plugins.py`, `main.py`, `core/interactive.py`):** Added zero-dependency plugin bundle discovery (`plugins/<name>/`, `~/.microharness/plugins/<name>/`, `.microharness/plugins/<name>/`, preset `plugins/`, and opt-in `microharness.plugins` entry points via `enable_entrypoint_plugins`), JSONC `plugin.json` manifests (supporting `ToolProvider` factories, `tools/`, `skills/`, `subagents/`, `commands/`, `hooks`, `mcp_servers`, CLI flag contributions, `frontmatter_keys`, `defer`/`defer_tools`, and lazy `activate_on_config_keys`), `microharness plugin {install,list,enable,disable,update,remove}` CLI + `/plugin` slash command, `plugins.json` enable/source tracking, and `trust_project_tools` enforcement for project plugins.
