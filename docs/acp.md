@@ -1,0 +1,87 @@
+# Agent Client Protocol (ACP)
+
+`microharness` includes a zero-dependency **Agent Client Protocol (ACP)** server (`core/acp.py`) speaking newline-delimited **JSON-RPC 2.0 over `stdio`**. Editors and orchestrators such as Zed, JetBrains IDEs, and T3 Code can launch `microharness` as a headless coding agent backend while keeping [`AgentLoop`](https://github.com/Kagandi/microharness/blob/main/core/loop.py) completely protocol-agnostic.
+
+---
+
+## Launching the ACP Server
+
+Run `microharness acp` (or pass `--acp`):
+
+```bash
+# Default workspace & configured provider/model
+uv run microharness acp
+
+# Explicit provider, model, and interactive permission prompts
+uv run microharness acp --provider openrouter --model anthropic/claude-5.5-sonnet --permission-mode ask
+
+# Sandboxed / offline-hardened ACP backend
+uv run microharness acp --sandbox --no-network-tools --no-mcp
+```
+
+### Stream Separation (`stdout` vs. `stderr`)
+
+- **`stdout`** is reserved strictly for newline-delimited JSON-RPC 2.0 responses, notifications, and server-to-client requests.
+- **`stderr`** receives all diagnostic logs, warnings, model connection banners, and plugin notices (`sys.stdout` is redirected to `sys.stderr` before CLI/model/harness setup).
+
+---
+
+## Supported Protocol Surface (ACP v1)
+
+### Lifecycle & Session Methods
+
+| Method | Direction | Behavior |
+| :--- | :--- | :--- |
+| `initialize` | Client → Agent | Negotiates `protocolVersion` (`1`), returns `agentInfo` (`microharness`, package version) and `agentCapabilities` (`loadSession`, `sessionCapabilities.close`, `promptCapabilities.embeddedContext`, `mcpCapabilities.http/sse`). |
+| `session/new` | Client → Agent | Validates an absolute workspace `cwd`, sanitizes client-supplied `mcpServers`, and initializes an isolated `Harness` + `AgentLoop` session returning `{sessionId}`. |
+| `session/load` | Client → Agent | Resumes a persisted session from `runs_dir` (`trace.json` / `trajectory.jsonl` via `load_session`) and replays conversation history (`user_message_chunk`, `agent_thought_chunk`, `agent_message_chunk`, `tool_call`) via `session/update`. |
+| `session/prompt` | Client → Agent | Maps `text`, `resource`, and `resource_link` prompt blocks into user input, streams live `session/update` notifications on a worker thread, and returns `{stopReason}` (`end_turn`, `cancelled`, `max_turn_requests`, or `refusal`). |
+| `session/cancel` | Client → Agent *(Notification)* | Triggers cooperative mid-turn cancellation (`CancellableModel.set_cancel_probe`), aborts pending reverse requests for the session, drops incomplete tool turns cleanly, and resolves the active `session/prompt` with `stopReason: "cancelled"`. |
+| `session/close` | Client → Agent | Cancels any active turn on the session, tears down `ToolProvider`s and `Environment`, and finalizes `trace.json` / `trace.md`. |
+
+### Live Streaming (`session/update`)
+
+- **`agent_thought_chunk`**: Emitted from `StreamingModel` `STREAM_REASONING` deltas (or non-streaming assistant reasoning fields).
+- **`agent_message_chunk`**: Emitted from `StreamingModel` `STREAM_TEXT` deltas (or non-streaming assistant content).
+- **`tool_call` / `tool_call_update`**: Emitted via `PRE_TOOL` / `POST_TOOL` hooks with `core/tracer.py` action titles, ACP `kind` (`read`, `edit`, `search`, `execute`, `think`, `fetch`, `other`), `locations`, `rawInput`, `rawOutput`, and `status` (`pending` → `in_progress` → `completed` / `failed`).
+
+---
+
+## Permissions, Client Callbacks & Security Guards
+
+### `session/request_permission` (`--permission-mode ask`)
+
+When running with `--permission-mode ask`, `GuardedEnvironment.confirm_action` issues a bidirectional `session/request_permission` request to the client with four options (`allow_once`, `allow_always`, `reject_once`, `reject_always`).
+
+- `allow_always` and `reject_always` are cached per action within the session.
+- Denials, `cancelled` outcomes, timeouts, malformed responses, and `stdin` disconnects **fail closed**.
+
+### Client `fs/*` & `terminal/*` Delegation
+
+When the client advertises `clientCapabilities.fs.readTextFile`, `clientCapabilities.fs.writeTextFile`, or `clientCapabilities.terminal` (and neither `--sandbox` nor `--docker` is active):
+
+- `AcpClientEnvironment` delegates workspace file reads/writes (`fs/read_text_file`, `fs/write_text_file`) and shell execution (`terminal/create`, `terminal/wait_for_exit`, `terminal/output`, `terminal/kill`, `terminal/release`) to the client.
+- `Environment.resolve_read_path` / `resolve_path` path-traversal checks and `GuardedEnvironment` (`read-only` / `ask`) checks still execute **before** any client callback is issued, and reads outside the workspace (such as spilled logs or `~/.microharness/skills/`) stay local.
+
+### Client-Supplied `mcpServers` Trust Boundary
+
+`sanitize_acp_mcp_servers` validates `mcpServers` passed in `session/new` / `session/load`:
+
+- Rejects reserved internal bypass keys (`scope`, `allow_in_sandbox`, `sandbox`, `required`) and `env:` / `bearer env:` secret indirections.
+- Validates `http`/`https` URLs and stdio `command`/`args`/`env` schemas.
+- Respects `--no-mcp`, `--no-network-tools`, `--sandbox`/`--docker`, and `--trust-project-tools` (project `.microharness/config.json` servers and `.microharness/tools/*.py` remain blocked unless `--trust-project-tools` is set).
+
+---
+
+## Declarative Defaults
+
+Operational ACP defaults live in [`core/defaults.json`](https://github.com/Kagandi/microharness/blob/main/core/defaults.json):
+
+| Key | Default | Description |
+| :--- | :--- | :--- |
+| `acp_protocol_version` | `1` | Negotiated ACP protocol version |
+| `acp_request_timeout` | `300.0` | Timeout (seconds) for server-to-client requests |
+| `acp_max_steps_per_turn` | `30` | Default step budget per `session/prompt` turn |
+| `acp_max_sessions` | `32` | Maximum concurrent active sessions per ACP process |
+| `acp_max_message_bytes` | `10485760` | Maximum incoming JSON-RPC frame size (`10 MiB`) |
+| `acp_cancel_join_timeout` | `5.0` | Grace timeout (seconds) when joining worker threads on close/EOF |

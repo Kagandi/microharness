@@ -325,6 +325,11 @@ If you prefer a one-and-done batch run (e.g. for CI), pass `--batch`:
 uv run microharness "Run pytest and fix any failures" --batch
 ```
 
+To run `microharness` as a headless **Agent Client Protocol (ACP)** JSON-RPC 2.0 backend over `stdio` (for Zed, JetBrains, T3 Code, etc.), see [docs/acp.md](docs/acp.md):
+```bash
+uv run microharness acp
+```
+
 ---
 
 ## Continuous Interactive Chat & Meta-Commands
@@ -534,6 +539,7 @@ microharness/
 │   ├── subagents.md
 │   ├── presets.md      # Agent config presets reference
 │   ├── mcp.md          # MCP servers, transports & Python Code Mode guide
+│   ├── acp.md          # Agent Client Protocol (ACP) stdio server guide
 │   ├── architecture.md
 │   ├── pluggability.md
 │   └── benchmarks.md
@@ -576,6 +582,7 @@ microharness/
 │   ├── commands.py     # Custom slash commands & slash-input resolution
 │   ├── discovery.py    # Hierarchical resource discovery & @file-tagging
 │   ├── interactive.py  # Interactive command router shared by the CLI session & the TUI
+│   ├── acp.py          # Zero-dependency Agent Client Protocol (ACP) stdio server
 │   ├── session.py      # Step driver, session index, resumption & trace reconstruction
 │   ├── loop.py         # Native tool-calling loop (~40 lines)
 │   ├── evaluator.py    # Automated graders (CommandTestEvaluator, FileContentEvaluator)
