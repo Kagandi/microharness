@@ -26,6 +26,51 @@ uv run microharness acp --sandbox --no-network-tools --no-mcp
 
 ---
 
+## Setting Up in T3 Code & Other ACP Clients
+
+### Option 1: Global CLI Install *(Recommended)*
+
+Install `microharness` once so ACP clients can launch it from any workspace directory without `uv run` environment-resolution overhead:
+
+```bash
+# From PyPI (once released)
+uv tool install microharness
+
+# Or track a local git checkout cleanly
+uv tool install --editable /path/to/microharness
+```
+
+Ensure global credentials and default model configuration exist in `~/.microharness/auth.json` and `~/.microharness/config.json`:
+
+```bash
+microharness auth login openrouter   # or google-ai-studio / openai / etc.
+```
+
+In **T3 Code** (**Local command**):
+
+- **Executable:** `/Users/<you>/.local/bin/microharness` *(use the full path from `which microharness`, since desktop apps may not inherit shell `PATH`)*
+- **Arguments** *(one argument per row)*:
+  - `acp`
+  - *(Optional)* `--permission-mode` and `ask` to route mutating tool approvals to T3 Code cards
+  - *(Optional)* `--no-mcp` to skip connecting configured MCP servers during `session/new` for faster session startup
+
+### Option 2: Direct from a Local Checkout (`uv run`)
+
+If you prefer running directly from the repository without `uv tool install`, always pass `--directory` so `uv` resolves the `microharness` project regardless of the ACP client's working directory:
+
+- **Executable:** `/path/to/uv` *(e.g., `/Users/<you>/.local/bin/uv`)*
+- **Arguments:**
+  - `run`
+  - `--directory`
+  - `/path/to/microharness`
+  - `microharness`
+  - `acp`
+
+!!! warning "Avoid bare `uv run microharness acp` in ACP clients"
+    Passing `uv` + `["run", "microharness", "acp"]` without `--directory` causes test sessions and external workspaces to fail (*"The ACP agent could not create a test session"*) because `uv run` looks for `pyproject.toml` in the client's working directory instead of the `microharness` checkout. Calling the installed `microharness` binary directly also avoids `uv run` startup checks.
+
+---
+
 ## Supported Protocol Surface (ACP v1)
 
 ### Lifecycle & Session Methods
