@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -9,7 +10,7 @@ from core.memory import Memory
 from core.model import AssistantMetadataModel, Model, UsageReportingModel
 from core.protocols import StreamCallback, StreamingModel
 from core.tools import ToolRegistry
-from core.types import HOOK_BLOCKED, STREAM_DONE, StepTrace, StreamEvent, ToolResult
+from core.types import HOOK_BLOCKED, STREAM_DONE, ContentPart, StepTrace, StreamEvent, ToolResult
 from core.usage import normalize_usage
 
 
@@ -166,6 +167,8 @@ class AgentLoop:
         else:
             dispatched = [self.tools.dispatch(call, step_index=step_index) for call in tool_calls]
 
+        tool_image_parts: list[ContentPart] = []
+        tool_image_sources: list[str] = []
         for call, result in zip(tool_calls, dispatched):
             if result.exit_code == 0 and self.tools.modifies_files(call.name):
                 target_path = call.arguments.get("path")
@@ -174,7 +177,13 @@ class AgentLoop:
             if result.exit_code == 0 and self.tools.terminates_loop(call.name):
                 terminated = True
             self.memory.add_tool_result(result)
+            if result.images:
+                tool_image_sources.append(f"{call.name} ({call.id})")
+                tool_image_parts.extend(copy.deepcopy(result.images))
             tool_results.append(result)
+
+        if tool_image_parts:
+            self.memory.add_tool_images(tool_image_parts, sources=tool_image_sources)
 
         if not terminated and self.hooks is not None:
             post_outcome = self.hooks.run(

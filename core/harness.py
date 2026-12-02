@@ -123,7 +123,16 @@ from core.tools import (
 )
 from core.tracer import ActionFormatter, Tracer, _format_action_summary
 from core.tui_session import TuiTurnRunner, replay_messages
-from core.types import EvalResult, Message, RunResult, StepTrace, Task
+from core.types import (
+    ContentPart,
+    EvalResult,
+    Message,
+    MessageContent,
+    RunResult,
+    StepTrace,
+    Task,
+    build_multimodal_content,
+)
 from core.usage import sum_usage, summarize_run_usage
 
 __all__ = [
@@ -1364,6 +1373,7 @@ class Harness:
         docker_network: str | None = None,
         allow_network_tools: bool | None = None,
         bash_timeout: float | None = None,
+        initial_images: Sequence[ContentPart] | None = None,
     ) -> tuple[Environment, ToolRegistry, Memory, Tracer, AgentLoop, Path]:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         run_id = f"{task_id}_{timestamp}_{uuid.uuid4().hex[:6]}"
@@ -1497,9 +1507,14 @@ class Harness:
                 if self.verbose:
                     print(f"⚡ {outcome.message}")
 
+        initial_user_prompt: MessageContent = (
+            build_multimodal_content(effective_instruction, initial_images)
+            if initial_images
+            else effective_instruction
+        )
         memory = Memory(
             system_prompt=active_system_prompt,
-            user_prompt=effective_instruction,
+            user_prompt=initial_user_prompt,
             max_context_tokens=self.max_context_tokens,
             trigger_ratio=self.trigger_ratio,
         )
@@ -1600,6 +1615,7 @@ class Harness:
             docker_network=effective_network,
             allow_network_tools=effective_allow_network,
             bash_timeout=effective_bash_timeout,
+            initial_images=task.images,
         )
 
         try:
@@ -1612,6 +1628,8 @@ class Harness:
                 if not effective_allow_network:
                     print("🔒 Network tools: DISABLED")
                 print(f"📝 Instruction: {task.instruction.strip()}\n")
+                if task.images:
+                    print(f"🖼️  Attached {len(task.images)} image(s)\n")
 
             task_deadline = (run_start + task.timeout_seconds) if task.timeout_seconds else None
             if isinstance(self.model, DeadlineAwareModel):
@@ -1699,6 +1717,7 @@ class Harness:
         allow_bare_words: bool = True,
         subagents: dict[str, Subagent] | None = None,
         checkpoints: CheckpointManager | None = None,
+        pending_images: list[tuple[ContentPart, str]] | None = None,
     ) -> CommandRouter:
         """Builds a command router bound to this harness and the caller's session state."""
         resolved_ws = workspace_dir or self.workspace_dir
@@ -1720,6 +1739,7 @@ class Harness:
                 tracer=tracer,
                 turns=turns,
                 checkpoints=resolved_checkpoints,
+                pending_images=pending_images if pending_images is not None else [],
             ),
             allow_bare_words=allow_bare_words,
         )
@@ -1763,15 +1783,22 @@ class Harness:
         initial_instruction: str | None = None,
         task_id: str = "interactive_session",
         resume: bool | str | Path | None = None,
+        initial_images: Sequence[ContentPart] | None = None,
     ) -> None:
         """Interactive multi-turn session (launches full-screen TUI)."""
-        self.run_tui(initial_instruction=initial_instruction, task_id=task_id, resume=resume)
+        self.run_tui(
+            initial_instruction=initial_instruction,
+            task_id=task_id,
+            resume=resume,
+            initial_images=initial_images,
+        )
 
     def run_tui(
         self,
         initial_instruction: str | None = None,
         task_id: str = "interactive_session",
         resume: bool | str | Path | None = None,
+        initial_images: Sequence[ContentPart] | None = None,
     ) -> None:
         """Full-screen interactive TUI with bottom-anchored chat and scrollable activity."""
         from core.tui import CursesTUI, TUIState
@@ -1824,6 +1851,7 @@ class Harness:
                 allow_bare_words=False,
                 subagents=subagents,
                 checkpoints=self.checkpoint_manager,
+                pending_images=state.pending_images,
             )
             runner = TuiTurnRunner(
                 model=self.model,
@@ -1853,6 +1881,9 @@ class Harness:
                     runner.refresh()
 
                 subagent_tool.on_step = _on_subagent_step
+
+            for idx, img in enumerate(initial_images or (), start=1):
+                state.add_pending_image(img, f"cli-image-{idx}")
 
             def on_user_submit(user_text: str) -> None:
                 """Handles one submitted line, running a turn when a prompt was queued."""
@@ -1921,7 +1952,7 @@ class Harness:
             if subagents is not None
             else self._discover_subagents(self._config_workspace(env.workspace_dir))
         )
-        state.set_workspace_files(discover_workspace_files(env.workspace_dir))
+        state.set_workspace_files(discover_workspace_files(env.workspace_dir, include_images=True))
         state.set_available_models(self.get_available_models())
         state.set_available_sessions(self.find_recent_sessions(limit=15))
         state.set_available_providers(self.get_auth_statuses())
