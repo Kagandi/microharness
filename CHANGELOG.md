@@ -9,6 +9,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Added
 - **Multimodal image message support & MCP image pass-through (`core/types.py`, `core/memory.py`, `core/model.py`, `core/providers.py`, `core/providers.json`, `core/tools.py`, `core/loop.py`, `core/tracer.py`, `core/discovery.py`, `core/interactive.py`, `core/tui.py`, `plugins/mcp/`, `main.py`):** Extended `Message` to support structured multimodal content parts alongside plain `str` with pure-stdlib magic-byte MIME detection, base64/data-URI validation (`max_image_bytes`, `allowed_image_mime_types` in `core/defaults.json`), fixed-budget image token estimation (`image_token_estimate`), base64-safe compaction tombstones and `trace.json` / `trajectory.jsonl` / `trace.md` sanitization, declarative `supports_vision` provider/model capability flags with graceful text-placeholder fallback on non-vision models, `ToolOutput`-backed MCP image extraction forwarded cleanly as follow-up `user` multimodal turns after `role="tool"` responses, repeatable `--image` CLI flag, and interactive TUI image input (`@image.png` tagging/autocomplete, `/image <path>`, `/paste`, `Ctrl+V` / `Alt+V` clipboard paste, and dragged-in image paths) (#60).
 
+### Changed
+- **Documentation updates & policy (`AGENTS.md`, `README.md`, `docs/plugins.md`, `docs/getting-started.md`):** Documented the bundled `plugins/background_shell/` plugin (`bg_start`, `bg_status`, `bg_write`, `bg_kill`, `bg` `code_mode` helper, `--background-shell` / `--no-background-shell`, `defaults.json`, and sandbox/teardown guarantees), added `--stream`/`--no-stream` and `--code-mode` to the CLI reference, updated `README.md` for `plugins/mcp/`, `plugins/background_shell/`, `core/sandbox.py`, and `core/plugins.py`, and codified documentation sync + `mkdocs build --strict` verification in `AGENTS.md`.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added
