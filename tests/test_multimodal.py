@@ -10,7 +10,9 @@ from unittest.mock import MagicMock, patch
 
 from core.code_mode import _ToolBridgeDispatcher
 from core.defaults import load_defaults
+from core.discovery import discover_workspace_files
 from core.harness import Harness
+from core.interactive import SKIP, TURN, CommandContext, CommandRouter, NullUI
 from core.loop import AgentLoop
 from core.memory import COMPACTION_SUMMARY_HEADER, Memory
 from core.model import HttpChatModel, MockModel
@@ -22,7 +24,7 @@ from core.providers import (
 from core.session import find_recent_sessions
 from core.tools import ToolRegistry
 from core.tracer import Tracer
-from core.tui import TUIState
+from core.tui import CursesTUI, TUIState
 from core.tui_session import replay_messages
 from core.types import (
     ALLOWED_IMAGE_MIME_TYPES,
@@ -44,6 +46,7 @@ from core.types import (
     normalize_content_parts,
     normalize_image_mime_type,
     parse_image_data_uri,
+    read_clipboard_image,
     render_content_text,
     sniff_image_mime_type,
 )
@@ -937,6 +940,191 @@ class TestTracerSessionAndCliImages(unittest.TestCase):
                     ]
                 )
             self.assertEqual(cm.exception.code, 1)
+
+
+class TestTuiImageTaggingAndPasting(unittest.TestCase):
+    def test_workspace_discovery_and_tui_autocomplete_label_images(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "app.py").write_text("print('ok')\n", encoding="utf-8")
+            (ws / "shot.png").write_bytes(_SAMPLE_PNG_BYTES)
+
+            self.assertEqual(discover_workspace_files(ws), ["app.py"])
+            self.assertEqual(
+                discover_workspace_files(ws, include_images=True), ["app.py", "shot.png"]
+            )
+
+            state = TUIState()
+            state.set_workspace_files(discover_workspace_files(ws, include_images=True))
+            state.input_buffer = "Inspect @"
+            state.cursor_pos = len(state.input_buffer)
+            self.assertEqual(
+                state.get_matching_file_tags(),
+                [("@app.py", "[file]"), ("@shot.png", "[image]")],
+            )
+            state.selected_command_idx = 1
+            completed = state.complete_selected_file_tag()
+            self.assertEqual(completed, "@shot.png")
+            self.assertEqual(state.input_buffer, "Inspect @shot.png ")
+
+    def test_command_router_at_tag_image_command_paste_and_inline_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+            png_path = ws / "screen shot.png"
+            png_path.write_bytes(_SAMPLE_PNG_BYTES)
+            bad_png = ws / "corrupt.png"
+            bad_png.write_text("not really a png", encoding="utf-8")
+            outside_png = Path(tmp) / "outside.jpg"
+            outside_png.write_bytes(_SAMPLE_JPEG_BYTES)
+
+            memory = Memory(system_prompt="SYS", user_prompt="")
+            state = TUIState()
+
+            class RecordingUI(NullUI):
+                def __init__(self) -> None:
+                    self.errors: list[str] = []
+                    self.infos: list[str] = []
+
+                def error(self, text: str) -> None:
+                    self.errors.append(text)
+
+                def info(self, text: str) -> None:
+                    self.infos.append(text)
+
+                def success(self, text: str) -> None:
+                    self.infos.append(text)
+
+            ui = RecordingUI()
+            router = CommandRouter(
+                CommandContext(
+                    harness=MagicMock(),
+                    memory=memory,
+                    ui=ui,
+                    workspace=ws,
+                    pending_images=state.pending_images,
+                ),
+                allow_bare_words=False,
+            )
+
+            # 1. /image attaches quoted path with spaces
+            self.assertEqual(router.dispatch('/image "screen shot.png"'), SKIP)
+            self.assertEqual(len(state.pending_images), 1)
+            self.assertEqual(router.dispatch("/image"), SKIP)
+            self.assertEqual(router.dispatch("/image clear"), SKIP)
+            self.assertEqual(len(state.pending_images), 0)
+
+            # 2. Negative: /image nonexistent or corrupt reports error without queuing
+            self.assertEqual(router.dispatch("/image missing.png"), SKIP)
+            self.assertEqual(len(state.pending_images), 0)
+            self.assertTrue(ui.errors)
+            ui.errors.clear()
+
+            # 3. /paste attaches clipboard image via read_clipboard_image
+            clip_part = build_image_part_from_base64(_SAMPLE_JPEG_B64, "image/jpeg")
+            with patch(
+                "core.interactive.read_clipboard_image",
+                return_value=(clip_part, "clipboard (19 B)"),
+            ):
+                self.assertEqual(router.dispatch("/paste"), SKIP)
+            self.assertEqual(len(state.pending_images), 1)
+
+            # Submitting next prompt consumes pending_images + @app.py + @screen shot.png? (use non-spaced @shot2.png)
+            shot2 = ws / "shot2.png"
+            shot2.write_bytes(_SAMPLE_PNG_BYTES)
+            action = router.dispatch("Check @app.py and @shot2.png please")
+            self.assertEqual(action, TURN)
+            self.assertEqual(len(state.pending_images), 0)
+            user_msg = memory.messages[-1]
+            self.assertEqual(user_msg.role, "user")
+            self.assertIsInstance(user_msg.content, list)
+            assert isinstance(user_msg.content, list)
+            self.assertIn("[Attached File: @app.py]", user_msg.content[0]["text"])
+            self.assertEqual(
+                user_msg.content[1:],
+                [
+                    clip_part,
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{_SAMPLE_PNG_B64}"},
+                    },
+                ],
+            )
+
+            # 4. Negative: @corrupt.png reports error instead of reading binary as UTF-8 text
+            ui.errors.clear()
+            self.assertEqual(router.dispatch("Check @corrupt.png"), TURN)
+            self.assertTrue(any("@corrupt.png" in err for err in ui.errors))
+            self.assertIsInstance(memory.messages[-1].content, str)
+
+            # 5. Dragged/pasted absolute path in prompt attaches automatically
+            self.assertEqual(router.dispatch(f"What is in '{outside_png}'?"), TURN)
+            self.assertEqual(
+                memory.messages[-1].content,
+                [
+                    {"type": "text", "text": f"What is in '{outside_png}'?"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{_SAMPLE_JPEG_B64}"},
+                    },
+                ],
+            )
+
+            # 6. /new clears queued images
+            self.assertEqual(router.dispatch("/image shot2.png"), SKIP)
+            self.assertEqual(len(state.pending_images), 1)
+            self.assertEqual(router.dispatch("/new"), SKIP)
+            self.assertEqual(len(state.pending_images), 0)
+
+    def test_curses_tui_ctrl_v_pastes_clipboard_image_and_falls_back_to_text(self):
+        state = TUIState()
+        tui = CursesTUI(state)
+        clip_part = build_image_part_from_base64(_SAMPLE_PNG_B64, "image/png")
+
+        with patch("core.tui.read_clipboard_image", return_value=(clip_part, "clipboard (25 B)")):
+            self.assertTrue(tui.handle_key("\x16", lambda _t: None))
+
+        self.assertEqual(state.pending_images, [(clip_part, "clipboard (25 B)")])
+        self.assertIn("📎 1 image", tui._status_parts())
+
+        # When no image is on clipboard, Ctrl+V falls back to inserting clipboard text
+        with (
+            patch("core.tui.read_clipboard_image", return_value=None),
+            patch("core.tui.read_clipboard_text", return_value="hello"),
+        ):
+            self.assertTrue(tui.handle_key(22, lambda _t: None))
+        self.assertEqual(state.input_buffer, "hello")
+
+    def test_read_clipboard_image_handles_copied_image_file_path_text_and_rejects_oversized(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            png_path = Path(tmp) / "clip.png"
+            png_path.write_bytes(_SAMPLE_PNG_BYTES)
+
+            with (
+                patch("core.types.sys.platform", "linux"),
+                patch("core.types._read_linux_clipboard_image", return_value=None),
+                patch("core.types.read_clipboard_text", return_value=f"'{png_path}'"),
+            ):
+                res = read_clipboard_image()
+            self.assertIsNotNone(res)
+            assert res is not None
+            part, label = res
+            self.assertEqual(
+                part,
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{_SAMPLE_PNG_B64}"},
+                },
+            )
+            self.assertIn("clip.png", label)
+
+            with (
+                patch("core.types.sys.platform", "linux"),
+                patch("core.types._read_linux_clipboard_image", return_value=None),
+                patch("core.types.read_clipboard_text", return_value=f"'{png_path}'"),
+            ):
+                with self.assertRaises(ValueError):
+                    read_clipboard_image(max_bytes=8)
 
 
 if __name__ == "__main__":

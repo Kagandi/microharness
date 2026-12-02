@@ -5,6 +5,10 @@ import binascii
 import copy
 import json
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
 import urllib.parse
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -22,6 +26,7 @@ ALLOWED_IMAGE_MIME_TYPES: frozenset[str] = frozenset(
 )
 
 _MIME_ALIASES: dict[str, str] = {"image/jpg": "image/jpeg"}
+IMAGE_FILE_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 _INLINE_DATA_URI_RE = re.compile(
     r"data:(image/[a-zA-Z0-9.+_-]+);base64,([A-Za-z0-9+/=\s]{64,})",
     re.IGNORECASE,
@@ -220,6 +225,11 @@ def build_image_part_from_base64(
     return {"type": "image_url", "image_url": image_obj}
 
 
+def is_image_file_path(path: Path | str) -> bool:
+    """True when ``path`` has a supported raster image file extension."""
+    return Path(path).suffix.lower() in IMAGE_FILE_EXTENSIONS
+
+
 def load_image_file(
     path: Path | str,
     *,
@@ -246,6 +256,201 @@ def load_image_file(
         )
     b64 = base64.b64encode(raw).decode("ascii")
     return build_image_part_from_base64(b64, sniffed, detail=detail, max_bytes=max_bytes)
+
+
+def _load_clipboard_file_candidate(
+    raw_text: str, *, max_bytes: int = DEFAULT_MAX_IMAGE_BYTES
+) -> tuple[ContentPart, str] | None:
+    """Loads an image if ``raw_text`` is a single-line path to an existing image file."""
+    cleaned = raw_text.strip()
+    if not cleaned or "\n" in cleaned or "\r" in cleaned:
+        return None
+    if (cleaned.startswith("'") and cleaned.endswith("'")) or (
+        cleaned.startswith('"') and cleaned.endswith('"')
+    ):
+        cleaned = cleaned[1:-1].strip()
+    candidate = Path(cleaned).expanduser()
+    if not candidate.is_file() or not is_image_file_path(candidate):
+        return None
+    part = load_image_file(candidate, max_bytes=max_bytes)
+    return part, f"{candidate.name} ({_format_byte_size(candidate.stat().st_size)})"
+
+
+def read_clipboard_text(*, timeout: float = 3.0) -> str | None:
+    """Reads plain UTF-8 text from the OS clipboard using pure-stdlib platform tools."""
+    try:
+        if sys.platform == "darwin" and shutil.which("pbpaste"):
+            proc = subprocess.run(
+                ["pbpaste"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+            return proc.stdout if proc.returncode == 0 and proc.stdout else None
+        if sys.platform.startswith("linux"):
+            if shutil.which("wl-paste"):
+                proc = subprocess.run(
+                    ["wl-paste", "--no-newline"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    return proc.stdout
+            if shutil.which("xclip"):
+                proc = subprocess.run(
+                    ["xclip", "-selection", "clipboard", "-o"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    return proc.stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def _read_darwin_clipboard_image(
+    tmp_dir: Path, *, timeout: float = 3.0, max_bytes: int = DEFAULT_MAX_IMAGE_BYTES
+) -> tuple[ContentPart, str] | None:
+    if not shutil.which("osascript"):
+        return None
+    clip_png = tmp_dir / "clipboard.png"
+    clip_jpg = tmp_dir / "clipboard.jpg"
+    clip_tiff = tmp_dir / "clipboard.tiff"
+    script = f"""
+try
+    set imgData to the clipboard as «class PNGf»
+    set fp to open for access POSIX file "{clip_png}" with write permission
+    set eof of fp to 0
+    write imgData to fp
+    close access fp
+    return "png"
+end try
+try
+    set imgData to the clipboard as JPEG picture
+    set fp to open for access POSIX file "{clip_jpg}" with write permission
+    set eof of fp to 0
+    write imgData to fp
+    close access fp
+    return "jpg"
+end try
+try
+    set imgData to the clipboard as TIFF picture
+    set fp to open for access POSIX file "{clip_tiff}" with write permission
+    set eof of fp to 0
+    write imgData to fp
+    close access fp
+    return "tiff"
+end try
+try
+    return "file:" & POSIX path of (the clipboard as «class furl»)
+end try
+return "none"
+"""
+    try:
+        proc = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    status = proc.stdout.strip()
+    if status == "png" and clip_png.is_file():
+        part = load_image_file(clip_png, max_bytes=max_bytes)
+        return part, f"clipboard ({_format_byte_size(clip_png.stat().st_size)})"
+    if status == "jpg" and clip_jpg.is_file():
+        part = load_image_file(clip_jpg, max_bytes=max_bytes)
+        return part, f"clipboard ({_format_byte_size(clip_jpg.stat().st_size)})"
+    if status == "tiff" and clip_tiff.is_file() and shutil.which("sips"):
+        try:
+            conv = subprocess.run(
+                ["sips", "-s", "format", "png", str(clip_tiff), "--out", str(clip_png)],
+                capture_output=True,
+                timeout=timeout,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if conv.returncode == 0 and clip_png.is_file():
+            part = load_image_file(clip_png, max_bytes=max_bytes)
+            return part, f"clipboard ({_format_byte_size(clip_png.stat().st_size)})"
+    if status.startswith("file:"):
+        return _load_clipboard_file_candidate(status[5:], max_bytes=max_bytes)
+    return None
+
+
+def _read_linux_clipboard_image(
+    *, timeout: float = 3.0, max_bytes: int = DEFAULT_MAX_IMAGE_BYTES
+) -> tuple[ContentPart, str] | None:
+    commands: list[tuple[list[str], str]] = []
+    if shutil.which("wl-paste"):
+        commands.extend(
+            [
+                (["wl-paste", "--type", "image/png"], "image/png"),
+                (["wl-paste", "--type", "image/jpeg"], "image/jpeg"),
+                (["wl-paste", "--type", "image/webp"], "image/webp"),
+            ]
+        )
+    if shutil.which("xclip"):
+        commands.extend(
+            [
+                (["xclip", "-selection", "clipboard", "-t", "image/png", "-o"], "image/png"),
+                (["xclip", "-selection", "clipboard", "-t", "image/jpeg", "-o"], "image/jpeg"),
+                (["xclip", "-selection", "clipboard", "-t", "image/webp", "-o"], "image/webp"),
+            ]
+        )
+    for cmd, mime in commands:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0 and proc.stdout:
+            if max_bytes > 0 and len(proc.stdout) > max_bytes:
+                raise ValueError(
+                    f"Clipboard image ({len(proc.stdout)} bytes) exceeds max_image_bytes ({max_bytes})."
+                )
+            sniffed = sniff_image_mime_type(proc.stdout) or mime
+            b64 = base64.b64encode(proc.stdout).decode("ascii")
+            part = build_image_part_from_base64(b64, sniffed, max_bytes=max_bytes)
+            return part, f"clipboard ({_format_byte_size(len(proc.stdout))})"
+    return None
+
+
+def read_clipboard_image(
+    *, max_bytes: int = DEFAULT_MAX_IMAGE_BYTES, timeout: float = 3.0
+) -> tuple[ContentPart, str] | None:
+    """Reads an image (or copied image file path) from the OS clipboard using stdlib tools.
+
+    Returns ``(image_part, display_label)`` or ``None`` when no image is present.
+    Raises ``ValueError`` if a clipboard image exceeds ``max_bytes`` or is invalid.
+    """
+    if sys.platform == "darwin":
+        with tempfile.TemporaryDirectory(prefix="mh_clip_") as tmp:
+            found = _read_darwin_clipboard_image(Path(tmp), timeout=timeout, max_bytes=max_bytes)
+            if found is not None:
+                return found
+    elif sys.platform.startswith("linux"):
+        found = _read_linux_clipboard_image(timeout=timeout, max_bytes=max_bytes)
+        if found is not None:
+            return found
+
+    clip_text = read_clipboard_text(timeout=timeout)
+    if clip_text:
+        return _load_clipboard_file_candidate(clip_text, max_bytes=max_bytes)
+    return None
 
 
 def is_image_part(part: Any) -> bool:

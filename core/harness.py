@@ -1717,6 +1717,7 @@ class Harness:
         allow_bare_words: bool = True,
         subagents: dict[str, Subagent] | None = None,
         checkpoints: CheckpointManager | None = None,
+        pending_images: list[tuple[ContentPart, str]] | None = None,
     ) -> CommandRouter:
         """Builds a command router bound to this harness and the caller's session state."""
         resolved_ws = workspace_dir or self.workspace_dir
@@ -1738,6 +1739,7 @@ class Harness:
                 tracer=tracer,
                 turns=turns,
                 checkpoints=resolved_checkpoints,
+                pending_images=pending_images if pending_images is not None else [],
             ),
             allow_bare_words=allow_bare_words,
         )
@@ -1849,6 +1851,7 @@ class Harness:
                 allow_bare_words=False,
                 subagents=subagents,
                 checkpoints=self.checkpoint_manager,
+                pending_images=state.pending_images,
             )
             runner = TuiTurnRunner(
                 model=self.model,
@@ -1879,7 +1882,8 @@ class Harness:
 
                 subagent_tool.on_step = _on_subagent_step
 
-            pending_images: list[ContentPart] = list(initial_images or [])
+            for idx, img in enumerate(initial_images or (), start=1):
+                state.add_pending_image(img, f"cli-image-{idx}")
 
             def on_user_submit(user_text: str) -> None:
                 """Handles one submitted line, running a turn when a prompt was queued."""
@@ -1889,12 +1893,6 @@ class Harness:
                 pre_memory_len = len(memory.messages)
                 pre_modified = frozenset(memory.modified_files)
                 if router.dispatch(user_text) == TURN:
-                    if pending_images and memory.messages and memory.messages[-1].role == "user":
-                        memory.messages[-1].content = build_multimodal_content(
-                            memory.messages[-1].content, pending_images
-                        )
-                        state.add_system(f"🖼️  Attached {len(pending_images)} image(s)")
-                        pending_images.clear()
                     if self.checkpoint_manager is not None:
                         self.checkpoint_manager.create(
                             label=user_text.strip()[:60],
@@ -1954,7 +1952,7 @@ class Harness:
             if subagents is not None
             else self._discover_subagents(self._config_workspace(env.workspace_dir))
         )
-        state.set_workspace_files(discover_workspace_files(env.workspace_dir))
+        state.set_workspace_files(discover_workspace_files(env.workspace_dir, include_images=True))
         state.set_available_models(self.get_available_models())
         state.set_available_sessions(self.find_recent_sessions(limit=15))
         state.set_available_providers(self.get_auth_statuses())

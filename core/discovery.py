@@ -8,6 +8,13 @@ from pathlib import Path
 from typing import Any, Callable, Generic, Iterable, TypeVar
 
 from core.defaults import get_default
+from core.types import (
+    IMAGE_FILE_EXTENSIONS,
+    ContentPart,
+    is_image_file_path,
+    load_image_file,
+    sniff_image_mime_type,
+)
 
 T = TypeVar("T")
 DEFAULT_MAX_DISCOVERY_FILES: int = int(get_default("max_discovery_files"))
@@ -219,6 +226,8 @@ def _git_ignored(ws: Path, rel_paths: list[str]) -> set[str]:
 def discover_workspace_files(
     workspace_dir: Path | str,
     max_files: int = DEFAULT_MAX_DISCOVERY_FILES,
+    *,
+    include_images: bool = False,
 ) -> list[str]:
     """Finds relative file paths within the workspace for @ file-tagging and autocomplete.
 
@@ -240,7 +249,9 @@ def discover_workspace_files(
             if f.startswith(".") and f not in (".gitignore", ".env.example"):
                 continue
             ext = os.path.splitext(f)[1].lower()
-            if ext in IGNORED_WORKSPACE_EXTENSIONS:
+            if ext in IGNORED_WORKSPACE_EXTENSIONS and not (
+                include_images and ext in IMAGE_FILE_EXTENSIONS
+            ):
                 continue
 
             full_path = os.path.join(root, f)
@@ -258,20 +269,82 @@ def discover_workspace_files(
     return sorted(collected)
 
 
-def expand_tagged_files(
+def resolve_user_image_path(raw_path: str, workspace_dir: Path | str) -> Path:
+    """Resolves a user-supplied image path (supports quotes, ``~``, and escaped spaces)."""
+    cleaned = raw_path.strip()
+    if (cleaned.startswith("'") and cleaned.endswith("'")) or (
+        cleaned.startswith('"') and cleaned.endswith('"')
+    ):
+        cleaned = cleaned[1:-1].strip()
+    else:
+        cleaned = cleaned.replace("\\ ", " ")
+    candidate = Path(cleaned).expanduser()
+    if candidate.is_absolute():
+        return candidate
+    ws_candidate = (Path(workspace_dir).resolve() / candidate).resolve()
+    if ws_candidate.exists():
+        return ws_candidate
+    return candidate.resolve()
+
+
+def _is_image_candidate_file(file_path: Path) -> bool:
+    if is_image_file_path(file_path):
+        return True
+    try:
+        with file_path.open("rb") as fh:
+            return sniff_image_mime_type(fh.read(16)) is not None
+    except OSError:
+        return False
+
+
+_INLINE_IMG_PATH_RE = re.compile(
+    r"""(?:^|\s)(?:'([^']+\.(?:png|jpe?g|gif|webp))'|"([^"]+\.(?:png|jpe?g|gif|webp))"|((?:/|~/)(?:\\.|[^\s])+\.(?:png|jpe?g|gif|webp)))""",
+    re.IGNORECASE,
+)
+
+
+def extract_inline_image_paths(user_text: str) -> list[tuple[ContentPart, str]]:
+    """Detects dragged-in/pasted absolute or ``~/`` image file paths in ``user_text``."""
+    if not user_text:
+        return []
+    found: list[tuple[ContentPart, str]] = []
+    seen: set[Path] = set()
+    for match in _INLINE_IMG_PATH_RE.finditer(user_text):
+        raw = match.group(1) or match.group(2) or match.group(3) or ""
+        cleaned = raw.replace("\\ ", " ").strip()
+        if not cleaned:
+            continue
+        candidate = Path(cleaned).expanduser()
+        if not candidate.is_absolute() or not candidate.is_file():
+            continue
+        resolved = candidate.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        try:
+            found.append((load_image_file(resolved), resolved.name))
+        except Exception:
+            continue
+    return found
+
+
+def expand_tagged_prompt(
     user_text: str,
     workspace_dir: Path | str,
     max_file_chars: int = 50_000,
-) -> tuple[str, list[str]]:
-    """Detects @file tags in user_text, reads referenced workspace files, and appends context.
+) -> tuple[str, list[str], list[tuple[ContentPart, str]], list[str]]:
+    """Detects ``@file`` tags in ``user_text``, attaching text files and multimodal image parts.
 
     Returns:
-        (effective_prompt, attached_files)
+        ``(effective_prompt, attached_text_files, attached_images, warnings)``
+        where ``attached_images`` is a list of ``(image_part, display_label)`` tuples.
     """
     ws = Path(workspace_dir).resolve()
     matches = re.finditer(r"(?:^|\s)@([a-zA-Z0-9_\-\./\\]+)", user_text)
     seen: set[str] = set()
-    attached: list[str] = []
+    attached_text: list[str] = []
+    attached_images: list[tuple[ContentPart, str]] = []
+    warnings: list[str] = []
     file_sections: list[str] = []
 
     for m in matches:
@@ -290,6 +363,13 @@ def expand_tagged_files(
         if not file_path.is_file():
             continue
 
+        if _is_image_candidate_file(file_path):
+            try:
+                attached_images.append((load_image_file(file_path), f"@{clean_rel}"))
+            except Exception as exc:
+                warnings.append(f"@{clean_rel}: {exc}")
+            continue
+
         try:
             content = file_path.read_text(encoding="utf-8", errors="replace")
             if len(content) > max_file_chars:
@@ -297,13 +377,32 @@ def expand_tagged_files(
                     content[:max_file_chars]
                     + f"\n\n[... Truncated: File exceeds {max_file_chars:,} characters ...]"
                 )
-            attached.append(clean_rel)
+            attached_text.append(clean_rel)
             file_sections.append(f"[Attached File: @{clean_rel}]\n```\n{content}\n```")
         except Exception:
             continue
 
     if not file_sections:
-        return user_text, []
+        return user_text, attached_text, attached_images, warnings
 
     effective_prompt = user_text + "\n\n" + "\n\n".join(file_sections)
-    return effective_prompt, attached
+    return effective_prompt, attached_text, attached_images, warnings
+
+
+def expand_tagged_files(
+    user_text: str,
+    workspace_dir: Path | str,
+    max_file_chars: int = 50_000,
+) -> tuple[str, list[str]]:
+    """Detects ``@file`` tags in ``user_text``, reads referenced workspace files, and appends context.
+
+    Returns:
+        ``(effective_prompt, attached_files)``
+    """
+    effective_prompt, attached_text, attached_images, _ = expand_tagged_prompt(
+        user_text,
+        workspace_dir,
+        max_file_chars=max_file_chars,
+    )
+    image_labels = [label.lstrip("@") for _, label in attached_images]
+    return effective_prompt, [*attached_text, *image_labels]
