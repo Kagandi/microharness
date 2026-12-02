@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import os
@@ -18,6 +19,8 @@ from core.acp import (
     JSONRPC_METHOD_NOT_FOUND,
     JSONRPC_PARSE_ERROR,
     AcpServer,
+    JsonRpcError,
+    prompt_blocks_to_content,
     prompt_blocks_to_text,
     sanitize_acp_mcp_servers,
 )
@@ -207,6 +210,12 @@ class _RecordingToolProvider(ToolProvider):
         self.torn_down = True
 
 
+_TINY_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+)
+_TINY_PNG_BYTES = base64.b64decode(_TINY_PNG_B64)
+
+
 class TestAcpHelpers(unittest.TestCase):
     def test_prompt_blocks_to_text_variants_and_errors(self):
         text = prompt_blocks_to_text(
@@ -240,13 +249,81 @@ class TestAcpHelpers(unittest.TestCase):
             "[Resource link: README (file:///app/README.md) - Project docs]",
         )
 
-        with self.assertRaises(Exception) as empty_ctx:
+        with self.assertRaises(JsonRpcError) as empty_ctx:
             prompt_blocks_to_text([])
-        self.assertEqual(empty_ctx.exception.code, JSONRPC_INVALID_PARAMS)  # type: ignore[attr-defined]
+        self.assertEqual(empty_ctx.exception.code, JSONRPC_INVALID_PARAMS)
 
-        with self.assertRaises(Exception) as img_ctx:
+        with self.assertRaises(JsonRpcError) as invalid_img_ctx:
             prompt_blocks_to_text([{"type": "image", "data": "abc", "mimeType": "image/png"}])
-        self.assertEqual(img_ctx.exception.code, JSONRPC_INVALID_PARAMS)  # type: ignore[attr-defined]
+        self.assertEqual(invalid_img_ctx.exception.code, JSONRPC_INVALID_PARAMS)
+
+        rendered = prompt_blocks_to_text(
+            [
+                {"type": "text", "text": "Look at this"},
+                {"type": "image", "data": _TINY_PNG_B64, "mimeType": "image/png"},
+            ]
+        )
+        self.assertEqual(rendered, f"Look at this\n[image: image/png, {len(_TINY_PNG_BYTES)} B]")
+
+    def test_prompt_blocks_to_content_multimodal_and_validation_errors(self):
+        plain = prompt_blocks_to_content([{"type": "text", "text": "Hello"}])
+        self.assertEqual(plain, "Hello")
+
+        mixed = prompt_blocks_to_content(
+            [
+                {"type": "text", "text": "Describe screenshot"},
+                {"type": "image", "data": _TINY_PNG_B64, "mimeType": "image/png"},
+            ]
+        )
+        self.assertEqual(
+            mixed,
+            [
+                {"type": "text", "text": "Describe screenshot"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{_TINY_PNG_B64}"},
+                },
+            ],
+        )
+
+        image_only = prompt_blocks_to_content(
+            [{"type": "image", "data": _TINY_PNG_B64, "mimeType": "image/jpg"}]
+        )
+        self.assertEqual(
+            image_only,
+            [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{_TINY_PNG_B64}"},
+                }
+            ],
+        )
+
+        remote_uri = prompt_blocks_to_content(
+            [{"type": "image", "uri": "https://example.com/screen.png"}]
+        )
+        self.assertEqual(
+            remote_uri,
+            [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "https://example.com/screen.png"},
+                }
+            ],
+        )
+
+        for bad_block in (
+            {"type": "image"},
+            {"type": "image", "data": "", "mimeType": "image/png"},
+            {"type": "image", "data": _TINY_PNG_B64, "mimeType": 123},
+            {"type": "image", "data": _TINY_PNG_B64, "mimeType": "image/svg+xml"},
+            {"type": "image", "data": "not!base64!", "mimeType": "image/png"},
+            {"type": "image", "uri": "file:///etc/passwd"},
+            {"type": "audio", "data": "AAAA", "mimeType": "audio/wav"},
+        ):
+            with self.assertRaises(JsonRpcError) as err_ctx:
+                prompt_blocks_to_content([bad_block])
+            self.assertEqual(err_ctx.exception.code, JSONRPC_INVALID_PARAMS)
 
     def test_sanitize_acp_mcp_servers_validation_and_guards(self):
         cleaned = sanitize_acp_mcp_servers(
@@ -368,7 +445,7 @@ class TestAcpServerIntegration(unittest.TestCase):
                             "loadSession": True,
                             "sessionCapabilities": {"close": {}},
                             "promptCapabilities": {
-                                "image": False,
+                                "image": True,
                                 "audio": False,
                                 "embeddedContext": True,
                             },
@@ -1731,6 +1808,131 @@ for line in sys.stdin:
                 err_resp = client.recv()
                 self.assertEqual(err_resp["id"], idx)
                 self.assertEqual(err_resp["error"]["code"], JSONRPC_INVALID_PARAMS)
+        finally:
+            client.close()
+
+    def test_multimodal_prompt_and_session_load_image_replay(self):
+        recorded_messages: list[list[Message]] = []
+
+        class _VisionCaptureModel:
+            def generate(
+                self, messages: list[Message], tools: list[dict[str, Any]]
+            ) -> tuple[str, list[ToolCall]]:
+                recorded_messages.append(list(messages))
+                return ("I see the PNG image.", [])
+
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(_VisionCaptureModel),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": 1},
+                }
+            )
+            init_resp = client.recv()
+            self.assertTrue(init_resp["result"]["agentCapabilities"]["promptCapabilities"]["image"])
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws), "mcpServers": []},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [
+                            {"type": "text", "text": "What is in this screenshot?"},
+                            {
+                                "type": "image",
+                                "data": _TINY_PNG_B64,
+                                "mimeType": "image/png",
+                            },
+                        ],
+                    },
+                }
+            )
+            prompt_resp, prompt_notifs = client.recv_until_id(3)
+            self.assertEqual(prompt_resp["result"], {"stopReason": "end_turn"})
+            self.assertEqual(len(recorded_messages), 1)
+            user_msgs = [m for m in recorded_messages[0] if m.role == "user"]
+            self.assertEqual(
+                user_msgs[-1].content,
+                [
+                    {"type": "text", "text": "What is in this screenshot?"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{_TINY_PNG_B64}"},
+                    },
+                ],
+            )
+            self.assertTrue(
+                any(
+                    n["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+                    and n["params"]["update"]["content"]
+                    == {"type": "text", "text": "I see the PNG image."}
+                    for n in prompt_notifs
+                )
+            )
+
+            # Invalid image block on session/prompt fails with -32602 without running a turn
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "image", "data": "invalid", "mimeType": "image/png"}],
+                    },
+                }
+            )
+            err_resp = client.recv()
+            self.assertEqual(err_resp["id"], 4)
+            self.assertEqual(err_resp["error"]["code"], JSONRPC_INVALID_PARAMS)
+            self.assertEqual(len(recorded_messages), 1)
+
+            # session/load on the active session replays both text and image chunks
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "session/load",
+                    "params": {"sessionId": sid, "cwd": str(self.ws), "mcpServers": []},
+                }
+            )
+            load_resp, load_notifs = client.recv_until_id(5)
+            self.assertIn("modes", load_resp["result"])
+            user_chunks = [
+                n["params"]["update"]["content"]
+                for n in load_notifs
+                if n["params"]["update"].get("sessionUpdate") == "user_message_chunk"
+            ]
+            self.assertEqual(
+                user_chunks,
+                [
+                    {"type": "text", "text": "What is in this screenshot?"},
+                    {
+                        "type": "image",
+                        "data": _TINY_PNG_B64,
+                        "mimeType": "image/png",
+                    },
+                ],
+            )
         finally:
             client.close()
 

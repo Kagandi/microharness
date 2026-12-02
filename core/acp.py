@@ -44,9 +44,18 @@ from core.types import (
     STREAM_REASONING,
     STREAM_TEXT,
     STREAM_TOOL_CALL,
+    ContentPart,
     Message,
+    MessageContent,
     StepTrace,
     StreamEvent,
+    build_image_part_from_base64,
+    describe_image_part,
+    extract_text,
+    is_image_part,
+    normalize_image_part,
+    parse_image_data_uri,
+    render_content_text,
 )
 
 _DEFAULTS = load_defaults()
@@ -391,12 +400,108 @@ def sanitize_acp_mcp_servers(raw_servers: Any) -> dict[str, dict[str, Any]]:
     return result
 
 
-def prompt_blocks_to_text(prompt: Any) -> str:
-    """Converts ACP ``session/prompt`` content blocks into plain text user input.
+def _parse_acp_image_block(block: Mapping[str, Any], idx: int) -> ContentPart:
+    """Validates an ACP ``image`` content block into a normalized ``image_url`` part."""
+    raw_data = block.get("data")
+    raw_mime = block.get("mimeType")
+    raw_uri = block.get("uri")
 
-    Supports ``text``, ``resource`` (embedded text or binary summary), and
-    ``resource_link`` blocks. Multimodal image/audio blocks are rejected until
-    rich media support is wired into ``Message``/``Memory``.
+    if raw_mime is not None and not isinstance(raw_mime, str):
+        raise JsonRpcError(
+            JSONRPC_INVALID_PARAMS,
+            f"Invalid prompt[{idx}]: 'image' 'mimeType' must be a string.",
+        )
+
+    if raw_data is not None:
+        if not isinstance(raw_data, str) or not raw_data.strip():
+            raise JsonRpcError(
+                JSONRPC_INVALID_PARAMS,
+                f"Invalid prompt[{idx}]: 'image' 'data' must be a non-empty base64 string.",
+            )
+        try:
+            return build_image_part_from_base64(raw_data, raw_mime)
+        except ValueError as exc:
+            raise JsonRpcError(
+                JSONRPC_INVALID_PARAMS,
+                f"Invalid prompt[{idx}]: {exc}",
+            ) from exc
+
+    if isinstance(raw_uri, str) and raw_uri.strip():
+        try:
+            return normalize_image_part(
+                {"type": "image_url", "image_url": {"url": raw_uri.strip()}},
+                validate_images=True,
+            )
+        except ValueError as exc:
+            raise JsonRpcError(
+                JSONRPC_INVALID_PARAMS,
+                f"Invalid prompt[{idx}]: {exc}",
+            ) from exc
+
+    raise JsonRpcError(
+        JSONRPC_INVALID_PARAMS,
+        f"Invalid prompt[{idx}]: 'image' block requires a non-empty base64 'data' string or 'uri'.",
+    )
+
+
+def _content_to_acp_blocks(content: Any) -> list[dict[str, Any]]:
+    """Converts internal ``Message.content`` (``str`` or parts) into ACP content blocks."""
+    if content is None:
+        return []
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content else []
+    if not isinstance(content, list):
+        rendered = render_content_text(content)
+        return [{"type": "text", "text": rendered}] if rendered else []
+
+    blocks: list[dict[str, Any]] = []
+    for part in content:
+        if isinstance(part, str):
+            if part:
+                blocks.append({"type": "text", "text": part})
+            continue
+        if not isinstance(part, Mapping):
+            continue
+        if is_image_part(dict(part)):
+            part_dict = dict(part)
+            img_obj = part_dict.get("image_url")
+            url = img_obj.get("url") if isinstance(img_obj, Mapping) else None
+            if isinstance(url, str):
+                parsed = parse_image_data_uri(url)
+                if parsed is not None:
+                    mime, clean_b64, _ = parsed
+                    blocks.append({"type": "image", "data": clean_b64, "mimeType": mime})
+                    continue
+            raw_data = part_dict.get("data")
+            raw_mime = part_dict.get("mimeType")
+            if isinstance(raw_data, str) and raw_data.strip():
+                try:
+                    normalized = build_image_part_from_base64(
+                        raw_data,
+                        str(raw_mime) if isinstance(raw_mime, str) else None,
+                    )
+                    parsed = parse_image_data_uri(normalized["image_url"]["url"])
+                    if parsed is not None:
+                        mime, clean_b64, _ = parsed
+                        blocks.append({"type": "image", "data": clean_b64, "mimeType": mime})
+                        continue
+                except ValueError:
+                    pass
+            blocks.append({"type": "text", "text": describe_image_part(part_dict)})
+            continue
+        if part.get("type", "text") == "text":
+            text = part.get("text")
+            if isinstance(text, str) and text:
+                blocks.append({"type": "text", "text": text})
+    return blocks
+
+
+def prompt_blocks_to_content(prompt: Any) -> MessageContent:
+    """Converts ACP ``session/prompt`` content blocks into ``MessageContent``.
+
+    Supports ``text``, ``resource`` (embedded text or binary summary),
+    ``resource_link``, and ``image`` blocks. Plain text-only prompts preserve a
+    ``str`` result, while prompts with images return normalized multimodal parts.
     """
     if not isinstance(prompt, list) or not prompt:
         raise JsonRpcError(
@@ -404,7 +509,18 @@ def prompt_blocks_to_text(prompt: Any) -> str:
             "Invalid 'prompt': expected a non-empty array of content blocks.",
         )
 
-    parts: list[str] = []
+    parts: list[ContentPart] = []
+    pending_texts: list[str] = []
+    has_image = False
+
+    def _flush_pending_text() -> None:
+        if not pending_texts:
+            return
+        combined = "\n\n".join(segment for segment in pending_texts if segment)
+        pending_texts.clear()
+        if combined:
+            parts.append({"type": "text", "text": combined})
+
     for idx, block in enumerate(prompt):
         if not isinstance(block, Mapping):
             raise JsonRpcError(
@@ -419,7 +535,8 @@ def prompt_blocks_to_text(prompt: Any) -> str:
                     JSONRPC_INVALID_PARAMS,
                     f"Invalid prompt[{idx}]: 'text' block requires a string 'text' field.",
                 )
-            parts.append(text)
+            if text:
+                pending_texts.append(text)
         elif block_type == "resource":
             res = block.get("resource")
             if not isinstance(res, Mapping):
@@ -431,11 +548,11 @@ def prompt_blocks_to_text(prompt: Any) -> str:
             res_text = res.get("text")
             if isinstance(res_text, str):
                 header = f"[Resource: {uri}]\n" if uri else ""
-                parts.append(f"{header}{res_text}")
+                pending_texts.append(f"{header}{res_text}")
             elif isinstance(res.get("blob"), str):
                 mime = str(res.get("mimeType") or "application/octet-stream")
                 label = uri or "embedded"
-                parts.append(f"[Binary resource: {label} ({mime})]")
+                pending_texts.append(f"[Binary resource: {label} ({mime})]")
             else:
                 raise JsonRpcError(
                     JSONRPC_INVALID_PARAMS,
@@ -451,20 +568,38 @@ def prompt_blocks_to_text(prompt: Any) -> str:
             name = str(block.get("name") or uri).strip()
             desc = block.get("description")
             suffix = f" - {desc}" if isinstance(desc, str) and desc.strip() else ""
-            parts.append(f"[Resource link: {name} ({uri.strip()}){suffix}]")
+            pending_texts.append(f"[Resource link: {name} ({uri.strip()}){suffix}]")
+        elif block_type == "image":
+            _flush_pending_text()
+            parts.append(_parse_acp_image_block(block, idx))
+            has_image = True
         else:
             raise JsonRpcError(
                 JSONRPC_INVALID_PARAMS,
                 f"Unsupported prompt[{idx}] content block type: {block_type!r}.",
             )
 
-    combined = "\n\n".join(part for part in parts if part)
-    if not combined.strip():
+    if not has_image:
+        combined = "\n\n".join(segment for segment in pending_texts if segment)
+        if not combined.strip():
+            raise JsonRpcError(
+                JSONRPC_INVALID_PARAMS,
+                "Invalid 'prompt': prompt content cannot be empty.",
+            )
+        return combined
+
+    _flush_pending_text()
+    if not parts:
         raise JsonRpcError(
             JSONRPC_INVALID_PARAMS,
             "Invalid 'prompt': prompt content cannot be empty.",
         )
-    return combined
+    return parts
+
+
+def prompt_blocks_to_text(prompt: Any) -> str:
+    """Converts ACP ``session/prompt`` content blocks into plain text display input."""
+    return render_content_text(prompt_blocks_to_content(prompt))
 
 
 def _validate_session_cwd(raw_cwd: Any) -> Path:
@@ -1237,15 +1372,16 @@ class AcpSession:
                     }
                 )
 
-    def run_prompt_turn(self, prompt_text: str) -> dict[str, Any]:
+    def run_prompt_turn(self, prompt_content: MessageContent) -> dict[str, Any]:
         """Executes one multi-step ``session/prompt`` turn and returns ``{stopReason}``."""
         if self.harness.checkpoint_manager is not None:
+            label_text = extract_text(prompt_content) or render_content_text(prompt_content)
             self.harness.checkpoint_manager.create(
-                label=prompt_text.strip()[:60],
+                label=label_text.strip()[:60],
                 memory_len=len(self.memory.messages),
                 modified_files=frozenset(self.memory.modified_files),
             )
-        self.memory.add_user(prompt_text)
+        self.memory.add_user(prompt_content)
 
         model: Model = self.harness.model
         use_stream = bool(getattr(self.harness, "stream", True)) and isinstance(
@@ -1524,11 +1660,11 @@ class AcpSession:
             if msg.role == "system":
                 continue
             if msg.role == "user":
-                if msg.content:
+                for block in _content_to_acp_blocks(msg.content):
                     self.emit_update(
                         {
                             "sessionUpdate": "user_message_chunk",
-                            "content": {"type": "text", "text": msg.content},
+                            "content": block,
                         }
                     )
             elif msg.role == "assistant":
@@ -1540,11 +1676,12 @@ class AcpSession:
                             "content": {"type": "text", "text": reasoning},
                         }
                     )
-                if msg.content:
+                assistant_text = render_content_text(msg.content)
+                if assistant_text:
                     self.emit_update(
                         {
                             "sessionUpdate": "agent_message_chunk",
-                            "content": {"type": "text", "text": msg.content},
+                            "content": {"type": "text", "text": assistant_text},
                         }
                     )
                 for call in msg.tool_calls or []:
@@ -1563,12 +1700,13 @@ class AcpSession:
                     if locations:
                         update["locations"] = locations
                     if t_msg is not None:
-                        update["rawOutput"] = {"output": t_msg.content}
-                        if t_msg.content:
+                        t_text = render_content_text(t_msg.content)
+                        update["rawOutput"] = {"output": t_text}
+                        if t_text:
                             update["content"] = [
                                 {
                                     "type": "content",
-                                    "content": {"type": "text", "text": t_msg.content},
+                                    "content": {"type": "text", "text": t_text},
                                 }
                             ]
                     self.emit_update(update)
@@ -1762,7 +1900,7 @@ class AcpServer:
                 "loadSession": True,
                 "sessionCapabilities": {"close": {}},
                 "promptCapabilities": {
-                    "image": False,
+                    "image": True,
                     "audio": False,
                     "embeddedContext": True,
                 },
@@ -1963,7 +2101,7 @@ class AcpServer:
                 "Invalid 'sessionId': expected a non-empty string.",
             )
         session_id = raw_sid.strip()
-        prompt_text = prompt_blocks_to_text(params.get("prompt"))
+        prompt_content = prompt_blocks_to_content(params.get("prompt"))
 
         with self._sessions_lock:
             session = self._sessions.get(session_id)
@@ -1983,7 +2121,7 @@ class AcpServer:
 
             def _worker() -> None:
                 try:
-                    result = session.run_prompt_turn(prompt_text)
+                    result = session.run_prompt_turn(prompt_content)
                     if not self.transport.closed:
                         self.transport.send_response(req_id, result)
                 except JsonRpcError as exc:
