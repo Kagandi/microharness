@@ -3,7 +3,7 @@
 `microharness` ships a zero-dependency, lazy-loaded MCP first-party plugin ([`plugins/mcp/`](https://github.com/Kagandi/microharness/tree/main/plugins/mcp)) built on Python's standard library (`subprocess`, `urllib.request`, `threading`, plus [`core/sandbox.py`](https://github.com/Kagandi/microharness/blob/main/core/sandbox.py)) and paired with optional Python Code Mode ([`core/code_mode.py`](https://github.com/Kagandi/microharness/blob/main/core/code_mode.py)).
 
 - `core/` remains strictly MCP-agnostic: `plugins/mcp/plugin.json` declares its defaults (`plugins/mcp/defaults.json`), CLI flags (`--no-mcp`, `--mcp-mode`), `agent.md` frontmatter keys, and `CodeModeHelperProvider` (`mcp`) via the generic [Plugin System](plugins.md).
-- Only MCP **Tools** (`initialize`, `tools/list` with pagination, `tools/call`) are exposed in v1.
+- Only MCP **Tools** (`initialize`, `tools/list` with pagination, `tools/call`) are exposed in v1, including pass-through of validated MCP `image` blocks (and image-typed `resource` blobs) to vision-capable models.
 
 ---
 
@@ -177,6 +177,10 @@ When `"mcp_mode": "code_mode"` is active, scripts execute via Python in the acti
 5. **KV-cache vs. eager observation pruning**
    - Ranked `mcp_search` (stopword-filtered token scoring, `$schema` stripped, compact JSON) keeps schema lookup small (~3 KB instead of 29 KB fallback dumps).
    - Once a tool result enters `Memory`, `microharness` intentionally avoids mutating earlier turns before the 80% compaction threshold (`trigger_ratio = 0.80`) so provider KV prefix caching stays intact across turns (yielding 80%+ cached prompt tokens), collapsing stale reasoning and old tool outputs together cleanly at compaction time.
+
+6. **Multimodal image pass-through (`ToolOutput` → follow-up `user` turn)**
+   - When an MCP tool (such as Playwright or `chrome-devtools-mcp`) returns `{"type": "image", "data": ..., "mimeType": ...}` blocks, `_format_mcp_call_result` validates the payload using pure-stdlib MIME/base64/size checks (`max_image_bytes` and `allowed_image_mime_types` in `core/defaults.json`), emits a concise `[image: image/png, N KB]` text placeholder for `role="tool"`, and attaches normalized `image_url` data URIs via `core.types.ToolOutput`.
+   - `AgentLoop` appends all `role="tool"` messages immediately after the assistant's `tool_calls` (preserving OpenAI message-ordering requirements across parallel calls) and then appends a single follow-up `role="user"` multimodal message carrying the image blocks—avoiding `HTTP 400` errors on endpoints that reject `image_url` inside `role="tool"`, and degrading cleanly to text placeholders on non-vision models (`supports_vision: false`). `code_mode` bridges and `trace.json` / `trajectory.jsonl` see only concise text/metadata without raw base64 bloat.
 
 ---
 

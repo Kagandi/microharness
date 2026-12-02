@@ -17,7 +17,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from core.commands import Command, SlashOutcome, resolve_slash_input
-from core.discovery import expand_tagged_files
+from core.discovery import (
+    expand_tagged_prompt,
+    extract_inline_image_paths,
+    resolve_user_image_path,
+)
 from core.memory import Memory
 from core.plugins import (
     format_plugin_listing,
@@ -31,6 +35,13 @@ from core.presets import discover_presets, format_preset_listing
 from core.skills import Skill, resolve_skill_command
 from core.subagents import Subagent, format_subagent_desc, resolve_subagent_command
 from core.tracer import Tracer
+from core.types import (
+    ContentPart,
+    build_multimodal_content,
+    describe_image_part,
+    load_image_file,
+    read_clipboard_image,
+)
 
 if TYPE_CHECKING:
     from core.checkpoints import CheckpointManager
@@ -192,6 +203,7 @@ class CommandContext:
     turns: TurnState = field(default_factory=TurnState)
     runner: Any = None
     checkpoints: CheckpointManager | None = None
+    pending_images: list[tuple[ContentPart, str]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -350,6 +362,21 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         "Remove stored credentials for a provider from auth.json",
         "_cmd_logout",
         takes_args=True,
+    ),
+    CommandSpec(
+        "image",
+        ("/image", "/img"),
+        "/image [path|clear]",
+        "Attach an image file for the next message, or clear queued images",
+        "_cmd_image",
+        takes_args=True,
+    ),
+    CommandSpec(
+        "paste",
+        ("/paste",),
+        "/paste",
+        "Attach an image from the system clipboard for the next message",
+        "_cmd_paste",
     ),
     CommandSpec(
         "exit",
@@ -575,13 +602,37 @@ class CommandRouter:
         return self._add_user_prompt(outcome.prompt or "", echo=user_input)
 
     def _add_user_prompt(self, prompt: str, echo: str = "") -> str:
-        """Expands ``@file`` tags in a prompt and appends it to memory."""
-        effective_prompt, attached = expand_tagged_files(prompt, self.ctx.workspace)
+        """Expands ``@file`` / ``@image`` tags and attaches queued images onto the user prompt."""
+        effective_prompt, attached_files, tagged_images, tag_warnings = expand_tagged_prompt(
+            prompt, self.ctx.workspace
+        )
         self.ctx.ui.echo(echo or prompt)
-        if attached:
-            names = ", ".join(f"@{name}" for name in attached)
-            self.ctx.ui.info(f"⚡ Attached {len(attached)} file(s): {names}")
-        self.ctx.memory.add_user(effective_prompt)
+        for warning in tag_warnings:
+            self.ctx.ui.error(f"Failed to attach image {warning}")
+        queued = list(self.ctx.pending_images)
+        self.ctx.pending_images.clear()
+        inline_images = extract_inline_image_paths(prompt)
+        all_images: list[tuple[ContentPart, str]] = []
+        seen_urls: set[str] = set()
+        for part, label in (*queued, *tagged_images, *inline_images):
+            url = str((part.get("image_url") or {}).get("url") or "")
+            if url and url in seen_urls:
+                continue
+            if url:
+                seen_urls.add(url)
+            all_images.append((part, label))
+        if attached_files:
+            names = ", ".join(f"@{name}" for name in attached_files)
+            self.ctx.ui.info(f"⚡ Attached {len(attached_files)} file(s): {names}")
+        if all_images:
+            labels = ", ".join(label for _, label in all_images)
+            self.ctx.ui.info(f"🖼️  Attached {len(all_images)} image(s): {labels}")
+            self.ctx.memory.add_user(
+                build_multimodal_content(effective_prompt, [part for part, _ in all_images])
+            )
+        else:
+            self.ctx.memory.add_user(effective_prompt)
+        self.ctx.ui.refresh()
         return TURN
 
     # --- handlers -------------------------------------------------------
@@ -831,7 +882,69 @@ class CommandRouter:
 
     def _cmd_new(self, _arg: str) -> str:
         self.ctx.memory.reset()
+        self.ctx.pending_images.clear()
         self.ctx.ui.info("✨ Started a fresh conversation context (workspace files preserved).")
+        self.ctx.ui.refresh()
+        return SKIP
+
+    def _cmd_image(self, arg: str) -> str:
+        clean = arg.strip()
+        if not clean:
+            if self.ctx.pending_images:
+                self.ctx.ui.info("🖼️  Queued image(s) for next message:")
+                for idx, (part, label) in enumerate(self.ctx.pending_images, start=1):
+                    self.ctx.ui.status(f"  {idx}. {label} {describe_image_part(part)}")
+            else:
+                self.ctx.ui.info(
+                    "🖼️  No images queued. Use `/image <path>`, `/paste` (or Ctrl+V), or `@image.png`."
+                )
+            self.ctx.ui.status("  • Usage: /image <path> | /image clear | /paste")
+            self.ctx.ui.refresh()
+            return SKIP
+
+        if clean.lower() == "clear":
+            count = len(self.ctx.pending_images)
+            self.ctx.pending_images.clear()
+            self.ctx.ui.info(
+                f"🗑️  Cleared {count} queued image(s)." if count else "ℹ️ No queued images to clear."
+            )
+            self.ctx.ui.refresh()
+            return SKIP
+
+        resolved = resolve_user_image_path(clean, self.ctx.workspace)
+        try:
+            part = load_image_file(resolved)
+        except Exception as exc:
+            self.ctx.ui.error(f"Failed to load image '{clean}': {exc}")
+            self.ctx.ui.refresh()
+            return SKIP
+
+        label = f"{resolved.name}"
+        self.ctx.pending_images.append((part, label))
+        self.ctx.ui.success(
+            f"🖼️  Attached {describe_image_part(part)} ('{label}') for next message."
+        )
+        self.ctx.ui.refresh()
+        return SKIP
+
+    def _cmd_paste(self, _arg: str) -> str:
+        try:
+            pasted = read_clipboard_image()
+        except Exception as exc:
+            self.ctx.ui.error(f"Clipboard image rejected: {exc}")
+            self.ctx.ui.refresh()
+            return SKIP
+
+        if pasted is None:
+            self.ctx.ui.error(
+                "No image found in system clipboard. Copy an image, use /image <path>, or tag @image.png."
+            )
+            self.ctx.ui.refresh()
+            return SKIP
+
+        part, label = pasted
+        self.ctx.pending_images.append((part, label))
+        self.ctx.ui.success(f"🖼️  Pasted {describe_image_part(part)} ({label}) for next message.")
         self.ctx.ui.refresh()
         return SKIP
 

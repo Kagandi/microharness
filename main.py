@@ -65,7 +65,7 @@ from core.providers import (
     resolve_connection,
     resolve_model_context_tokens,
 )
-from core.types import RunResult, Task, ToolCall
+from core.types import ContentPart, RunResult, Task, ToolCall, load_image_file
 
 
 def load_dotenv(path: str = ".env") -> None:
@@ -198,6 +198,13 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
         nargs="?",
         default=None,
         help="Instruction for the agent (e.g. 'Fix the bug in auth.py', 'Add tests')",
+    )
+    parser.add_argument(
+        "--image",
+        dest="images",
+        action="append",
+        default=None,
+        help="Attach an image file (png, jpeg, gif, webp) to the initial prompt (repeatable)",
     )
     parser.add_argument(
         "-d",
@@ -1075,16 +1082,32 @@ def _resolve_reasoning_effort(args: argparse.Namespace, config: dict[str, Any]) 
     )
 
 
+def _load_cli_images(raw_paths: list[str] | None) -> list[ContentPart]:
+    """Reads and validates ``--image`` CLI file paths, exiting cleanly on invalid input."""
+    if not raw_paths:
+        return []
+    loaded: list[ContentPart] = []
+    for raw_path in raw_paths:
+        try:
+            loaded.append(load_image_file(raw_path))
+        except Exception as exc:
+            print(f"❌ Failed to load --image '{raw_path}': {exc}", file=sys.stderr)
+            sys.exit(1)
+    return loaded
+
+
 def _run_single_task(context: CliContext, parser: argparse.ArgumentParser) -> None:
     """One-shot batch mode: run the instruction and print the summary."""
     args = context.args
     assert args is not None
     if not args.instruction:
         parser.error("--batch requires an instruction argument.")
+    images = _load_cli_images(getattr(args, "images", None))
     configured_max_steps = context.config.get("max_steps")
     task = Task(
         id="user_task",
         instruction=args.instruction.strip(),
+        images=images,
         max_steps=args.max_steps or (int(configured_max_steps) if configured_max_steps else 15),
         timeout_seconds=args.timeout or 60.0,
         require_finish_tool=_task_requires_finish_tool(context),
@@ -1888,7 +1911,12 @@ def main(argv: list[str] | None = None) -> None:
     if context.model_spec is not None:
         harness.apply_model_context_tokens(context.model_spec)
 
-    harness.run_tui(initial_instruction=args.instruction, resume=args.resume)
+    initial_images = _load_cli_images(getattr(args, "images", None))
+    harness.run_tui(
+        initial_instruction=args.instruction,
+        resume=args.resume,
+        initial_images=initial_images or None,
+    )
 
 
 if __name__ == "__main__":

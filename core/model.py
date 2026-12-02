@@ -47,9 +47,15 @@ from core.types import (
     STREAM_TEXT,
     STREAM_TOOL_CALL,
     STREAM_USAGE,
+    ContentPart,
     Message,
     StreamEvent,
     ToolCall,
+    extract_text,
+    has_image_parts,
+    is_image_part,
+    normalize_content_parts,
+    render_content_text,
 )
 from core.usage import UsageTelemetry
 
@@ -443,6 +449,7 @@ class HttpChatModel(UsageTelemetry):
         auth_secrets: dict[str, Any] | None = None,
         supports_streaming: bool | None = None,
         supports_stream_usage: bool | None = None,
+        supports_vision: bool | None = None,
     ):
         clean_url = base_url.rstrip("/")
         # Automatically handle both base URL and full /chat/completions URL
@@ -491,6 +498,14 @@ class HttpChatModel(UsageTelemetry):
             config._coerce_bool(raw_stream_usage)
             if raw_stream_usage is not None
             else config._coerce_bool(_DEFAULTS["stream_include_usage"])
+        )
+        raw_vision = (
+            supports_vision if supports_vision is not None else profile.get("supports_vision")
+        )
+        self.supports_vision: bool = (
+            config._coerce_bool(raw_vision)
+            if raw_vision is not None
+            else config._coerce_bool(_DEFAULTS["supports_vision"])
         )
         self._init_cache_telemetry(cache_ttl)
         self._cancel_probe: Callable[[], bool] | None = None
@@ -635,20 +650,67 @@ class HttpChatModel(UsageTelemetry):
         formatted_messages: list[dict[str, Any]] = []
         system_cached = False
         supports_cache_ctrl = self.cache_strategy == "anthropic_block"
+        pending_tool_images: list[ContentPart] = []
+
+        def _flush_pending_tool_images() -> None:
+            if not pending_tool_images:
+                return
+            formatted_messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Image(s) returned by preceding tool call(s):"},
+                        *pending_tool_images,
+                    ],
+                }
+            )
+            pending_tool_images.clear()
+
         for msg in messages:
+            if msg.role != "tool" and pending_tool_images:
+                _flush_pending_tool_images()
+
             msg_dict = msg.to_dict()
+            raw_content = msg_dict.get("content")
+            if isinstance(raw_content, list):
+                normalized_parts = normalize_content_parts(raw_content, validate_images=False)
+                if isinstance(normalized_parts, list):
+                    if has_image_parts(normalized_parts):
+                        if not self.supports_vision:
+                            msg_dict["content"] = render_content_text(
+                                normalized_parts, include_images=True
+                            )
+                        elif msg.role == "tool":
+                            for part in normalized_parts:
+                                if is_image_part(part):
+                                    pending_tool_images.append(copy.deepcopy(part))
+                            msg_dict["content"] = render_content_text(
+                                normalized_parts, include_images=True
+                            )
+                        else:
+                            msg_dict["content"] = normalized_parts
+                    else:
+                        msg_dict["content"] = normalized_parts
+
             if self.cache_ttl and msg.role == "system" and not system_cached:
                 if supports_cache_ctrl:
                     cache_ctrl: dict[str, Any] = {"type": "ephemeral"}
                     if self.cache_ttl == "1h":
                         cache_ctrl["ttl"] = "1h"
-                    msg_dict["content"] = [
-                        {
-                            "type": "text",
-                            "text": msg.content or "",
-                            "cache_control": cache_ctrl,
-                        }
-                    ]
+                    curr_content = msg_dict.get("content")
+                    if isinstance(curr_content, list) and curr_content:
+                        cached_parts = copy.deepcopy(curr_content)
+                        if isinstance(cached_parts[-1], dict):
+                            cached_parts[-1]["cache_control"] = cache_ctrl
+                        msg_dict["content"] = cached_parts
+                    else:
+                        msg_dict["content"] = [
+                            {
+                                "type": "text",
+                                "text": curr_content or "" if isinstance(curr_content, str) else "",
+                                "cache_control": cache_ctrl,
+                            }
+                        ]
                     system_cached = True
                 elif self.cache_strategy == "openai_breakpoint" and isinstance(msg.content, str):
                     msg_dict["content"] = [
@@ -660,6 +722,8 @@ class HttpChatModel(UsageTelemetry):
                     ]
                     system_cached = True
             formatted_messages.append(msg_dict)
+
+        _flush_pending_tool_images()
 
         payload: dict[str, Any] = {
             "model": self.model,
@@ -894,7 +958,10 @@ class HttpChatModel(UsageTelemetry):
         self._update_usage(res_body.get("usage", {}))
 
         choice = res_body["choices"][0]["message"]
-        content = choice.get("content") or ""
+        raw_content = choice.get("content")
+        content = (
+            extract_text(raw_content) if isinstance(raw_content, list) else (raw_content or "")
+        )
         for key in ASSISTANT_EXTRA_KEYS:
             if choice.get(key) is not None:
                 self._last_assistant_fields[key] = choice[key]

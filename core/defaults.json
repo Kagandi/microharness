@@ -41,6 +41,15 @@
   "stream": true,
   "stream_include_usage": true,
   "stream_redraw_interval": 0.05,
+  "supports_vision": false,
+  "max_image_bytes": 5242880,
+  "image_token_estimate": 1024,
+  "allowed_image_mime_types": [
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp"
+  ],
   "http_retry_max_attempts": 6,
   "http_retry_base_delay": 2.0,
   "http_retry_max_delay": 60.0,

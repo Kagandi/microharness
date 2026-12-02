@@ -19,7 +19,7 @@ from core.discovery import discover_resources
 from core.environment import Environment, validate_read_only_git_args
 from core.hooks import POST_TOOL, PRE_TOOL, HookContext, HookRegistry
 from core.protocols import ModelCancelledError
-from core.types import ToolCall, ToolResult
+from core.types import ContentPart, ToolCall, ToolResult, normalize_image_part
 
 
 @runtime_checkable
@@ -1032,7 +1032,20 @@ class ToolRegistry:
             exit_code = 1
             raw_output = f"Error executing tool '{tool_call.name}': {exc}"
 
+        raw_images = getattr(raw_output, "images", None)
+        validated_images: list[ContentPart] = []
+        image_notes: list[str] = []
+        if raw_images:
+            for img_part in raw_images:
+                try:
+                    validated_images.append(normalize_image_part(img_part, validate_images=True))
+                except Exception as exc:
+                    image_notes.append(f"[image omitted: {exc}]")
+
         raw_output_str = str(raw_output) if raw_output is not None else ""
+        if image_notes:
+            notes_text = "\n".join(image_notes)
+            raw_output_str = f"{raw_output_str}\n{notes_text}" if raw_output_str else notes_text
 
         post_outcome = self.hooks.run(
             POST_TOOL,
@@ -1079,6 +1092,7 @@ class ToolRegistry:
             exit_code=exit_code,
             was_truncated=was_truncated,
             raw_log_path=raw_log_path,
+            images=validated_images,
         )
 
 

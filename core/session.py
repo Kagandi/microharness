@@ -37,6 +37,7 @@ from core.types import (
     STREAM_TOOL_CALL,
     Message,
     StreamEvent,
+    render_content_text,
 )
 from core.types import DOOM_LOOP as DOOM_LOOP
 
@@ -503,7 +504,7 @@ def _first_user_text(messages: Any) -> str:
     """Returns the first user message content, or ``""`` when there is none."""
     for message in messages or []:
         if isinstance(message, dict) and message.get("role") == "user" and message.get("content"):
-            return str(message["content"]).strip()
+            return render_content_text(message["content"]).strip()
     return ""
 
 

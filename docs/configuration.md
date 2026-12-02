@@ -54,10 +54,12 @@ A `models` entry can specify `max_context_tokens`, and a provider profile in `pr
 
 Switching models dynamically with `/model` applies the new model's context cap immediately.
 
-### Streaming & Provider Capabilities
+### Streaming, Vision & Provider Capabilities
 
 - `"stream"` (default `true` in `core/defaults.json`; toggle via `--stream` / `--no-stream` or `Harness(..., stream=...)`) controls live Server-Sent Events (SSE) token, reasoning, and tool-call streaming.
 - Provider profiles in `core/providers.json` (or `~/.microharness/providers.json`) accept `"supports_streaming"` and `"supports_stream_usage"` (both `true` by default) to disable SSE streaming or `stream_options: {"include_usage": true}` for incompatible endpoints; `HttpChatModel` also auto-falls back and latches on rejection.
+- `"supports_vision"` (default `false` in `core/defaults.json`; set per provider in `core/providers.json` and overridable per `models.<alias>` or top-level `config.json`) controls whether multimodal `image_url` blocks are sent directly to the model or degraded into concise text placeholders (`[image: image/png, N KB]`) to prevent HTTP 400 rejections on text-only models.
+- `"max_image_bytes"` (default `5242880`), `"image_token_estimate"` (default `1024`), and `"allowed_image_mime_types"` (`["image/png", "image/jpeg", "image/gif", "image/webp"]`) are declared in `core/defaults.json`.
 
 ### Configuration Precedence
 

@@ -6,7 +6,8 @@
     "reasoning_format": "standard",
     "cache_strategy": "implicit",
     "supports_streaming": true,
-    "supports_stream_usage": true
+    "supports_stream_usage": true,
+    "supports_vision": true
   },
   "openrouter": {
     "endpoint": "https://openrouter.ai/api/v1",
@@ -19,7 +20,8 @@
     "reasoning_format": "openrouter",
     "cache_strategy": "anthropic_block",
     "supports_streaming": true,
-    "supports_stream_usage": true
+    "supports_stream_usage": true,
+    "supports_vision": true
   },
   "vercel": {
     "endpoint": "https://ai-gateway.vercel.sh/v1",
@@ -32,7 +34,8 @@
     "reasoning_format": "gateway",
     "cache_strategy": "gateway_auto",
     "supports_streaming": true,
-    "supports_stream_usage": true
+    "supports_stream_usage": true,
+    "supports_vision": true
   },
   "openai": {
     "endpoint": "https://api.openai.com/v1",
@@ -42,7 +45,8 @@
     "reasoning_format": "standard",
     "cache_strategy": "implicit",
     "supports_streaming": true,
-    "supports_stream_usage": true
+    "supports_stream_usage": true,
+    "supports_vision": true
   },
   "anthropic": {
     "endpoint": "https://api.anthropic.com/v1",
@@ -54,7 +58,8 @@
     "reasoning_format": "standard",
     "cache_strategy": "anthropic_block",
     "supports_streaming": true,
-    "supports_stream_usage": true
+    "supports_stream_usage": true,
+    "supports_vision": true
   },
   "bedrock": {
     "endpoint": "https://bedrock-runtime.{region}.amazonaws.com/openai/v1",
@@ -64,6 +69,7 @@
     "cache_strategy": "openai_breakpoint",
     "supports_streaming": true,
     "supports_stream_usage": true,
+    "supports_vision": true,
     "auth": {"scheme": "sigv4", "service": "bedrock"}
   },
   "deepseek": {
@@ -73,7 +79,8 @@
     "reasoning_format": "standard",
     "cache_strategy": "implicit",
     "supports_streaming": true,
-    "supports_stream_usage": true
+    "supports_stream_usage": true,
+    "supports_vision": false
   },
   "ollama": {
     "endpoint": "http://localhost:11434/v1",
@@ -82,7 +89,8 @@
     "reasoning_format": "none",
     "cache_strategy": "none",
     "supports_streaming": true,
-    "supports_stream_usage": true
+    "supports_stream_usage": true,
+    "supports_vision": false
   },
   "lmstudio": {
     "endpoint": "http://localhost:1234/v1",
@@ -91,7 +99,8 @@
     "reasoning_format": "standard",
     "cache_strategy": "none",
     "supports_streaming": true,
-    "supports_stream_usage": true
+    "supports_stream_usage": true,
+    "supports_vision": false
   },
   "vllm": {
     "endpoint": "http://localhost:8000/v1",
@@ -100,7 +109,8 @@
     "reasoning_format": "standard",
     "cache_strategy": "none",
     "supports_streaming": true,
-    "supports_stream_usage": true
+    "supports_stream_usage": true,
+    "supports_vision": false
   },
   "llamacpp": {
     "endpoint": "http://localhost:8080/v1",
@@ -109,7 +119,8 @@
     "reasoning_format": "standard",
     "cache_strategy": "none",
     "supports_streaming": true,
-    "supports_stream_usage": true
+    "supports_stream_usage": true,
+    "supports_vision": false
   },
   "local": {
     "endpoint": "http://localhost:1234/v1",
@@ -118,7 +129,8 @@
     "reasoning_format": "standard",
     "cache_strategy": "none",
     "supports_streaming": true,
-    "supports_stream_usage": true
+    "supports_stream_usage": true,
+    "supports_vision": false
   },
   "groq": {
     "endpoint": "https://api.groq.com/openai/v1",
@@ -127,6 +139,7 @@
     "reasoning_format": "standard",
     "cache_strategy": "none",
     "supports_streaming": true,
-    "supports_stream_usage": true
+    "supports_stream_usage": true,
+    "supports_vision": false
   }
 }

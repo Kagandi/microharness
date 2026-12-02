@@ -47,16 +47,18 @@ All built-in slash commands execute locally with **zero model calls**:
 | `/resume [id\|idx]` | `/resumes` | List recent sessions for the current workspace (falling back to a full scan if needed) or resume one in-place. |
 | `/login [provider]` | — | Inspect credential sources or store an API key in `~/.microharness/auth.json`. |
 | `/logout [provider]` | — | Remove stored credentials for a provider from `auth.json`. |
+| `/image [path\|clear]` | `/img` | Attach a local image file (`.png`, `.jpg`, `.gif`, `.webp`) for the next message, inspect queued images, or clear them. |
+| `/paste` | — | Paste an image from the system clipboard (`Ctrl+V` / `Alt+V` shortcut in TUI) for the next message. |
 | `/new` | `/reset` | Clear conversation history while keeping workspace files intact. |
 | `/help` | — | List all built-in, custom (`.microharness/commands/*.md`), and discovered commands. |
 | `/exit` | `/quit` | Finalize, save session trace (`trace.json` / `trace.md`), and exit. |
 
 ---
 
-## `@file` Tagging & TUI Features
+## `@file` Tagging, Images & TUI Features
 
-- **`@file` expansion**: Mentioning `@path/to/file.py` in a user prompt expands and injects file context cleanly via `core/discovery.py`.
-- **Floating Tab Autocomplete**: Typing `/` or `@` in the TUI opens interactive completion for slash commands, models, providers, subagents, and workspace files.
+- **`@file` & `@image` expansion**: Mentioning `@path/to/file.py` injects file text, while `@path/to/screenshot.png` (or dragging/pasting an absolute image path, `/image <path>`, `/paste`, or `Ctrl+V` / `Alt+V`) attaches validated multimodal `image_url` blocks via `core/discovery.py` and `core/types.py`.
+- **Floating Tab Autocomplete**: Typing `/` or `@` in the TUI opens interactive completion for slash commands, models, providers, subagents, and workspace files (including workspace images labeled `[image]`).
 - **Live SSE Streaming**: Models implementing `StreamingModel` (such as `HttpChatModel`) stream reasoning previews, assistant text tokens, and tool-call preparation live into both the TUI (`TUIState` / `TuiTurnRunner`) and CLI (`CliStreamRenderer`), falling back cleanly to blocking JSON when an endpoint rejects `stream: true` (or when `--no-stream` / `"stream": false` is configured).
 - **Turn Visuals & Scrolling**: Supports mouse and keyboard scrolling, Markdown rendering, unified `Enter`/`Tab` input behavior, and live subagent child-step action lines.
 

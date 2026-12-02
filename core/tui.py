@@ -13,9 +13,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+try:
+    import termios as _termios
+except ImportError:  # Windows
+    _termios = None  # type: ignore[assignment]
+
 from core.interactive import command_catalog, format_model_desc, format_session_desc
 from core.memory import format_compact_num
 from core.subagents import format_subagent_desc
+from core.types import (
+    ContentPart,
+    describe_image_part,
+    is_image_file_path,
+    read_clipboard_image,
+    read_clipboard_text,
+)
 
 # Commands that open a value menu instead of the command catalog: their
 # spellings, the menu title, and the hint shown before a value is typed.
@@ -564,6 +576,7 @@ class TUIState:
         self.available_sessions: list[dict[str, Any]] = []
         self.available_providers: list[dict[str, Any]] = []
         self.workspace_files: list[str] = []
+        self.pending_images: list[tuple[ContentPart, str]] = []
         self.selected_command_idx: int = 0
         self.turn_active: bool = False
         self.spinner_frame: int = 0
@@ -599,6 +612,18 @@ class TUIState:
     def set_workspace_files(self, files: list[str]) -> None:
         """Loads workspace relative file paths for @ file tagging and autocomplete."""
         self.workspace_files = list(files)
+
+    def add_pending_image(self, image_part: ContentPart, label: str = "image") -> None:
+        """Queues a validated image part to attach to the next submitted user message."""
+        with self._lock:
+            self.pending_images.append((image_part, label))
+
+    def clear_pending_images(self) -> int:
+        """Clears queued images and returns how many were removed."""
+        with self._lock:
+            count = len(self.pending_images)
+            self.pending_images.clear()
+            return count
 
     def _rebuild_command_catalog(self) -> None:
         """Rebuilds the catalog with built-in commands, custom commands, and direct skills."""
@@ -675,7 +700,7 @@ class TUIState:
                 substring_matches.append(f)
 
         ranked = prefix_matches + substring_matches
-        return [(f"@{f}", "[file]") for f in ranked[:30]]
+        return [(f"@{f}", "[image]" if is_image_file_path(f) else "[file]") for f in ranked[:30]]
 
     def complete_selected_file_tag(self) -> str | None:
         """Completes the currently selected @file tag into input_buffer with a trailing space."""
@@ -1281,8 +1306,9 @@ def decode_terminal_sequence(seq: str) -> str | None:
 class CursesTUI:
     """Curses terminal user interface with bottom-anchored chat and scrollable activity."""
 
-    def __init__(self, state: TUIState):
+    def __init__(self, state: TUIState, *, on_paste: Callable[[], None] | None = None):
         self.state = state
+        self._on_paste = on_paste
         self.stdscr: Any = None
         self.has_colors = False
         self.has_extended_colors = False
@@ -1658,6 +1684,9 @@ class CursesTUI:
         parts.append(f"context: {used_tok} / {max_tok} ({self.state.usage_pct:.1f}%)")
         if state.cache_hit_pct > 0:
             parts.append(f"cache hit: {state.cache_hit_pct:.1f}%")
+        if state.pending_images:
+            count = len(state.pending_images)
+            parts.append(f"📎 {count} image" if count == 1 else f"📎 {count} images")
         if state.scroll_offset > 0:
             parts.append(f"[scrolled +{state.scroll_offset}]")
         if state.turn_active:
@@ -1941,6 +1970,35 @@ class CursesTUI:
             return True
         return True
 
+    def _default_clipboard_paste(self) -> None:
+        """Pastes an image from the OS clipboard if present, else inserts clipboard text."""
+        try:
+            pasted = read_clipboard_image()
+        except Exception as exc:
+            self.state.add_error(f"Clipboard image rejected: {exc}")
+            return
+
+        if pasted is not None:
+            part, label = pasted
+            self.state.add_pending_image(part, label)
+            self.state.add_system(
+                f"🖼️  Pasted {describe_image_part(part)} ({label}) for next message."
+            )
+            return
+
+        clip_text = read_clipboard_text()
+        if clip_text:
+            for ch in clip_text:
+                if ch == "\n":
+                    self.state.handle_newline()
+                elif ch != "\r" and ch.isprintable():
+                    self.state.handle_input_char(ch)
+            return
+
+        self.state.add_system(
+            "ℹ️ No image or text found in clipboard (use /image <path> or @image.png)."
+        )
+
     def handle_key(self, ch: str | int, on_user_submit: Callable[[str], None]) -> bool:
         """Processes a single keystroke event.
 
@@ -1994,6 +2052,14 @@ class CursesTUI:
         # 1. Shift+Enter / Alt+Enter: Insert newline for multiline input
         if ch in SHIFT_ENTER_SEQUENCES:
             self.state.handle_newline()
+            return True
+
+        # 1a. Ctrl+V / Alt+V: Paste image (or clipboard text)
+        if ch in (22, "\x16", "\x1bv"):
+            if self._on_paste is not None:
+                self._on_paste()
+            else:
+                self._default_clipboard_paste()
             return True
 
         # 2. Enter: Open an unselected subcommand menu, complete @file, or select & submit
@@ -2184,6 +2250,22 @@ class CursesTUI:
                 stdscr.timeout(50)
 
             _reset_key_reporting()
+            saved_termios: tuple[int, list[Any]] | None = None
+            if _termios is not None and sys.stdin.isatty():
+                try:
+                    fd = sys.stdin.fileno()
+                    old_attrs = _termios.tcgetattr(fd)
+                    vlnext = getattr(_termios, "VLNEXT", None)
+                    vdisable = getattr(_termios, "_POSIX_VDISABLE", None)
+                    if vlnext is not None and vdisable is not None:
+                        new_attrs = list(old_attrs)
+                        cc = list(new_attrs[6])
+                        cc[vlnext] = vdisable
+                        new_attrs[6] = cc
+                        _termios.tcsetattr(fd, _termios.TCSANOW, new_attrs)
+                    saved_termios = (fd, old_attrs)
+                except Exception:
+                    saved_termios = None
 
             self.draw(stdscr)
 
@@ -2238,6 +2320,13 @@ class CursesTUI:
                 if self.worker_thread and self.worker_thread.is_alive():
                     self._cancel_requested = True
                     self.worker_thread.join(timeout=5.0)
+
+                if saved_termios is not None and _termios is not None:
+                    fd, old_attrs = saved_termios
+                    try:
+                        _termios.tcsetattr(fd, _termios.TCSANOW, old_attrs)
+                    except Exception:
+                        pass
 
                 _reset_key_reporting()
 
