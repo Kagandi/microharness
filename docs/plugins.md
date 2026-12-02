@@ -178,3 +178,45 @@ class MyProvider:
 ```
 
 Enable standalone `code_mode` via `--code-mode` or `Harness(..., enable_code_mode=True)`.
+
+---
+
+## Bundled First-Party Plugins
+
+`microharness` ships two zero-dependency bundled plugins under [`plugins/`](https://github.com/Kagandi/microharness/tree/main/plugins):
+
+### `plugins/mcp/` — Model Context Protocol
+
+Lazy-loaded MCP client (`stdio`, Streamable HTTP, and `/sse`) plus the `mcp` `CodeModeHelper`. Only activates when `mcp_servers` is configured. See [MCP & Python Code Mode](mcp.md).
+
+### `plugins/background_shell/` — Background Shell Process Management
+
+Lifecycle-managed background shell processes (`BackgroundShellToolProvider`) so agents can start local dev servers, watchers, or daemons, wait for readiness output, inspect tail logs, send `stdin`, and clean up process groups deterministically on exit.
+
+#### Tools & `code_mode` Helper
+
+| Tool | Read-Only? | Purpose | Key Parameters |
+| :--- | :--- | :--- | :--- |
+| `bg_start` | No (`modifies_files=True`) | Start a background process inside the workspace and return its handle | `command` *(required)*, `cwd`, `name`, `env`, `wait_seconds` |
+| `bg_status` | Yes (`parallel_safe=True`) | Inspect status and tail combined stdout/stderr logs, or list all tracked handles | `handle` *(optional)*, `tail_lines`, `wait_seconds`, `wait_for` |
+| `bg_write` | No (`modifies_files=True`) | Write bounded text to a running process's `stdin` | `handle` *(required)*, `input`, `eof` |
+| `bg_kill` | No (`modifies_files=True`) | Terminate a process and its process group (`SIGTERM` → grace → `SIGKILL`) | `handle` *(required)*, `force`, `timeout` |
+
+When `code_mode` is enabled, `bg` is also exposed as a Python helper (`bg.start(...)`, `bg.status(...)`, `bg.list()`, `bg.write(...)`, `bg.kill(...)`).
+
+#### Configuration & CLI Flags
+
+- **CLI flags:** `--background-shell` / `--no-background-shell`
+- **`agent.md` frontmatter / config:** `"enable_background_shell": true` (default `true` in `plugins/background_shell/defaults.json`; also configurable under `plugins.background_shell` in `config.json`)
+- **Disable globally:** `uv run microharness plugin disable background_shell` (or `--no-background-shell` per run)
+- **Operational defaults (`plugins/background_shell/defaults.json`):**
+  - Concurrency & startup: `bg_max_processes: 8`, `bg_max_retained_processes: 32`, `bg_startup_wait_seconds: 0.1`, `bg_default_wait_for_seconds: 5.0`, `bg_max_wait_seconds: 30.0`
+  - Bounded logs & input: `bg_ring_buffer_lines: 500`, `bg_max_line_chars: 4096`, `bg_max_spill_bytes: 5242880` (`logs_dir/bg_<handle>.log` spillover), `bg_default_tail_lines: 100`, `bg_max_tail_lines: 500`, `bg_max_input_bytes: 65536`
+  - Teardown: `bg_grace_timeout: 3.0`, `bg_max_grace_timeout: 30.0`, `bg_docker_cleanup_timeout: 5.0`
+  - Sandbox policy (`background_shell_sandbox` / `plugins.background_shell.sandbox`): `bg_sandbox_mode: "auto"`, `bg_sandbox_filesystem: "workspace"`, `bg_sandbox_network: "full"`, `bg_sandbox_inherit_host_env: false` (`bg_host_safe_env_keys` strips host secrets by default; sandbox policy overrides in project/preset configs require `--trust-project-tools` or global preset scope)
+
+#### Security & Cleanup Guarantees
+
+- **`read-only` & `ask` modes:** `bg_start`, `bg_write`, and `bg_kill` are denied in `ReadOnlyEnvironment` and prompt via `GuardedEnvironment` in `ask` mode; `bg_status` stays read-only.
+- **Workspace & Container Isolation:** `cwd` is trapped strictly inside the workspace (`/workspace` under `--docker`), OS sandboxes (`sandbox-exec` / `bwrap`) wrap background processes under `--sandbox`, and `--docker` launches/signals processes inside the active container (`DockerEnvironment`).
+- **Zero Orphaned Processes:** Host processes run in isolated sessions/process groups (`SIGTERM` → `bg_grace_timeout` → `SIGKILL`), and `ToolProvider.teardown()` / `Environment.register_teardown_hook()` automatically clean up all live background processes on `Harness` exit, errors, timeouts, or cancellation.
