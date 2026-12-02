@@ -13,6 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **ACP multimodal image prompts (`core/acp.py`, `docs/acp.md`, `tests/test_acp.py`):** Enabled `promptCapabilities.image` in ACP `initialize`, added validated `image` content block parsing (`prompt_blocks_to_content`) for `session/prompt`, and supported multimodal `user_message_chunk` replay in `session/load` (#60).
 
 ### Changed
+- **ACP T3 Code & IDE setup docs (`docs/acp.md`):** Documented global `uv tool install` setup, T3 Code `Executable` + `Arguments` configuration, `--directory` guidance for `uv run`, and troubleshooting for test-session failures and startup latency.
 - **Documentation updates & policy (`AGENTS.md`, `README.md`, `docs/plugins.md`, `docs/getting-started.md`):** Documented the bundled `plugins/background_shell/` plugin (`bg_start`, `bg_status`, `bg_write`, `bg_kill`, `bg` `code_mode` helper, `--background-shell` / `--no-background-shell`, `defaults.json`, and sandbox/teardown guarantees), added `--stream`/`--no-stream` and `--code-mode` to the CLI reference, updated `README.md` for `plugins/mcp/`, `plugins/background_shell/`, `core/sandbox.py`, and `core/plugins.py`, and codified documentation sync + `mkdocs build --strict` verification in `AGENTS.md`.
 
 ### Removed
