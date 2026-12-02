@@ -690,7 +690,7 @@ class AcpClientEnvironment(Environment):
 
     def read_file(self, path_str: str, start_line: int = 1, end_line: int = -1) -> str:
         path = self._inner.resolve_read_path(path_str)
-        if not self._fs_read or path.is_relative_to(self.logs_dir):
+        if not self._fs_read or not path.is_relative_to(self.workspace_dir):
             return self._inner.read_file(path_str, start_line=start_line, end_line=end_line)
         try:
             content = self._read_text_via_client(path)
@@ -1347,7 +1347,7 @@ class AcpSession:
                 for call in msg.tool_calls or []:
                     args = call.arguments if isinstance(call.arguments, dict) else {}
                     t_msg = tool_results_by_id.get(call.id)
-                    status = "completed"
+                    status = "completed" if t_msg is not None else "failed"
                     update: dict[str, Any] = {
                         "sessionUpdate": "tool_call",
                         "toolCallId": call.id,
@@ -1359,14 +1359,15 @@ class AcpSession:
                     locations = _tool_locations(call.name, args)
                     if locations:
                         update["locations"] = locations
-                    if t_msg is not None and t_msg.content:
+                    if t_msg is not None:
                         update["rawOutput"] = {"output": t_msg.content}
-                        update["content"] = [
-                            {
-                                "type": "content",
-                                "content": {"type": "text", "text": t_msg.content},
-                            }
-                        ]
+                        if t_msg.content:
+                            update["content"] = [
+                                {
+                                    "type": "content",
+                                    "content": {"type": "text", "text": t_msg.content},
+                                }
+                            ]
                     self.emit_update(update)
 
     def cancel(self) -> None:
@@ -1613,7 +1614,14 @@ class AcpServer:
         with self._sessions_lock:
             existing = self._sessions.get(session_id)
         if existing is not None:
-            existing.replay_history(existing.memory.get_messages())
+            with existing.lock:
+                if existing.turn_active:
+                    raise JsonRpcError(
+                        JSONRPC_INVALID_REQUEST,
+                        f"Session '{session_id}' has an active prompt turn.",
+                    )
+                messages_copy = existing.memory.get_messages()
+            existing.replay_history(messages_copy)
             return {}
 
         probe_cwd = explicit_cwd or self._default_cwd
