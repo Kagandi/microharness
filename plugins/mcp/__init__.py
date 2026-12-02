@@ -42,6 +42,12 @@ from core.sandbox import (
 )
 from core.tools import Tool
 from core.tracer import register_action_formatter
+from core.types import (
+    ContentPart,
+    ToolOutput,
+    build_image_part_from_base64,
+    describe_image_part,
+)
 from plugins.mcp.config import get_mcp_default, normalize_mcp_mode
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -958,14 +964,39 @@ class _SseMcpTransport:
         self._fail_pending("MCP SSE client closed")
 
 
+def _extract_mcp_image_block(
+    raw_data: Any,
+    raw_mime: Any,
+    parts: list[str],
+    images: list[ContentPart],
+) -> None:
+    """Validates an MCP base64 image block, appending a placeholder and optional image part."""
+    try:
+        image_part = build_image_part_from_base64(
+            str(raw_data or ""),
+            str(raw_mime) if raw_mime is not None else None,
+        )
+    except ValueError as exc:
+        parts.append(f"[image omitted: {exc}]")
+        return
+    images.append(image_part)
+    parts.append(describe_image_part(image_part))
+
+
 def _format_mcp_call_result(result: Any) -> tuple[int, str]:
-    """Formats an MCP ``tools/call`` result payload into ``(exit_code, text)``."""
+    """Formats an MCP ``tools/call`` result payload into ``(exit_code, text)``.
+
+    Valid MCP ``image`` blocks are converted to concise ``[image: ...]`` text
+    placeholders and attached to a :class:`core.types.ToolOutput` so downstream
+    vision-capable models receive the image without breaking ``str`` callers.
+    """
     if not isinstance(result, dict):
         return 0, str(result) if result is not None else ""
 
     is_error = bool(result.get("isError", False))
     content = result.get("content")
     parts: list[str] = []
+    images: list[ContentPart] = []
 
     if isinstance(content, list):
         for block in content:
@@ -976,13 +1007,22 @@ def _format_mcp_call_result(result: Any) -> tuple[int, str]:
             if btype == "text":
                 parts.append(str(block.get("text", "")))
             elif btype == "image":
-                mime = block.get("mimeType", "image/*")
-                parts.append(f"[image content: {mime}]")
+                _extract_mcp_image_block(
+                    block.get("data"),
+                    block.get("mimeType") or block.get("mime_type"),
+                    parts,
+                    images,
+                )
             elif btype == "resource":
                 res = block.get("resource")
                 if isinstance(res, dict):
+                    res_mime = (
+                        str(res.get("mimeType") or res.get("mime_type") or "").strip().lower()
+                    )
                     if "text" in res:
                         parts.append(str(res["text"]))
+                    elif "blob" in res and res_mime.startswith("image/"):
+                        _extract_mcp_image_block(res.get("blob"), res_mime, parts, images)
                     elif "uri" in res:
                         parts.append(f"[resource: {res['uri']}]")
                     else:
@@ -1000,7 +1040,10 @@ def _format_mcp_call_result(result: Any) -> tuple[int, str]:
     rendered = "\n".join(p for p in parts if p)
     if not rendered and result:
         rendered = json.dumps(result)
-    return (1 if is_error else 0), rendered
+    exit_code = 1 if is_error else 0
+    if images:
+        return exit_code, ToolOutput(rendered, images=images)
+    return exit_code, rendered
 
 
 class _McpServerConnection:

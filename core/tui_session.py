@@ -26,6 +26,7 @@ from core.types import (
     Message,
     StepTrace,
     StreamEvent,
+    render_content_text,
 )
 
 _DEFAULTS = load_defaults()
@@ -40,10 +41,14 @@ def replay_messages(state: Any, messages: list[Message]) -> None:
     """Re-renders a restored conversation into the TUI transcript."""
     for message in messages:
         if message.role == "user" and message.content:
-            state.add_user(message.content)
+            rendered = render_content_text(message.content)
+            if rendered:
+                state.add_user(rendered)
         elif message.role == "assistant":
             if message.content:
-                state.add_agent(message.content)
+                rendered = render_content_text(message.content)
+                if rendered:
+                    state.add_agent(rendered)
             for call in message.tool_calls or []:
                 state.add_action(_format_action_summary(call.name, call.arguments, color=False))
 
@@ -213,7 +218,7 @@ class TuiTurnRunner:
 
     def render_step(self, step_trace: StepTrace) -> None:
         """Renders one completed step: thoughts and actions, or the final answer."""
-        text = step_trace.model_response.get("content") or ""
+        text = render_content_text(step_trace.model_response.get("content"))
         tool_calls = step_trace.model_response.get("tool_calls") or []
 
         if not tool_calls:

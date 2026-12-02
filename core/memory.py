@@ -2,10 +2,23 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from typing import Any
 
 from core.defaults import load_defaults
-from core.types import ASSISTANT_EXTRA_KEYS, Message, ToolCall, ToolResult
+from core.types import (
+    ASSISTANT_EXTRA_KEYS,
+    DEFAULT_IMAGE_TOKEN_ESTIMATE,
+    ContentPart,
+    Message,
+    MessageContent,
+    ToolCall,
+    ToolResult,
+    build_multimodal_content,
+    is_image_part,
+    normalize_content_parts,
+    render_content_text,
+)
 
 _DEFAULTS = load_defaults()
 DEFAULT_MAX_CONTEXT_TOKENS: int = int(_DEFAULTS["max_context_tokens"])
@@ -29,9 +42,33 @@ def _serialize_extra_value(value: Any) -> str:
         return str(value)
 
 
+def _estimate_content_chars(content: MessageContent | None) -> int:
+    """Estimates character weight for plain text or multimodal content blocks."""
+    if not content:
+        return 0
+    if isinstance(content, str):
+        return len(content)
+    if isinstance(content, list):
+        total = 0
+        for part in content:
+            if isinstance(part, str):
+                total += len(part)
+            elif isinstance(part, dict):
+                if is_image_part(part):
+                    total += DEFAULT_IMAGE_TOKEN_ESTIMATE * 4
+                elif part.get("type", "text") == "text":
+                    total += len(str(part.get("text") or ""))
+                else:
+                    total += len(_serialize_extra_value(part))
+            else:
+                total += len(str(part))
+        return total
+    return len(str(content))
+
+
 def _estimate_message_chars(msg: Message) -> int:
-    """Estimates character weight of a message including tool_calls and extra_fields."""
-    total = len(msg.content or "")
+    """Estimates character weight of a message including multimodal parts, tool_calls, and extra_fields."""
+    total = _estimate_content_chars(msg.content)
     if msg.tool_calls:
         for tc in msg.tool_calls:
             total += len(tc.id or "") + len(tc.name or "")
@@ -62,7 +99,7 @@ def _truncate_text(text: str, limit: int) -> str:
 
 
 def _is_compaction_summary(msg: Message) -> bool:
-    return (msg.content or "").startswith(COMPACTION_SUMMARY_HEADER)
+    return isinstance(msg.content, str) and msg.content.startswith(COMPACTION_SUMMARY_HEADER)
 
 
 def _format_tool_call_brief(tc: ToolCall) -> str:
@@ -81,9 +118,12 @@ def _format_tool_call_brief(tc: ToolCall) -> str:
     return f"{tc.name}({arg_str})" if arg_str else f"{tc.name}()"
 
 
-def _summarize_tool_output(content: str, raw_log_path: str | None) -> tuple[str, str | None]:
+def _summarize_tool_output(
+    content: MessageContent | None, raw_log_path: str | None
+) -> tuple[str, str | None]:
     """Produces a concise digest of a tool output and extracts any prominent error line."""
-    lines = [line.strip() for line in (content or "").splitlines() if line.strip()]
+    rendered = render_content_text(content)
+    lines = [line.strip() for line in rendered.splitlines() if line.strip()]
     error_line: str | None = None
     for line in lines:
         if _ERROR_LINE_RE.search(line):
@@ -91,7 +131,7 @@ def _summarize_tool_output(content: str, raw_log_path: str | None) -> tuple[str,
             break
 
     if raw_log_path:
-        outcome = f"see log `{raw_log_path}` ({len(content)} chars)"
+        outcome = f"see log `{raw_log_path}` ({len(rendered)} chars)"
         if error_line:
             outcome = f"{outcome}; {error_line}"
         return outcome, error_line
@@ -137,7 +177,7 @@ class Memory:
     def __init__(
         self,
         system_prompt: str,
-        user_prompt: str,
+        user_prompt: MessageContent,
         max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
         trigger_ratio: float = DEFAULT_TRIGGER_RATIO,
         keep_recent_turns: int = DEFAULT_KEEP_RECENT_TURNS,
@@ -152,11 +192,11 @@ class Memory:
         self._calibrated_raw_tokens: int | None = None
         self._init(system_prompt, user_prompt)
 
-    def _init(self, system_prompt: str, user_prompt: str) -> None:
+    def _init(self, system_prompt: str, user_prompt: MessageContent) -> None:
         if system_prompt:
             self.messages.append(Message(role="system", content=system_prompt))
         if user_prompt:
-            self.messages.append(Message(role="user", content=user_prompt))
+            self.add_user(user_prompt)
 
     def restore_messages(
         self, messages: list[Message], refresh_system_prompt: str | None = None
@@ -175,8 +215,28 @@ class Memory:
         self._calibrated_prompt_tokens = None
         self._calibrated_raw_tokens = None
 
-    def add_user(self, content: str) -> None:
-        self.messages.append(Message(role="user", content=content or ""))
+    def add_user(self, content: MessageContent) -> None:
+        if isinstance(content, list):
+            normalized = normalize_content_parts(content)
+            self.messages.append(Message(role="user", content=normalized if normalized else ""))
+        else:
+            self.messages.append(Message(role="user", content=content or ""))
+
+    def add_tool_images(
+        self,
+        images: Sequence[ContentPart],
+        *,
+        sources: Sequence[str] = (),
+    ) -> None:
+        """Appends tool-returned image blocks as a follow-up user message for OpenAI compatibility."""
+        if not images:
+            return
+        label = (
+            f"Image(s) returned by tool call(s): {', '.join(sources)}"
+            if sources
+            else "Image(s) returned by tool call:"
+        )
+        self.add_user(build_multimodal_content(label, images))
 
     def add_assistant(
         self,
@@ -278,16 +338,43 @@ class Memory:
         if msg.role != "assistant":
             return False
         changed = False
-        if "<think>" in msg.content or "<thinking>" in msg.content:
-            cleaned = _strip_thinking_tags(msg.content)
-            if cleaned != msg.content.strip():
-                if cleaned:
-                    msg.content = cleaned
-                elif msg.tool_calls:
-                    msg.content = ""
-                else:
-                    msg.content = "[Reasoning stream collapsed to conserve context window]"
-                changed = True
+        if isinstance(msg.content, str):
+            if "<think>" in msg.content or "<thinking>" in msg.content:
+                cleaned = _strip_thinking_tags(msg.content)
+                if cleaned != msg.content.strip():
+                    if cleaned:
+                        msg.content = cleaned
+                    elif msg.tool_calls:
+                        msg.content = ""
+                    else:
+                        msg.content = "[Reasoning stream collapsed to conserve context window]"
+                    changed = True
+        elif isinstance(msg.content, list):
+            new_parts: list[ContentPart] = []
+            for part in msg.content:
+                if (
+                    isinstance(part, dict)
+                    and part.get("type", "text") == "text"
+                    and isinstance(part.get("text"), str)
+                    and ("<think>" in part["text"] or "<thinking>" in part["text"])
+                ):
+                    cleaned = _strip_thinking_tags(part["text"])
+                    if cleaned != part["text"].strip():
+                        changed = True
+                        if cleaned:
+                            new_parts.append({**part, "text": cleaned})
+                        continue
+                new_parts.append(part)
+            if changed:
+                msg.content = (
+                    new_parts
+                    if new_parts
+                    else (
+                        ""
+                        if msg.tool_calls
+                        else "[Reasoning stream collapsed to conserve context window]"
+                    )
+                )
         if msg.extra_fields:
             for key in ASSISTANT_EXTRA_KEYS:
                 if key in msg.extra_fields:
@@ -335,17 +422,18 @@ class Memory:
 
         for msg in compacted_slice:
             if _is_compaction_summary(msg):
+                assert isinstance(msg.content, str)
                 prior = _parse_prior_summary(msg.content)
                 followups.extend(prior["followups"])
                 actions.extend(prior["actions"])
                 findings.extend(prior["findings"])
                 errors.extend(prior["errors"])
             elif msg.role == "user":
-                text = _truncate_text(msg.content, 160)
+                text = _truncate_text(render_content_text(msg.content), 160)
                 if text:
                     followups.append(text)
             elif msg.role == "assistant":
-                cleaned = _strip_thinking_tags(msg.content)
+                cleaned = _strip_thinking_tags(render_content_text(msg.content))
                 if cleaned and cleaned != "[Reasoning stream collapsed to conserve context window]":
                     findings.append(_truncate_text(cleaned, 160))
                 for tc in msg.tool_calls or []:

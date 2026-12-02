@@ -326,6 +326,7 @@ class ModelRequest:
     endpoint: str | None = None
     api_key: str | None = None
     headers: dict[str, Any] = field(default_factory=dict)
+    supports_vision: bool | None = None
 
 
 def _follow_config_alias(spec: str | dict[str, Any], config: dict[str, Any]) -> Any:
@@ -411,12 +412,14 @@ def parse_model_spec(
 
     if isinstance(resolved, dict):
         headers = resolved.get("headers")
+        raw_vision = resolved.get("supports_vision")
         return ModelRequest(
             model=resolved.get("model"),
             provider=resolved.get("provider"),
             endpoint=resolved.get("endpoint"),
             api_key=resolved.get("api_key"),
             headers=dict(headers) if isinstance(headers, dict) else {},
+            supports_vision=_coerce_bool(raw_vision) if raw_vision is not None else None,
         )
 
     raw = str(resolved).strip()
@@ -749,6 +752,7 @@ class Connection:
     cache_strategy: str = "implicit"
     supports_streaming: bool = True
     supports_stream_usage: bool = True
+    supports_vision: bool = False
     auth_scheme: str = "bearer"
     auth_options: dict = field(default_factory=dict)
     auth_error: str | None = None
@@ -894,6 +898,18 @@ def resolve_connection(
     supports_stream_usage = _coerce_bool(
         defaults["stream_include_usage"] if raw_stream_usage is None else raw_stream_usage
     )
+    raw_vision = (
+        request.supports_vision
+        if request.supports_vision is not None
+        else (
+            cfg.get("supports_vision")
+            if cfg.get("supports_vision") is not None
+            else profile.get("supports_vision")
+        )
+    )
+    supports_vision = _coerce_bool(
+        defaults["supports_vision"] if raw_vision is None else raw_vision
+    )
 
     resolved_provider = provider_name or profile.get("name")
     return Connection(
@@ -919,6 +935,7 @@ def resolve_connection(
         cache_strategy=profile.get("cache_strategy", "implicit"),
         supports_streaming=supports_streaming,
         supports_stream_usage=supports_stream_usage,
+        supports_vision=supports_vision,
         auth_scheme=auth_scheme,
         auth_options=auth_options,
         auth_error=auth_error,
@@ -1004,6 +1021,7 @@ def build_model_from_spec(
         cache_strategy=connection.cache_strategy,
         supports_streaming=connection.supports_streaming,
         supports_stream_usage=connection.supports_stream_usage,
+        supports_vision=connection.supports_vision,
         provider=connection.provider,
         auth_scheme=effective_scheme,
         auth_options=connection.auth_options,

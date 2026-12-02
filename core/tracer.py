@@ -8,7 +8,15 @@ from pathlib import Path
 from typing import Any, Callable
 
 from core.session import reconstruct_messages_from_steps
-from core.types import EvalResult, StepTrace, Task, utc_timestamp
+from core.types import (
+    EvalResult,
+    StepTrace,
+    Task,
+    redact_data_uris,
+    render_content_text,
+    sanitize_message_for_trace,
+    utc_timestamp,
+)
 from core.usage import summarize_run_usage
 
 __all__ = [
@@ -309,17 +317,35 @@ def _resolve_step_timestamp(step: Any) -> str:
     return utc_timestamp()
 
 
+def _sanitize_tool_result_for_trace(result: Any) -> Any:
+    if not isinstance(result, dict):
+        return result
+    copied = dict(result)
+    if isinstance(copied.get("output"), str):
+        copied["output"] = redact_data_uris(copied["output"])
+    return copied
+
+
 def _step_record(step: StepTrace) -> dict[str, Any]:
     """Serializes a StepTrace into the canonical dict shared by JSONL and JSON exports."""
+    sanitized_prompts = [
+        sanitize_message_for_trace(m) if isinstance(m, dict) else m for m in step.prompt_messages
+    ]
+    sanitized_response = (
+        sanitize_message_for_trace(step.model_response)
+        if isinstance(step.model_response, dict)
+        else step.model_response
+    )
+    sanitized_results = [_sanitize_tool_result_for_trace(r) for r in step.tool_results]
     record: dict[str, Any] = {
         "step_index": step.step_index,
         "timestamp": _resolve_step_timestamp(step),
         "duration_s": step.duration_s,
         "compaction_applied": step.compaction_applied,
         "usage": step.usage,
-        "prompt_messages": step.prompt_messages,
-        "model_response": step.model_response,
-        "tool_results": step.tool_results,
+        "prompt_messages": sanitized_prompts,
+        "model_response": sanitized_response,
+        "tool_results": sanitized_results,
     }
     if step.stop_reason:
         record["stop_reason"] = step.stop_reason
@@ -415,7 +441,7 @@ class Tracer:
 
     def _render_compact_step(self, step: StepTrace, *, suppress_text: bool = False) -> None:
         """One clean line per action, so an interactive session stays readable."""
-        text = step.model_response.get("content") or ""
+        text = render_content_text(step.model_response.get("content"))
         tool_calls = step.model_response.get("tool_calls") or []
 
         if not tool_calls:
@@ -440,7 +466,7 @@ class Tracer:
 
     def _render_verbose_step(self, step: StepTrace, *, suppress_text: bool = False) -> None:
         """Full step detail: divider, token counts, model text, and raw tool output."""
-        text = step.model_response.get("content") or ""
+        text = render_content_text(step.model_response.get("content"))
         tool_calls = step.model_response.get("tool_calls") or []
 
         divider = _dim(
@@ -507,7 +533,7 @@ class Tracer:
         return json_path, md_path
 
     def _reconstruct_final_messages(self) -> list[dict[str, Any]]:
-        return reconstruct_messages_from_steps(
+        reconstructed = reconstruct_messages_from_steps(
             [
                 {
                     "step_index": s.step_index,
@@ -518,6 +544,7 @@ class Tracer:
                 for s in self.steps
             ]
         )
+        return [sanitize_message_for_trace(m) for m in reconstructed]
 
     def _export_json(self, path: Path) -> None:
         data = {
@@ -599,7 +626,7 @@ class Tracer:
         parts = [header]
         if step.compaction_applied:
             parts.append("> ℹ️ *Context Compaction was applied during this step.*")
-        if content := step.model_response.get("content"):
+        if content := render_content_text(step.model_response.get("content")):
             parts.append(content.strip())
 
         tool_calls = step.model_response.get("tool_calls") or []

@@ -123,7 +123,16 @@ from core.tools import (
 )
 from core.tracer import ActionFormatter, Tracer, _format_action_summary
 from core.tui_session import TuiTurnRunner, replay_messages
-from core.types import EvalResult, Message, RunResult, StepTrace, Task
+from core.types import (
+    ContentPart,
+    EvalResult,
+    Message,
+    MessageContent,
+    RunResult,
+    StepTrace,
+    Task,
+    build_multimodal_content,
+)
 from core.usage import sum_usage, summarize_run_usage
 
 __all__ = [
@@ -1364,6 +1373,7 @@ class Harness:
         docker_network: str | None = None,
         allow_network_tools: bool | None = None,
         bash_timeout: float | None = None,
+        initial_images: Sequence[ContentPart] | None = None,
     ) -> tuple[Environment, ToolRegistry, Memory, Tracer, AgentLoop, Path]:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         run_id = f"{task_id}_{timestamp}_{uuid.uuid4().hex[:6]}"
@@ -1497,9 +1507,14 @@ class Harness:
                 if self.verbose:
                     print(f"⚡ {outcome.message}")
 
+        initial_user_prompt: MessageContent = (
+            build_multimodal_content(effective_instruction, initial_images)
+            if initial_images
+            else effective_instruction
+        )
         memory = Memory(
             system_prompt=active_system_prompt,
-            user_prompt=effective_instruction,
+            user_prompt=initial_user_prompt,
             max_context_tokens=self.max_context_tokens,
             trigger_ratio=self.trigger_ratio,
         )
@@ -1600,6 +1615,7 @@ class Harness:
             docker_network=effective_network,
             allow_network_tools=effective_allow_network,
             bash_timeout=effective_bash_timeout,
+            initial_images=task.images,
         )
 
         try:
@@ -1612,6 +1628,8 @@ class Harness:
                 if not effective_allow_network:
                     print("🔒 Network tools: DISABLED")
                 print(f"📝 Instruction: {task.instruction.strip()}\n")
+                if task.images:
+                    print(f"🖼️  Attached {len(task.images)} image(s)\n")
 
             task_deadline = (run_start + task.timeout_seconds) if task.timeout_seconds else None
             if isinstance(self.model, DeadlineAwareModel):
@@ -1763,15 +1781,22 @@ class Harness:
         initial_instruction: str | None = None,
         task_id: str = "interactive_session",
         resume: bool | str | Path | None = None,
+        initial_images: Sequence[ContentPart] | None = None,
     ) -> None:
         """Interactive multi-turn session (launches full-screen TUI)."""
-        self.run_tui(initial_instruction=initial_instruction, task_id=task_id, resume=resume)
+        self.run_tui(
+            initial_instruction=initial_instruction,
+            task_id=task_id,
+            resume=resume,
+            initial_images=initial_images,
+        )
 
     def run_tui(
         self,
         initial_instruction: str | None = None,
         task_id: str = "interactive_session",
         resume: bool | str | Path | None = None,
+        initial_images: Sequence[ContentPart] | None = None,
     ) -> None:
         """Full-screen interactive TUI with bottom-anchored chat and scrollable activity."""
         from core.tui import CursesTUI, TUIState
@@ -1854,6 +1879,8 @@ class Harness:
 
                 subagent_tool.on_step = _on_subagent_step
 
+            pending_images: list[ContentPart] = list(initial_images or [])
+
             def on_user_submit(user_text: str) -> None:
                 """Handles one submitted line, running a turn when a prompt was queued."""
                 if not user_text.strip():
@@ -1862,6 +1889,12 @@ class Harness:
                 pre_memory_len = len(memory.messages)
                 pre_modified = frozenset(memory.modified_files)
                 if router.dispatch(user_text) == TURN:
+                    if pending_images and memory.messages and memory.messages[-1].role == "user":
+                        memory.messages[-1].content = build_multimodal_content(
+                            memory.messages[-1].content, pending_images
+                        )
+                        state.add_system(f"🖼️  Attached {len(pending_images)} image(s)")
+                        pending_images.clear()
                     if self.checkpoint_manager is not None:
                         self.checkpoint_manager.create(
                             label=user_text.strip()[:60],

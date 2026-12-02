@@ -68,6 +68,7 @@ Tool schemas directly shape model behavior and prompt cost:
 - **Immutable Prefix Until 80% (`trigger_ratio = 0.80`)**: Earlier turns are **never mutated** before the compaction threshold. Keeping the prefix byte-identical preserves provider KV prefix caching across turns (routinely yielding 80%+ cached prompt tokens).
 - **Proactive Compaction**: At 80% utilization, `Memory` preserves the system prompt, initial task, and recent working turns (`keep_recent_turns = 4`), collapses older tool outputs into enriched tombstones referencing their spilled log files, strips transient `<think>...</think>` / `<thinking>...</thinking>` blocks from older assistant turns, and maintains a `[Session Files Modified: ...]` ledger.
 - **Deterministic Tombstoning vs. LLM Summarization**: Compaction collapses old observations deterministically in `<1ms` for `$0` rather than calling an LLM summarizer—avoiding round-trip latency and preventing summarized paraphrases from hallucinating file paths, flags, or error offsets when raw logs remain on disk.
+- **Multimodal Image Budget & Compaction Safety**: Multimodal `Message` parts (`image_url` data URIs / HTTP URLs) are estimated using `image_token_estimate` (`1024` tokens per image in `core/defaults.json`) rather than raw base64 string length, and both compaction tombstones and `Tracer` exports (`trace.json`, `trajectory.jsonl`, `trace.md`) redact base64 payloads down to concise `[image: <mime>, <size>]` metadata.
 
 ---
 
