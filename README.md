@@ -250,8 +250,10 @@ Export an explicit list of pre-instantiated tool instances:
 tools = [ToolOne(), ToolTwo()]
 ```
 
-### 7. Bundled MCP Support (`plugins/mcp.py` & `ToolProvider`)
-`microharness` ships a zero-dependency, lazy-loaded Model Context Protocol (MCP) plugin (`plugins/mcp.py`) implementing `core.protocols.ToolProvider`:
+### 7. Bundled Plugins (`plugins/mcp/`, `plugins/background_shell/` & Plugin Bundles)
+`microharness` ships zero-dependency first-party plugins alongside a user-facing plugin bundle system (`plugin.json` manifests, `microharness plugin {install,list,enable,disable,update,remove}`, `/plugin`):
+
+* **MCP Client ([`plugins/mcp/`](plugins/mcp/)):** Lazy-loaded Model Context Protocol client (`stdio`, Streamable HTTP, and legacy `/sse`) implementing `ToolProvider` and `CodeModeHelperProvider`:
 
 ```jsonc
 {
@@ -271,11 +273,12 @@ tools = [ToolOne(), ToolTwo()]
 }
 ```
 
-* **Progressive & Code Mode by Design**: `"progressive"` injects only a 1-line-per-server index and exposes `mcp_search` + `mcp_call`. `--mcp-mode code_mode` exposes Python `code_mode` backed by an authenticated loopback bridge and defers `mcp_call` so the model can batch/filter `tools.call(...)` and `mcp.search(...)`/`mcp.call(...)` calls in one script without JS/Wasm dependencies. Pass `--mcp-mode direct` (or `"mode": "direct"` per server) to register `mcp__<server>__<tool>` directly.
-* **Optional & Swappable**: Never imported unless `mcp_servers` is configured. Disable with `--no-mcp` / `enable_mcp=False`, or pass custom `ToolProvider` instances via `Harness(tool_providers=[...])`.
-* **Trust & Permissions**: Non-global MCP servers (e.g. `.microharness/config.json` or path presets) require `--trust-project-tools` (or `"trust_project_tools": true` in `~/.microharness/config.json`), remote HTTP/SSE servers respect `--no-network-tools`, and mutating tools (`readOnlyHint != true`) obey `ask` / `read-only` permission modes.
+  * **Progressive & Code Mode by Design**: `"progressive"` injects only a 1-line-per-server index and exposes `mcp_search` + `mcp_call`. `--mcp-mode code_mode` (or standalone `--code-mode`) exposes Python `code_mode` backed by an authenticated `stdio` JSON-RPC bridge in `--docker`/`--sandbox` (or local `127.0.0.1` bridge on host) and defers `mcp_call` so the model can batch/filter `tools.call(...)` and `mcp.search(...)`/`mcp.call(...)` calls in one script without JS/Wasm dependencies. Pass `--mcp-mode direct` (or `"mode": "direct"` per server) to register `mcp__<server>__<tool>` directly.
+  * **Optional & Swappable**: Never imported unless `mcp_servers` is configured. Disable with `--no-mcp` / `enable_mcp=False`, or pass custom `ToolProvider` instances via `Harness(tool_providers=[...])`.
+  * **Trust, Sandbox & Permissions**: Non-global MCP servers (e.g. `.microharness/config.json` or path presets) require `--trust-project-tools` (or `"trust_project_tools": true` in `~/.microharness/config.json`); workspace-local/sandbox-configured `stdio` servers run isolated under `--sandbox` (`sandbox-exec`/`bwrap`) and `--docker`; remote HTTP/SSE servers respect `--no-network-tools` and `allowed_hosts`; and mutating tools (`readOnlyHint != true`) obey `ask` / `read-only` permission modes.
+* **Background Shell Processes ([`plugins/background_shell/`](plugins/background_shell/)):** Exposes `bg_start`, `bg_status`, `bg_write`, and `bg_kill` (plus `bg.*` helpers in `code_mode`) to run long-lived servers/daemons with bounded log spillover, `read-only` / `ask` / `--docker` / `--sandbox` isolation, and guaranteed `SIGTERM -> SIGKILL` process-group teardown on exit (`--no-background-shell` disables per run).
 
-See [docs/mcp.md](docs/mcp.md) for all server options, transports (`stdio`, Streamable HTTP, `/sse`), secret references (`env:VAR`), and Code Mode details.
+See [docs/mcp.md](docs/mcp.md) and [docs/plugins.md](docs/plugins.md) for all MCP, background-shell, and custom plugin bundle options.
 
 ### 8. Agent Config Presets (`presets/<name>/`) — Portable Agent Bundles
 Bundle a full runnable agent configuration into a single directory (`~/.microharness/presets/<name>/` or `.microharness/presets/<name>/`):
@@ -554,15 +557,18 @@ microharness/
 │   ├── pier_agent.py   # Datacurve Pier framework agent adapter (MicroharnessAgent)
 │   └── runner.py       # Benchmark orchestrator, scorecard table & incremental JSON report export
 ├── plugins/
-│   └── mcp.py          # Zero-dependency stdlib MCP client (stdio, Streamable HTTP & SSE)
+│   ├── mcp/                # Zero-dependency stdlib MCP plugin (stdio, Streamable HTTP & SSE)
+│   └── background_shell/   # Lifecycle-managed background processes (`bg_start`, `bg_status`, `bg_write`, `bg_kill`)
 ├── examples/
 │   └── presets/        # Reference & benchmark agent presets (single-agent, hy4-solo, hy4-skilled, ...)
 ├── core/
-│   ├── types.py        # Clean dataclasses (Message, ToolCall, Task, Trajectory, RunResult)
+│   ├── types.py        # Clean dataclasses (Message, StreamEvent, ToolCall, Task, Trajectory, RunResult)
 │   ├── prompts.py      # System prompt templates & prompt assembly
-│   ├── environment.py  # Workspace & bash runner (supports in-place and sandbox)
-│   ├── tools.py        # Pluggable tool protocol & built-ins (bash, read_file, write_file)
-│   ├── code_mode.py    # Python Code Mode & authenticated loopback tool bridge
+│   ├── environment.py  # Workspace & bash runner (supports in-place, sandbox & Docker)
+│   ├── sandbox.py      # OS (sandbox-exec / bwrap), Docker & allowlist-proxy sandboxing
+│   ├── plugins.py      # Plugin bundle discovery, isolated runtimes & lifecycle management
+│   ├── tools.py        # Pluggable tool protocol, deferred search & built-ins
+│   ├── code_mode.py    # Python Code Mode & authenticated stdio / loopback tool bridge
 │   ├── memory.py       # Context manager & 80% high-water mark compaction
 │   ├── protocols.py    # Model protocol, capability protocols (cache, deadline, cancel) & cancellation
 │   ├── usage.py        # Token normalization, per-model telemetry & run-level totals
@@ -585,9 +591,13 @@ microharness/
 │   └── harness.py      # Harness orchestrator wiring the chassis together
 └── tests/
     ├── test_auth_store.py  # Global auth.json storage, permissions & masking tests
+    ├── test_background_shell.py # Background process lifecycle, Docker, sandbox & cleanup tests
     ├── test_benchmarks.py  # Mini-SWE baseline failure, anti-cheating & reference tests
     ├── test_code_mode.py   # Python Code Mode bridge, auth & Docker/read-only boundary tests
     ├── test_mcp.py         # MCP stdio/HTTP/SSE transports, search ranking & security tests
+    ├── test_plugins.py     # Plugin manifest, CLI/interactive lifecycle, deferral & runtime tests
+    ├── test_sandbox.py     # OS sandbox (sandbox-exec / bwrap), Docker & proxy boundary tests
+    ├── test_streaming.py   # SSE streaming parser, fallback, cancellation & TUI/CLI tests
     ├── test_harbor.py      # Harbor task parsing, Docker image validation & evaluator tests
     ├── test_environment.py # Path sandboxing & bash timeout tests
     ├── test_tools.py       # Tools, truncation & disk spillover tests
