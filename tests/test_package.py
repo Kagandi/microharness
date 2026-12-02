@@ -74,6 +74,10 @@ class TestPackageExports(unittest.TestCase):
         self.assertIs(microharness.ToolCall, ToolCall)
         self.assertIs(microharness.RunResult, RunResult)
 
+    def test_cli_entrypoint_excludes_legacy_mini_harness(self):
+        data = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(data["project"]["scripts"], {"microharness": "main:main"})
+
     def test_missing_attribute_raises(self):
         with self.assertRaises(AttributeError):
             _ = microharness.NonExistentClass

@@ -39,7 +39,6 @@ Issues = "https://github.com/Kagandi/microharness/issues"
 
 [project.scripts]
 microharness = "main:main"
-mini-harness = "main:main"
 
 [dependency-groups]
 dev = [

@@ -29,7 +29,7 @@
     uv run microharness --help
     ```
 
-Both `microharness` and `mini-harness` are registered as CLI entrypoints (`main:main`).
+`microharness` registers the `microharness` CLI entrypoint (`main:main`) during installation.
 
 ---
 
