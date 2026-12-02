@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 from core.code_mode import _ToolBridgeDispatcher
 from core.defaults import load_defaults
-from core.discovery import discover_workspace_files
+from core.discovery import discover_workspace_files, extract_inline_image_paths
 from core.harness import Harness
 from core.interactive import SKIP, TURN, CommandContext, CommandRouter, NullUI
 from core.loop import AgentLoop
@@ -1075,6 +1075,27 @@ class TestTuiImageTaggingAndPasting(unittest.TestCase):
             self.assertEqual(len(state.pending_images), 1)
             self.assertEqual(router.dispatch("/new"), SKIP)
             self.assertEqual(len(state.pending_images), 0)
+
+    def test_extract_inline_image_paths_handles_escaped_spaces_and_linear_worst_case(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spaced = Path(tmp) / "screen shot.png"
+            spaced.write_bytes(_SAMPLE_PNG_BYTES)
+            escaped = str(spaced).replace(" ", "\\ ")
+            extracted = extract_inline_image_paths(f"Inspect {escaped} now")
+            self.assertEqual(
+                extracted,
+                [
+                    (
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/png;base64,{_SAMPLE_PNG_B64}"},
+                        },
+                        "screen shot.png",
+                    )
+                ],
+            )
+            # Pathological ReDoS pattern completes immediately with no match
+            self.assertEqual(extract_inline_image_paths(" /" + "\\!" * 5000), [])
 
     def test_curses_tui_ctrl_v_pastes_clipboard_image_and_falls_back_to_text(self):
         state = TUIState()

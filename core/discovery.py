@@ -297,10 +297,45 @@ def _is_image_candidate_file(file_path: Path) -> bool:
         return False
 
 
-_INLINE_IMG_PATH_RE = re.compile(
-    r"""(?:^|\s)(?:'([^']+\.(?:png|jpe?g|gif|webp))'|"([^"]+\.(?:png|jpe?g|gif|webp))"|((?:/|~/)(?:\\.|[^\s])+\.(?:png|jpe?g|gif|webp)))""",
-    re.IGNORECASE,
-)
+def _iter_inline_image_path_candidates(user_text: str) -> Iterable[str]:
+    """Scans ``user_text`` in O(N) time for quoted or backslash-escaped image paths."""
+    n = len(user_text)
+    i = 0
+    while i < n:
+        if user_text[i].isspace():
+            i += 1
+            continue
+        # Only inspect tokens at start-of-string or immediately after whitespace.
+        if i > 0 and not user_text[i - 1].isspace():
+            i += 1
+            continue
+
+        ch = user_text[i]
+        if ch in ("'", '"'):
+            end = user_text.find(ch, i + 1)
+            if end != -1:
+                token = user_text[i + 1 : end].strip()
+                if is_image_file_path(token):
+                    yield token
+                i = end + 1
+                continue
+
+        if user_text.startswith(("/", "~/"), i):
+            chars: list[str] = []
+            while i < n and not user_text[i].isspace():
+                if user_text[i] == "\\" and i + 1 < n:
+                    chars.append(user_text[i + 1])
+                    i += 2
+                else:
+                    chars.append(user_text[i])
+                    i += 1
+            token = "".join(chars).strip()
+            if is_image_file_path(token):
+                yield token
+            continue
+
+        while i < n and not user_text[i].isspace():
+            i += 1
 
 
 def extract_inline_image_paths(user_text: str) -> list[tuple[ContentPart, str]]:
@@ -309,11 +344,7 @@ def extract_inline_image_paths(user_text: str) -> list[tuple[ContentPart, str]]:
         return []
     found: list[tuple[ContentPart, str]] = []
     seen: set[Path] = set()
-    for match in _INLINE_IMG_PATH_RE.finditer(user_text):
-        raw = match.group(1) or match.group(2) or match.group(3) or ""
-        cleaned = raw.replace("\\ ", " ").strip()
-        if not cleaned:
-            continue
+    for cleaned in _iter_inline_image_path_candidates(user_text):
         candidate = Path(cleaned).expanduser()
         if not candidate.is_absolute() or not candidate.is_file():
             continue
