@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import select
+import shlex
 import shutil
 import socket
 import sys
@@ -957,6 +958,31 @@ def _looks_like_python_cmd(cmd: Sequence[str]) -> bool:
     return False
 
 
+def _extract_shell_command_executables(script: str) -> list[str]:
+    """Extracts leading executable tokens from simple segments of a ``sh -c`` script."""
+    if not isinstance(script, str) or not script.strip():
+        return []
+    try:
+        tokens = shlex.split(script)
+    except ValueError:
+        tokens = script.split()
+    exes: list[str] = []
+    at_cmd_start = True
+    for tok in tokens:
+        if tok in (";", "&&", "||", "|", "&"):
+            at_cmd_start = True
+            continue
+        if not at_cmd_start:
+            continue
+        if tok in ("exec", "env", "command", "nohup"):
+            continue
+        if "=" in tok and not tok.startswith(("/", "./", "../")):
+            continue
+        exes.append(tok)
+        at_cmd_start = False
+    return exes
+
+
 def _collect_command_runtime_roots(cmd: Sequence[str]) -> list[Path]:
     """Collects non-sensitive binary/stdlib prefixes needed for ``cmd`` to start."""
     if not cmd:
@@ -964,37 +990,48 @@ def _collect_command_runtime_roots(cmd: Sequence[str]) -> list[Path]:
     forbidden = _forbidden_auto_read_roots()
     candidates: list[Path] = []
     seen_candidates: set[Path] = set()
-    raw_bin = cmd[0]
-    found = shutil.which(raw_bin)
-    exe_str = found or raw_bin
 
     def _add_candidate(path: Path) -> None:
         if path not in seen_candidates:
             seen_candidates.add(path)
             candidates.append(path)
 
-    cur = Path(os.path.abspath(exe_str))
-    _add_candidate(cur)
-    for _ in range(32):
-        try:
-            if not os.path.islink(cur):
+    def _trace_executable(raw_bin: str) -> None:
+        found = shutil.which(raw_bin)
+        exe_str = found or raw_bin
+        cur = Path(os.path.abspath(exe_str))
+        _add_candidate(cur)
+        for _ in range(32):
+            try:
+                if not os.path.islink(cur):
+                    break
+                link_target = os.readlink(cur)
+            except OSError:
                 break
-            link_target = os.readlink(cur)
+            nxt_raw = (
+                link_target
+                if os.path.isabs(link_target)
+                else os.path.join(str(cur.parent), link_target)
+            )
+            nxt = Path(os.path.normpath(nxt_raw))
+            _add_candidate(nxt)
+            cur = nxt
+        try:
+            _add_candidate(Path(os.path.abspath(exe_str)).resolve())
         except OSError:
-            break
-        nxt_raw = (
-            link_target
-            if os.path.isabs(link_target)
-            else os.path.join(str(cur.parent), link_target)
-        )
-        nxt = Path(os.path.normpath(nxt_raw))
-        _add_candidate(nxt)
-        cur = nxt
+            pass
 
-    try:
-        _add_candidate(Path(os.path.abspath(exe_str)).resolve())
-    except OSError:
-        pass
+    _trace_executable(cmd[0])
+    needs_python_roots = _looks_like_python_cmd(cmd)
+
+    # Also inspect executables invoked inside `sh -c <script>` / `bash -c <script>` wrappers.
+    shell_name = Path(cmd[0]).name.lower()
+    if shell_name in ("sh", "bash", "dash", "zsh") and len(cmd) >= 3 and cmd[1] == "-c":
+        for exe_tok in _extract_shell_command_executables(cmd[2]):
+            if shutil.which(exe_tok) or Path(exe_tok).is_file():
+                _trace_executable(exe_tok)
+                if _looks_like_python_cmd([exe_tok]):
+                    needs_python_roots = True
 
     roots: list[Path] = []
     seen: set[Path] = set()
@@ -1027,7 +1064,7 @@ def _collect_command_runtime_roots(cmd: Sequence[str]) -> list[Path]:
         else:
             _add_root(parent)
 
-    if _looks_like_python_cmd(cmd):
+    if needs_python_roots:
         for py_root in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix):
             if py_root:
                 _add_root(Path(py_root))

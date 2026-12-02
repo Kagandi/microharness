@@ -868,7 +868,7 @@ class TestBackgroundShellSecurityAndCleanup(unittest.TestCase):
                                     "st = bg.status(handle=res['handle'], wait_for='CM_OK', wait_seconds=3.0)\n"
                                     "listed = bg.list()\n"
                                     "killed = bg.kill(handle=res['handle'])\n"
-                                    "print(json.dumps({'matched': st['matched'], 'count': len(listed), 'status': killed['status']}))\n"
+                                    "print(json.dumps({'matched': st['matched'], 'count': len(listed), 'status': killed['status'], 'tail': st.get('output_tail', ''), 'exit_code': st.get('exit_code')}))\n"
                                 )
                             },
                         )
@@ -891,7 +891,15 @@ class TestBackgroundShellSecurityAndCleanup(unittest.TestCase):
         self.assertTrue(res.passed)
         trace = json.loads(Path(res.trace_path).read_text(encoding="utf-8"))
         out = json.loads(trace["steps"][0]["tool_results"][0]["output"])
-        self.assertEqual(out, {"matched": True, "count": 1, "status": "killed"})
+        self.assertEqual(
+            {
+                "matched": out["matched"],
+                "count": out["count"],
+                "status": out["status"],
+            },
+            {"matched": True, "count": 1, "status": "killed"},
+            msg=f"Unexpected code_mode bg output: {out!r}",
+        )
 
     def test_subagent_tool_isolation_and_cli_disable_flag(self):
         from main import _build_arg_parser

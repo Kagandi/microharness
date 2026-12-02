@@ -16,6 +16,7 @@ import time
 import weakref
 from collections import deque
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import IO, Any
 
@@ -23,7 +24,6 @@ from core.code_mode import CodeModeHelper
 from core.environment import Environment, is_read_only_environment
 from core.sandbox import (
     PreparedSandboxCommand,
-    _forbidden_auto_read_roots,
     get_container_env,
     prepare_sandboxed_command,
     resolve_sandbox_backend,
@@ -212,26 +212,6 @@ def _validate_non_negative_float(
     if not math.isfinite(val) or val < 0:
         raise ValueError(f"Invalid '{name}': {raw!r}. Expected a non-negative finite number.")
     return min(val, maximum)
-
-
-def _safe_python_read_paths() -> tuple[str, ...]:
-    forbidden = _forbidden_auto_read_roots()
-    out: list[str] = []
-    seen: set[str] = set()
-    for candidate in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix):
-        if not candidate:
-            continue
-        try:
-            resolved = Path(candidate).resolve()
-        except OSError:
-            continue
-        if resolved in forbidden or not resolved.exists():
-            continue
-        s = str(resolved)
-        if s not in seen:
-            seen.add(s)
-            out.append(s)
-    return tuple(out)
 
 
 def _write_all_bytes(stream: IO[bytes], data: bytes) -> None:
@@ -724,6 +704,7 @@ class BackgroundShellToolProvider:
         self._counter: int = 0
         self._lock = threading.Lock()
         self._teardown_lock = threading.Lock()
+        self._bwrap_spawner: ThreadPoolExecutor | None = None
         self._finalizer = weakref.finalize(self, _finalize_live_handles, self._handles)
 
     @property
@@ -896,7 +877,6 @@ class BackgroundShellToolProvider:
                     if key in os.environ:
                         extra_env[key] = os.environ[key]
 
-            extra_reads = _safe_python_read_paths() if backend in ("sandbox-exec", "bwrap") else ()
             prepared = prepare_sandboxed_command(
                 shell_cmd,
                 backend=backend,
@@ -905,23 +885,13 @@ class BackgroundShellToolProvider:
                 cwd=resolved_cwd,
                 explicit_env=validated_env,
                 extra_env=extra_env or None,
-                extra_read_paths=extra_reads,
                 allow_network_tools=self.allow_network_tools,
                 inherit_host_env_when_unsandboxed=False,
             )
 
             use_pg = os.name == "posix" and prepared.backend != "docker"
             if os.name == "posix":
-                proc = subprocess.Popen(
-                    prepared.cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    cwd=prepared.cwd,
-                    env=prepared.env,
-                    bufsize=0,
-                    start_new_session=use_pg,
-                )
+                proc = self._spawn_posix_process(prepared, use_process_group=use_pg)
             else:
                 creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                 proc = subprocess.Popen(
@@ -1118,45 +1088,86 @@ class BackgroundShellToolProvider:
         snap = bg_handle.terminate(force=force, grace_timeout=eff_timeout)
         return 0, json.dumps(snap, indent=2)
 
+    def _spawn_posix_process(
+        self,
+        prepared: PreparedSandboxCommand,
+        *,
+        use_process_group: bool,
+    ) -> subprocess.Popen[bytes]:
+        def _spawn() -> subprocess.Popen[bytes]:
+            return subprocess.Popen(
+                prepared.cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                cwd=prepared.cwd,
+                env=prepared.env,
+                bufsize=0,
+                start_new_session=use_process_group,
+            )
+
+        # Linux `bwrap --die-with-parent` binds PR_SET_PDEATHSIG to the spawning OS thread.
+        # Spawning on a persistent provider thread avoids early child death when invoked from
+        # short-lived worker threads (such as code_mode's RPC server thread).
+        if (
+            prepared.backend == "bwrap"
+            and threading.current_thread() is not threading.main_thread()
+        ):
+            with self._lock:
+                if self._bwrap_spawner is None:
+                    self._bwrap_spawner = ThreadPoolExecutor(
+                        max_workers=1,
+                        thread_name_prefix="mh-bg-bwrap",
+                    )
+                spawner = self._bwrap_spawner
+            return spawner.submit(_spawn).result()
+        return _spawn()
+
     def teardown(self) -> None:
         """Deterministically stops all background process trees (`SIGTERM -> grace -> SIGKILL`)."""
         with self._teardown_lock:
             with self._lock:
                 handles = list(self._handles.values())
                 self._handles.clear()
-            if not handles:
-                return
+                spawner = self._bwrap_spawner
+                self._bwrap_spawner = None
+            try:
+                if not handles:
+                    return
 
-            # Phase 1: send graceful SIGTERM to all active processes in parallel.
-            live: list[BackgroundProcessHandle] = []
-            for h in handles:
-                if h.proc.poll() is None:
+                # Phase 1: send graceful SIGTERM to all active processes in parallel.
+                live: list[BackgroundProcessHandle] = []
+                for h in handles:
+                    if h.proc.poll() is None:
+                        try:
+                            h.send_sigterm()
+                        except Exception:
+                            pass
+                        live.append(h)
+                    else:
+                        if h.exit_code is None:
+                            h.exit_code = h.proc.poll()
+                            h.ended_at = time.monotonic()
+                        if h.backend == "docker" or h._pgid_has_live_processes():
+                            h.send_sigkill_and_reap()
+                        else:
+                            h._cleanup_resources(join_timeout=min(self.config.grace_timeout, 1.0))
+
+                # Phase 2: share one bounded grace window across all terminating handles.
+                deadline = time.monotonic() + self.config.grace_timeout
+                for h in live:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    h.wait_for_group_exit(remaining)
+
+                # Phase 3: escalate any survivors to SIGKILL and reap all resources.
+                for h in live:
                     try:
-                        h.send_sigterm()
+                        h.send_sigkill_and_reap()
                     except Exception:
                         pass
-                    live.append(h)
-                else:
-                    if h.exit_code is None:
-                        h.exit_code = h.proc.poll()
-                        h.ended_at = time.monotonic()
-                    if h.backend == "docker" or h._pgid_has_live_processes():
-                        h.send_sigkill_and_reap()
-                    else:
-                        h._cleanup_resources(join_timeout=min(self.config.grace_timeout, 1.0))
-
-            # Phase 2: share one bounded grace window across all terminating handles.
-            deadline = time.monotonic() + self.config.grace_timeout
-            for h in live:
-                remaining = max(0.0, deadline - time.monotonic())
-                h.wait_for_group_exit(remaining)
-
-            # Phase 3: escalate any survivors to SIGKILL and reap all resources.
-            for h in live:
-                try:
-                    h.send_sigkill_and_reap()
-                except Exception:
-                    pass
+            finally:
+                if spawner is not None:
+                    spawner.shutdown(wait=True)
 
 
 class BgStartTool:
