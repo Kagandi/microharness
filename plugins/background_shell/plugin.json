@@ -1,0 +1,31 @@
+{
+  "name": "background_shell",
+  "version": "0.1.0",
+  "description": "Lifecycle-managed background shell processes for servers and daemons",
+  "author": "microharness",
+  "defaults": "defaults.json",
+  "provider": "plugin.py:create_background_shell_plugin",
+  "frontmatter_keys": {
+    "enable_background_shell": "bool"
+  },
+  "cli": [
+    {
+      "flags": ["--background-shell"],
+      "dest": "enable_background_shell",
+      "action": "store_true",
+      "default": null,
+      "config_key": "enable_background_shell",
+      "group": "sandbox",
+      "help": "Enable background shell process tools for this run"
+    },
+    {
+      "flags": ["--no-background-shell"],
+      "dest": "enable_background_shell",
+      "action": "store_false",
+      "default": null,
+      "config_key": "enable_background_shell",
+      "group": "sandbox",
+      "help": "Disable background shell process tools for this run"
+    }
+  ]
+}

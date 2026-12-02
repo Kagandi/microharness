@@ -322,9 +322,10 @@ class TestCodeMode(unittest.TestCase):
             registry_getter=lambda: reg,
         )
         self.assertEqual(
-            [getattr(p, "name", "") for p in providers_docker_cm], ["mcp", "code_mode"]
+            [getattr(p, "name", "") for p in providers_docker_cm],
+            ["background_shell", "mcp", "code_mode"],
         )
-        self.assertEqual(providers_docker_cm[0].mode, "code_mode")
+        self.assertEqual(providers_docker_cm[1].mode, "code_mode")
 
         # mcp_mode='code_mode' works standalone even with no mcp_servers configured
         harness_standalone_cm = Harness(
@@ -342,7 +343,10 @@ class TestCodeMode(unittest.TestCase):
             docker=False,
             registry_getter=lambda: reg,
         )
-        self.assertEqual([getattr(p, "name", "") for p in providers_standalone], ["code_mode"])
+        self.assertEqual(
+            [getattr(p, "name", "") for p in providers_standalone],
+            ["background_shell", "code_mode"],
+        )
 
     def test_code_mode_stdio_bridge_dispatch_hooks_guard_and_stream_isolation(self):
         events: list[str] = []
