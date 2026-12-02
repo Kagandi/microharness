@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Zero-dependency Agent Client Protocol (ACP) `stdio` support (`core/acp.py`, `core/defaults.json`, `main.py`):** Added a stdlib-only newline-delimited JSON-RPC 2.0 ACP server (`AcpServer`, `AcpSession`, `JsonRpcTransport`, `AcpClientEnvironment`) and `microharness acp` / `--acp` CLI entrypoint routing all diagnostics to `stderr` while keeping `stdout` strictly JSON-RPC framed. Supports `initialize` capability negotiation, `session/new` (with sanitized `mcpServers` pass-through honoring `trust_project_tools`, `--no-mcp`, `--no-network-tools`, and sandbox/Docker guards), `session/load` (`trace.json` / `trajectory.jsonl` resumption and `session/update` history replay), `session/prompt` (streaming `agent_thought_chunk`, `agent_message_chunk`, `tool_call`, and `tool_call_update` notifications via `StreamingModel` + `core/tracer.py` action formatters), `session/cancel` (cooperative `CancellableModel` cancellation), `session/close`, bidirectional `session/request_permission` wired to `GuardedEnvironment` (`ask` mode, fail-closed on deny/cancel/disconnect), and optional `fs/read_text_file`, `fs/write_text_file`, and `terminal/*` client callbacks while keeping `AgentLoop` protocol-agnostic (#58).
+
 ## [0.3.0] - 2026-12-02
 
 ### Added
