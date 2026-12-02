@@ -101,6 +101,7 @@ class Environment:
         else:
             self.logs_dir = self.workspace_dir / ".logs"
         self.logs_dir.mkdir(parents=True, exist_ok=True)
+        self._teardown_hooks: list[Callable[[], None]] = []
 
     def populate_files(self, files: dict[str, str]) -> None:
         """Populate initial workspace files."""
@@ -325,8 +326,24 @@ class Environment:
         except Exception as exc:
             return 1, f"[Execution error: {exc}]"
 
+    def register_teardown_hook(self, callback: Callable[[], None]) -> None:
+        """Registers a callback invoked prior to workspace/container teardown."""
+        if callback not in self._teardown_hooks:
+            self._teardown_hooks.append(callback)
+
+    def _run_teardown_hooks(self) -> None:
+        """Runs registered teardown callbacks in LIFO order, ignoring hook errors."""
+        hooks = list(self._teardown_hooks)
+        self._teardown_hooks.clear()
+        for hook in reversed(hooks):
+            try:
+                hook()
+            except Exception:
+                pass
+
     def teardown(self) -> None:
-        """Clean up workspace if configured to do so."""
+        """Clean up registered hooks and workspace if configured to do so."""
+        self._run_teardown_hooks()
         if self.cleanup_on_teardown and self.workspace_dir.exists():
             shutil.rmtree(self.workspace_dir, ignore_errors=True)
 
@@ -595,6 +612,7 @@ class ReadOnlyEnvironment(Environment):
         self.allowed_read_dirs = list(inner.allowed_read_dirs)
         self.cleanup_on_teardown = False
         self._is_temp = False
+        self._teardown_hooks: list[Callable[[], None]] = []
 
     @property
     def is_running(self) -> bool:
@@ -641,6 +659,9 @@ class ReadOnlyEnvironment(Environment):
             return 1, f"Error: Read-only environment blocked bash command: {reason}"
         return self._inner.execute_bash(command, timeout=timeout)
 
+    def register_teardown_hook(self, callback: Callable[[], None]) -> None:
+        return None
+
     def teardown(self) -> None:
         return None
 
@@ -665,6 +686,7 @@ class GuardedEnvironment(Environment):
         self.allowed_read_dirs = list(inner.allowed_read_dirs)
         self.cleanup_on_teardown = False
         self._is_temp = False
+        self._teardown_hooks: list[Callable[[], None]] = []
         self.confirm_handler = confirm_handler
         self._mode = self._normalize_mode(mode)
         if isinstance(inner, ContainerEnvironment):
@@ -774,6 +796,9 @@ class GuardedEnvironment(Environment):
             return 1, f"Error: {reason}"
         return self._inner.execute_bash(command, timeout=timeout)
 
+    def register_teardown_hook(self, callback: Callable[[], None]) -> None:
+        self._inner.register_teardown_hook(callback)
+
     def teardown(self) -> None:
         self._inner.teardown()
 
@@ -804,6 +829,22 @@ def is_docker_available() -> bool:
         return res.returncode == 0
     except Exception:
         return False
+
+
+_ALLOWED_CONTAINER_SIGNALS: dict[int | str, str] = {
+    signal.SIGTERM: "TERM",
+    signal.SIGKILL: "KILL",
+    signal.SIGINT: "INT",
+    signal.SIGHUP: "HUP",
+    "TERM": "TERM",
+    "SIGTERM": "TERM",
+    "KILL": "KILL",
+    "SIGKILL": "KILL",
+    "INT": "INT",
+    "SIGINT": "INT",
+    "HUP": "HUP",
+    "SIGHUP": "HUP",
+}
 
 
 class DockerEnvironment(Environment):
@@ -1069,8 +1110,52 @@ class DockerEnvironment(Environment):
         except Exception as exc:
             return 1, f"[Docker execution error: {exc}]"
 
+    def signal_exec(
+        self,
+        exec_id: str,
+        sig: str | int = signal.SIGTERM,
+        timeout: float = 5.0,
+    ) -> int:
+        """Signals all in-container processes tagged with ``exec_id``, returning count signaled."""
+        if not self._container_started or not exec_id:
+            return 0
+        key: str | int = sig.strip().upper() if isinstance(sig, str) else sig
+        sig_name = _ALLOWED_CONTAINER_SIGNALS.get(key)
+        if sig_name is None:
+            raise ValueError(f"Unsupported container signal: {sig!r}")
+        target = shlex.quote(f"_MH_EXEC_ID={exec_id}")
+        script = (
+            f"target={target}; count=0; "
+            "for f in /proc/[0-9]*/environ; do "
+            "p=${f#/proc/}; p=${p%/environ}; "
+            '[ "$p" = "$$" ] || [ "$p" = "1" ] && continue; '
+            'if tr "\\0" "\\n" < "$f" 2>/dev/null | grep -qx "$target"; then '
+            f'if kill -{sig_name} "$p" 2>/dev/null; then count=$((count + 1)); fi; '
+            "fi; "
+            "done; "
+            'echo "$count"'
+        )
+        try:
+            res = subprocess.run(
+                ["docker", "exec", self.container_name, "/bin/sh", "-c", script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if res.returncode != 0:
+                return 0
+            last_line = (
+                (res.stdout or "").strip().splitlines()[-1] if (res.stdout or "").strip() else "0"
+            )
+            return int(last_line)
+        except Exception:
+            return -1
+
     def teardown(self) -> None:
-        """Stops and removes the Docker container, then cleans up host files if requested."""
+        """Runs teardown hooks, stops and removes the Docker container, then cleans up host files."""
+        self._run_teardown_hooks()
         if self._container_started:
             subprocess.run(
                 ["docker", "rm", "-f", self.container_name],

@@ -1007,7 +1007,11 @@ class ToolRegistry:
                 exit_code=1,
             )
 
-        if tool_call.name not in ("write_file", "edit_file") and modifies:
+        if (
+            tool_call.name not in ("write_file", "edit_file")
+            and modifies
+            and not getattr(tool, "handles_confirmation", False)
+        ):
             confirm_fn = getattr(self.env, "confirm_action", None)
             if callable(confirm_fn):
                 res = confirm_fn(tool_call.name, str(tool_call.arguments))

@@ -268,6 +268,11 @@ class TestSandboxPolicyAndAllowlist(unittest.TestCase):
             self.assertIn(venv_root, roots)
             self.assertIn(alias_root, roots)
             self.assertIn(real_root, roots)
+
+            shell_roots = _collect_command_runtime_roots(["/bin/sh", "-c", f"{venv_bin} -V"])
+            self.assertIn(venv_root, shell_roots)
+            self.assertIn(alias_root, shell_roots)
+            self.assertIn(real_root, shell_roots)
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 

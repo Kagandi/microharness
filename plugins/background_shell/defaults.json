@@ -1,0 +1,29 @@
+{
+  "enable_background_shell": true,
+  "bg_max_processes": 8,
+  "bg_max_retained_processes": 32,
+  "bg_startup_wait_seconds": 0.1,
+  "bg_default_wait_for_seconds": 5.0,
+  "bg_max_wait_seconds": 30.0,
+  "bg_grace_timeout": 3.0,
+  "bg_max_grace_timeout": 30.0,
+  "bg_ring_buffer_lines": 500,
+  "bg_max_line_chars": 4096,
+  "bg_max_spill_bytes": 5242880,
+  "bg_default_tail_lines": 100,
+  "bg_max_tail_lines": 500,
+  "bg_max_input_bytes": 65536,
+  "bg_read_chunk_bytes": 8192,
+  "bg_poll_interval": 0.05,
+  "bg_docker_cleanup_timeout": 5.0,
+  "bg_sandbox_mode": "auto",
+  "bg_sandbox_filesystem": "workspace",
+  "bg_sandbox_network": "full",
+  "bg_sandbox_inherit_host_env": false,
+  "bg_host_safe_env_keys": [
+    "HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP"
+  ]
+}
