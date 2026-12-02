@@ -194,11 +194,26 @@ jobs:
       (needs.create_release.result == 'success' || needs.create_release.result == 'skipped') &&
       needs.publish.result == 'success' &&
       (github.event_name != 'workflow_dispatch' || !inputs.dry_run)
+    runs-on: ubuntu-latest
     permissions:
       contents: read
-      pages: write
-      id-token: write
-    uses: ./.github/workflows/docs.yml
-    with:
-      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.ref }}
-      deploy: true
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.ref }}
+          fetch-depth: 0
+
+      - name: Dispatch Docs workflow on main for released ref
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+        run: |
+          version="$(python3 -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"])')"
+          tag="v${version}"
+          if git rev-parse "refs/tags/${tag}" >/dev/null 2>&1; then
+            target_ref="$tag"
+          else
+            target_ref="${GITHUB_REF_NAME:-main}"
+          fi
+          gh workflow run docs.yml --ref main -f "ref=${target_ref}"
+          echo "Dispatched docs.yml on main for ref=${target_ref}"
