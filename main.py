@@ -19,7 +19,7 @@ import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, TextIO
 
 from core.auth_store import get_auth_store_path
 from core.config import ConfigLayers, resolve_project_tool_trust
@@ -247,6 +247,11 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
         help="Run single one-shot task and exit immediately without entering interactive chat",
     )
     parser.add_argument(
+        "--acp",
+        action="store_true",
+        help="Run Agent Client Protocol (ACP) JSON-RPC 2.0 server over stdio",
+    )
+    parser.add_argument(
         "--resume",
         nargs="?",
         const=True,
@@ -432,7 +437,7 @@ def _build_arg_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
         description="microharness: Interactive AI coding agent microframework for existing projects or benchmarks.",
         usage="%(prog)s [instruction] [-d DIR] [--sandbox] [--batch] [--demo {calculator,greeting}] [options]",
         epilog=(
-            "Commands: %(prog)s plugin {install,list,enable,disable,update,remove} | "
+            "Commands: %(prog)s acp | %(prog)s plugin {install,list,enable,disable,update,remove} | "
             "%(prog)s auth {login,list,logout} | %(prog)s experiments {backfill,list,export}"
         ),
     )
@@ -1678,6 +1683,111 @@ def _run_plugin_cli(argv: list[str]) -> int:
     return 1
 
 
+def _run_acp_cli(
+    args: argparse.Namespace,
+    *,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+) -> None:
+    """Starts the ACP stdio JSON-RPC 2.0 server, routing all diagnostics to stderr."""
+    from core.acp import DEFAULT_ACP_MAX_STEPS_PER_TURN, AcpServer
+    from core.model import HttpChatModel
+
+    rpc_in = stdin if stdin is not None else sys.stdin
+    rpc_out = stdout if stdout is not None else sys.stdout
+    err_out = stderr if stderr is not None else sys.stderr
+
+    prev_stdout = sys.stdout
+    sys.stdout = err_out
+    try:
+        context = _resolve_cli_context(args)
+        sandbox = bool(args.sandbox or context.config.get("sandbox", False))
+        configured_max_steps = getattr(args, "max_steps", None) or context.config.get("max_steps")
+        max_steps_per_turn = (
+            int(configured_max_steps) if configured_max_steps else DEFAULT_ACP_MAX_STEPS_PER_TURN
+        )
+
+        def _harness_factory(cwd: Path, mcp_servers: dict[str, dict[str, Any]]) -> Harness:
+            session_model: Model = context.model
+            if isinstance(context.model, HttpChatModel) and context.model_spec is not None:
+                layers = ConfigLayers.load(
+                    context.global_dir,
+                    cwd,
+                    preset_config=context.preset.config if context.preset else None,
+                    preset_scope=context.preset.scope if context.preset else "global",
+                    inherit_global=context.preset.inherit_global if context.preset else True,
+                    inherit_project=context.preset.inherit_project if context.preset else True,
+                )
+                cfg = layers.merged
+                registry = load_provider_registry(
+                    global_dir=context.global_dir,
+                    project_dir=cwd,
+                    inline_providers=cfg.get("providers"),
+                )
+                try:
+                    session_model = build_model_from_spec(
+                        context.model_spec,
+                        config=cfg,
+                        registry=registry,
+                        cache_ttl=context.cache_ttl,
+                        reasoning_effort=context.reasoning_effort,
+                        global_dir=context.global_dir,
+                    )
+                except Exception:
+                    session_model = context.model
+            elif isinstance(context.model, ResettableModel):
+                context.model.reset()
+
+            harness = Harness(
+                model=session_model,
+                workspace_dir=cwd,
+                global_dir=context.global_dir,
+                runs_dir=context.runs_dir,
+                sandbox=sandbox,
+                docker=context.use_docker,
+                docker_image=context.docker_image,
+                docker_network=context.docker_network,
+                allow_network_tools=context.allow_network_tools,
+                include_tool_docs=context.include_tool_docs,
+                include_inspection_tools=context.include_inspection_tools,
+                bash_timeout=context.bash_timeout,
+                cache_ttl=context.cache_ttl,
+                reasoning_effort=context.reasoning_effort,
+                trust_project_tools=context.trust_project_tools,
+                enable_code_mode=context.enable_code_mode,
+                plugin_options=context.plugin_args,
+                mcp_servers=mcp_servers or None,
+                permission_mode=context.permission_mode,
+                docker_memory=context.docker_memory,
+                docker_cpus=context.docker_cpus,
+                docker_pids_limit=context.docker_pids_limit,
+                preset=context.preset,
+                stream=context.stream,
+                verbose=False,
+            )
+            if context.model_spec is not None:
+                harness.apply_model_context_tokens(
+                    context.model_spec,
+                    cfg=harness.merged_config,
+                    registry=harness.provider_registry,
+                )
+            return harness
+
+        server = AcpServer(
+            stdin=rpc_in,
+            stdout=rpc_out,
+            stderr=err_out,
+            harness_factory=_harness_factory,
+            default_cwd=context.target_dir,
+            runs_dir=context.runs_dir,
+            max_steps_per_turn=max_steps_per_turn,
+        )
+        server.serve_forever()
+    finally:
+        sys.stdout = prev_stdout
+
+
 def main(argv: list[str] | None = None) -> None:
     load_dotenv()
     raw_argv = sys.argv[1:] if argv is None else list(argv)
@@ -1697,8 +1807,24 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(exit_code)
         return
 
-    parser = _build_arg_parser(raw_argv)
-    args = parser.parse_args(raw_argv)
+    acp_subcommand = bool(raw_argv and raw_argv[0] == "acp")
+    effective_argv = raw_argv[1:] if acp_subcommand else raw_argv
+    is_help = any(flag in effective_argv for flag in ("-h", "--help"))
+    is_acp = acp_subcommand or ("--acp" in effective_argv)
+
+    if is_acp and not is_help:
+        prev_stdout = sys.stdout
+        sys.stdout = sys.stderr
+        try:
+            parser = _build_arg_parser(effective_argv)
+            args = parser.parse_args(effective_argv)
+            _run_acp_cli(args, stdout=prev_stdout)
+        finally:
+            sys.stdout = prev_stdout
+        return
+
+    parser = _build_arg_parser(effective_argv)
+    args = parser.parse_args(effective_argv)
     if getattr(args, "list_presets", False):
         target_dir = Path(args.dir).resolve()
         global_dir = (

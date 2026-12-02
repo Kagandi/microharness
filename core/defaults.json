@@ -67,5 +67,11 @@
   "max_glob_results": 200,
   "experiments_runs_csv": "experiments.csv",
   "experiments_tasks_csv": "experiments_tasks.csv",
-  "experiments_list_limit": 20
+  "experiments_list_limit": 20,
+  "acp_protocol_version": 1,
+  "acp_request_timeout": 300.0,
+  "acp_max_steps_per_turn": 30,
+  "acp_max_sessions": 32,
+  "acp_max_message_bytes": 10485760,
+  "acp_cancel_join_timeout": 5.0
 }

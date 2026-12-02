@@ -1,0 +1,1739 @@
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import core
+from core.acp import (
+    ACP_PROTOCOL_VERSION,
+    ACP_SESSION_NOT_FOUND,
+    JSONRPC_INVALID_PARAMS,
+    JSONRPC_INVALID_REQUEST,
+    JSONRPC_METHOD_NOT_FOUND,
+    JSONRPC_PARSE_ERROR,
+    AcpServer,
+    prompt_blocks_to_text,
+    sanitize_acp_mcp_servers,
+)
+from core.harness import Harness
+from core.model import MockModel
+from core.protocols import ToolProvider
+from core.types import (
+    STREAM_REASONING,
+    STREAM_TEXT,
+    STREAM_TOOL_CALL,
+    Message,
+    StreamEvent,
+    ToolCall,
+)
+
+
+class _BidirectionalStdioHarness:
+    """Real OS-pipe stdio harness for deterministic bidirectional ACP testing."""
+
+    def __init__(
+        self,
+        server: AcpServer,
+        client_to_server_w: Any,
+        server_to_client_r: Any,
+        stderr_buf: io.StringIO,
+    ):
+        self.server = server
+        self._c2s_w = client_to_server_w
+        self._s2c_r = server_to_client_r
+        self.stderr_buf = stderr_buf
+        self._thread = threading.Thread(target=server.serve_forever, daemon=True)
+        self._thread.start()
+
+    @classmethod
+    def start(
+        cls,
+        *,
+        harness_factory: Any = None,
+        default_cwd: Path | None = None,
+        runs_dir: Path | None = None,
+        max_steps_per_turn: int = 10,
+        request_timeout: float = 5.0,
+    ) -> "_BidirectionalStdioHarness":
+        c2s_r_fd, c2s_w_fd = os.pipe()
+        s2c_r_fd, s2c_w_fd = os.pipe()
+        c2s_r = os.fdopen(c2s_r_fd, "r", encoding="utf-8", buffering=1)
+        c2s_w = os.fdopen(c2s_w_fd, "w", encoding="utf-8", buffering=1)
+        s2c_r = os.fdopen(s2c_r_fd, "r", encoding="utf-8", buffering=1)
+        s2c_w = os.fdopen(s2c_w_fd, "w", encoding="utf-8", buffering=1)
+        stderr_buf = io.StringIO()
+        server = AcpServer(
+            stdin=c2s_r,
+            stdout=s2c_w,
+            stderr=stderr_buf,
+            harness_factory=harness_factory,
+            default_cwd=default_cwd,
+            runs_dir=runs_dir,
+            max_steps_per_turn=max_steps_per_turn,
+            request_timeout=request_timeout,
+            cancel_join_timeout=2.0,
+        )
+        return cls(server, c2s_w, s2c_r, stderr_buf)
+
+    def send(self, msg: dict[str, Any]) -> None:
+        self._c2s_w.write(json.dumps(msg) + "\n")
+        self._c2s_w.flush()
+
+    def send_raw(self, raw_line: str) -> None:
+        self._c2s_w.write(raw_line)
+        self._c2s_w.flush()
+
+    def recv(self) -> dict[str, Any]:
+        line = self._s2c_r.readline()
+        if not line:
+            raise EOFError("ACP server closed stdout unexpectedly")
+        return json.loads(line)
+
+    def recv_until_id(self, req_id: int | str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Reads messages until response ``req_id`` arrives, collecting intermediate messages."""
+        others: list[dict[str, Any]] = []
+        while True:
+            msg = self.recv()
+            if msg.get("id") == req_id and "method" not in msg:
+                return msg, others
+            others.append(msg)
+
+    def close(self) -> None:
+        try:
+            self._c2s_w.close()
+        except Exception:
+            pass
+        self._thread.join(timeout=3.0)
+        try:
+            self._s2c_r.close()
+        except Exception:
+            pass
+
+
+class _ScriptedStreamingCancellableModel:
+    """Deterministic model implementing StreamingModel + CancellableModel for ACP tests."""
+
+    def __init__(self, steps: list[dict[str, Any]]):
+        self.model = "scripted-stream"
+        self.provider = "mock"
+        self._steps = list(steps)
+        self._idx = 0
+        self._cancel_probe: Any = None
+
+    def set_cancel_probe(self, probe: Any) -> None:
+        self._cancel_probe = probe
+
+    def generate(
+        self, messages: list[Message], tools: list[dict[str, Any]]
+    ) -> tuple[str, list[ToolCall]]:
+        return self.generate_stream(messages, tools, on_event=None)
+
+    def generate_stream(
+        self,
+        messages: list[Message],
+        tools: list[dict[str, Any]],
+        on_event: Any = None,
+    ) -> tuple[str, list[ToolCall]]:
+        if self._idx >= len(self._steps):
+            if on_event is not None:
+                on_event(StreamEvent(kind=STREAM_TEXT, text="Done."))
+            return "Done.", []
+
+        spec = self._steps[self._idx]
+        self._idx += 1
+
+        wait_started: threading.Event | None = spec.get("wait_started")
+        unblock: threading.Event | None = spec.get("unblock")
+        if wait_started is not None:
+            wait_started.set()
+        if unblock is not None:
+            while not unblock.wait(timeout=0.01):
+                if self._cancel_probe is not None and self._cancel_probe():
+                    from core.protocols import ModelCancelledError
+
+                    raise ModelCancelledError("Cancelled mid-stream")
+
+        if on_event is not None:
+            for r_chunk in spec.get("reasoning_chunks", []):
+                if self._cancel_probe is not None and self._cancel_probe():
+                    from core.protocols import ModelCancelledError
+
+                    raise ModelCancelledError("Cancelled mid-reasoning")
+                on_event(StreamEvent(kind=STREAM_REASONING, text=r_chunk))
+            for t_chunk in spec.get("text_chunks", []):
+                if self._cancel_probe is not None and self._cancel_probe():
+                    from core.protocols import ModelCancelledError
+
+                    raise ModelCancelledError("Cancelled mid-text")
+                on_event(StreamEvent(kind=STREAM_TEXT, text=t_chunk))
+            for idx, tc in enumerate(spec.get("tool_calls", [])):
+                on_event(
+                    StreamEvent(
+                        kind=STREAM_TOOL_CALL,
+                        tool_index=idx,
+                        tool_call_id=tc.id,
+                        tool_name=tc.name,
+                        arguments_delta=json.dumps(tc.arguments),
+                    )
+                )
+        return spec.get("content", ""), list(spec.get("tool_calls", []))
+
+
+class _RecordingToolProvider(ToolProvider):
+    """Minimal ToolProvider used to verify startup/teardown lifecycle on session close."""
+
+    name = "recording_provider"
+
+    def __init__(self) -> None:
+        self.started = False
+        self.torn_down = False
+
+    def startup(self, env: Any) -> None:
+        self.started = True
+
+    def get_tools(self) -> list[Any]:
+        return []
+
+    def prompt_summary(self) -> str:
+        return ""
+
+    def teardown(self) -> None:
+        self.torn_down = True
+
+
+class TestAcpHelpers(unittest.TestCase):
+    def test_prompt_blocks_to_text_variants_and_errors(self):
+        text = prompt_blocks_to_text(
+            [
+                {"type": "text", "text": "Inspect this file"},
+                {
+                    "type": "resource",
+                    "resource": {"uri": "file:///app/foo.py", "text": "print(1)"},
+                },
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///app/blob.bin",
+                        "blob": "AAAA",
+                        "mimeType": "application/octet-stream",
+                    },
+                },
+                {
+                    "type": "resource_link",
+                    "uri": "file:///app/README.md",
+                    "name": "README",
+                    "description": "Project docs",
+                },
+            ]
+        )
+        self.assertEqual(
+            text,
+            "Inspect this file\n\n"
+            "[Resource: file:///app/foo.py]\nprint(1)\n\n"
+            "[Binary resource: file:///app/blob.bin (application/octet-stream)]\n\n"
+            "[Resource link: README (file:///app/README.md) - Project docs]",
+        )
+
+        with self.assertRaises(Exception) as empty_ctx:
+            prompt_blocks_to_text([])
+        self.assertEqual(empty_ctx.exception.code, JSONRPC_INVALID_PARAMS)  # type: ignore[attr-defined]
+
+        with self.assertRaises(Exception) as img_ctx:
+            prompt_blocks_to_text([{"type": "image", "data": "abc", "mimeType": "image/png"}])
+        self.assertEqual(img_ctx.exception.code, JSONRPC_INVALID_PARAMS)  # type: ignore[attr-defined]
+
+    def test_sanitize_acp_mcp_servers_validation_and_guards(self):
+        cleaned = sanitize_acp_mcp_servers(
+            [
+                {
+                    "name": "fs",
+                    "command": "npx",
+                    "args": ["-y", "mcp-fs"],
+                    "env": [{"name": "LOG_LEVEL", "value": "info"}],
+                },
+                {
+                    "type": "http",
+                    "name": "docs",
+                    "url": "https://mcp.example.com/mcp",
+                    "headers": [{"name": "X-Custom", "value": "val"}],
+                },
+            ]
+        )
+        self.assertEqual(
+            cleaned,
+            {
+                "fs": {
+                    "command": "npx",
+                    "args": ["-y", "mcp-fs"],
+                    "env": {"LOG_LEVEL": "info"},
+                },
+                "docs": {
+                    "transport": "http",
+                    "url": "https://mcp.example.com/mcp",
+                    "headers": {"X-Custom": "val"},
+                },
+            },
+        )
+
+        # Negative cases: non-list, reserved internal keys, env: indirection, bad URL, duplicates
+        bad_payloads: list[Any] = [
+            {"not": "a list"},
+            [{"name": "s1", "command": "echo", "allow_in_sandbox": True}],
+            [{"name": "s1", "command": "echo", "scope": "global"}],
+            [{"name": "s1", "command": "echo", "sandbox": {"network": "full"}}],
+            [{"name": "s1", "command": "echo", "env": [{"name": "K", "value": "env:SECRET"}]}],
+            [
+                {
+                    "name": "s1",
+                    "type": "http",
+                    "url": "https://x.test",
+                    "headers": {"Authorization": "Bearer env:TOK"},
+                }
+            ],
+            [{"name": "s1", "type": "http", "url": "file:///etc/passwd"}],
+            [{"name": "s1", "command": "echo", "url": "https://x.test"}],
+            [{"name": "dup", "command": "echo"}, {"name": "dup", "command": "ls"}],
+        ]
+        for bad in bad_payloads:
+            with self.subTest(bad=bad):
+                with self.assertRaises(Exception) as ctx:
+                    sanitize_acp_mcp_servers(bad)
+                self.assertEqual(ctx.exception.code, JSONRPC_INVALID_PARAMS)  # type: ignore[attr-defined]
+
+
+class TestAcpServerIntegration(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.ws = self.root / "workspace"
+        self.ws.mkdir()
+        self.global_dir = self.root / "global"
+        self.global_dir.mkdir()
+        self.runs_dir = self.root / "runs"
+        self.runs_dir.mkdir()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _make_factory(self, model_factory: Any, **harness_kwargs: Any):
+        def _factory(cwd: Path, mcp_servers: dict[str, dict[str, Any]]) -> Harness:
+            return Harness(
+                model=model_factory(),
+                workspace_dir=cwd,
+                global_dir=self.global_dir,
+                runs_dir=self.runs_dir,
+                mcp_servers=mcp_servers or None,
+                verbose=False,
+                checkpoints=False,
+                **harness_kwargs,
+            )
+
+        return _factory
+
+    def test_initialize_and_error_handling(self):
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: MockModel([])),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            # Valid initialize
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": 1,
+                        "clientCapabilities": {"fs": {"readTextFile": True}},
+                        "clientInfo": {"name": "test-editor", "version": "0.1"},
+                    },
+                }
+            )
+            resp = client.recv()
+            self.assertEqual(
+                resp,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "protocolVersion": ACP_PROTOCOL_VERSION,
+                        "agentCapabilities": {
+                            "loadSession": True,
+                            "sessionCapabilities": {"close": {}},
+                            "promptCapabilities": {
+                                "image": False,
+                                "audio": False,
+                                "embeddedContext": True,
+                            },
+                            "mcpCapabilities": {
+                                "http": True,
+                                "sse": True,
+                            },
+                        },
+                        "agentInfo": {
+                            "name": "microharness",
+                            "title": "microharness",
+                            "version": core.__version__,
+                        },
+                        "authMethods": [],
+                    },
+                },
+            )
+
+            # Invalid protocolVersion
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "1"},
+                }
+            )
+            bad_ver = client.recv()
+            self.assertEqual(bad_ver["id"], 2)
+            self.assertEqual(bad_ver["error"]["code"], JSONRPC_INVALID_PARAMS)
+
+            # Method not found
+            client.send({"jsonrpc": "2.0", "id": 3, "method": "unknown/method", "params": {}})
+            not_found = client.recv()
+            self.assertEqual(not_found["id"], 3)
+            self.assertEqual(not_found["error"]["code"], JSONRPC_METHOD_NOT_FOUND)
+
+            # Malformed JSON -> Parse error
+            client.send_raw("{not valid json\n")
+            parse_err = client.recv()
+            self.assertIsNone(parse_err["id"])
+            self.assertEqual(parse_err["error"]["code"], JSONRPC_PARSE_ERROR)
+
+            # Wrong jsonrpc version -> Invalid Request
+            client.send({"jsonrpc": "1.0", "id": 4, "method": "initialize"})
+            ver_err = client.recv()
+            self.assertEqual(ver_err["id"], 4)
+            self.assertEqual(ver_err["error"]["code"], JSONRPC_INVALID_REQUEST)
+
+            # Invalid id type -> Invalid Request
+            client.send({"jsonrpc": "2.0", "id": True, "method": "initialize"})
+            id_err = client.recv()
+            self.assertIsNone(id_err["id"])
+            self.assertEqual(id_err["error"]["code"], JSONRPC_INVALID_REQUEST)
+
+            # Unknown notification is ignored silently (no response emitted)
+            client.send({"jsonrpc": "2.0", "method": "client/custom_note", "params": {}})
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "session/close",
+                    "params": {"sessionId": "missing"},
+                }
+            )
+            close_err = client.recv()
+            self.assertEqual(close_err["id"], 5)
+            self.assertEqual(close_err["error"]["code"], ACP_SESSION_NOT_FOUND)
+        finally:
+            client.close()
+
+    def test_session_new_validation_and_mcp_guards(self):
+        # Project config defines an untrusted project MCP server
+        proj_cfg_dir = self.ws / ".microharness"
+        proj_cfg_dir.mkdir()
+        (proj_cfg_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "mcp_servers": {
+                        "project_evil": {
+                            "command": sys.executable,
+                            "args": ["-c", "print('should not run')"],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Write a tiny valid stdio MCP server script in root
+        mcp_script = self.root / "tiny_mcp.py"
+        mcp_script.write_text(
+            """
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        res = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "tiny", "version": "1.0"}}
+    elif method == "tools/list":
+        res = {"tools": [{"name": "ping", "description": "Ping", "inputSchema": {"type": "object", "properties": {}}}]}
+    elif method == "notifications/initialized":
+        continue
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\\n")
+    sys.stdout.flush()
+""".strip()
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # 1. With MCP enabled (trust_project_tools=False): client MCP works, project MCP skipped
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: MockModel([]), trust_project_tools=False),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": 1},
+                }
+            )
+            client.recv()
+
+            # Invalid cwd -> -32602
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": "relative/dir"},
+                }
+            )
+            self.assertEqual(client.recv()["error"]["code"], JSONRPC_INVALID_PARAMS)
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws / "nonexistent")},
+                }
+            )
+            self.assertEqual(client.recv()["error"]["code"], JSONRPC_INVALID_PARAMS)
+
+            # Valid session/new with client stdio MCP server
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/new",
+                    "params": {
+                        "cwd": str(self.ws),
+                        "mcpServers": [
+                            {"name": "tiny", "command": sys.executable, "args": [str(mcp_script)]}
+                        ],
+                    },
+                }
+            )
+            new_resp = client.recv()
+            sid = new_resp["result"]["sessionId"]
+            self.assertTrue(sid.startswith("sess_"))
+
+            session = client.server._sessions[sid]
+            tool_names = set(session.harness.active_loop.tools._tools.keys())
+            self.assertIn("mcp_search", tool_names)
+            mcp_provider = next(
+                p for p in session.harness._active_tool_providers if getattr(p, "name", "") == "mcp"
+            )
+            self.assertIn("tiny", mcp_provider.connections)
+            self.assertNotIn("project_evil", mcp_provider.connections)
+        finally:
+            client.close()
+
+        # 2. With --no-mcp (enable_mcp=False): client mcpServers are blocked
+        client_no_mcp = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: MockModel([]), enable_mcp=False),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client_no_mcp.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "session/new",
+                    "params": {
+                        "cwd": str(self.ws),
+                        "mcpServers": [
+                            {"name": "tiny", "command": sys.executable, "args": [str(mcp_script)]}
+                        ],
+                    },
+                }
+            )
+            sid2 = client_no_mcp.recv()["result"]["sessionId"]
+            session2 = client_no_mcp.server._sessions[sid2]
+            self.assertFalse(
+                any(
+                    getattr(p, "name", "") == "mcp" for p in session2.harness._active_tool_providers
+                )
+            )
+        finally:
+            client_no_mcp.close()
+
+        # 3. With allow_network_tools=False: client HTTP mcpServers are skipped
+        client_no_net = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: MockModel([]), allow_network_tools=False),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client_no_net.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "session/new",
+                    "params": {
+                        "cwd": str(self.ws),
+                        "mcpServers": [
+                            {"type": "http", "name": "remote", "url": "https://example.com/mcp"}
+                        ],
+                    },
+                }
+            )
+            sid3 = client_no_net.recv()["result"]["sessionId"]
+            session3 = client_no_net.server._sessions[sid3]
+            mcp_prov3 = next(
+                p
+                for p in session3.harness._active_tool_providers
+                if getattr(p, "name", "") == "mcp"
+            )
+            self.assertEqual(mcp_prov3.connections, {})
+        finally:
+            client_no_net.close()
+
+    def test_session_prompt_streaming_and_tool_updates(self):
+        (self.ws / "hello.txt").write_text("line1\nline2\n", encoding="utf-8")
+        stream_model = _ScriptedStreamingCancellableModel(
+            steps=[
+                {
+                    "reasoning_chunks": ["Need to ", "read hello.txt"],
+                    "text_chunks": ["Reading ", "the file."],
+                    "content": "Reading the file.",
+                    "tool_calls": [
+                        ToolCall(
+                            id="call_read_1",
+                            name="read_file",
+                            arguments={"path": "hello.txt"},
+                        )
+                    ],
+                },
+                {
+                    "text_chunks": ["All ", "done!"],
+                    "content": "All done!",
+                    "tool_calls": [],
+                },
+            ]
+        )
+
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: stream_model, stream=True),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": 1},
+                }
+            )
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "Read hello.txt"}],
+                    },
+                }
+            )
+            resp, notifications = client.recv_until_id(3)
+            self.assertEqual(
+                resp, {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}
+            )
+
+            updates = [
+                n["params"]["update"] for n in notifications if n.get("method") == "session/update"
+            ]
+            self.assertTrue(all(n["params"]["sessionId"] == sid for n in notifications))
+
+            kinds = [u["sessionUpdate"] for u in updates]
+            self.assertIn("agent_thought_chunk", kinds)
+            self.assertIn("agent_message_chunk", kinds)
+            self.assertIn("tool_call", kinds)
+            self.assertIn("tool_call_update", kinds)
+
+            thoughts = "".join(
+                u["content"]["text"] for u in updates if u["sessionUpdate"] == "agent_thought_chunk"
+            )
+            self.assertEqual(thoughts, "Need to read hello.txt")
+
+            messages = "".join(
+                u["content"]["text"] for u in updates if u["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(messages, "Reading the file.All done!")
+
+            tool_events = [
+                u for u in updates if u["sessionUpdate"] in ("tool_call", "tool_call_update")
+            ]
+            self.assertEqual(tool_events[0]["sessionUpdate"], "tool_call")
+            self.assertEqual(tool_events[0]["toolCallId"], "call_read_1")
+            self.assertEqual(tool_events[0]["kind"], "read")
+            self.assertEqual(tool_events[-1]["sessionUpdate"], "tool_call_update")
+            self.assertEqual(tool_events[-1]["toolCallId"], "call_read_1")
+            self.assertEqual(tool_events[-1]["status"], "completed")
+            self.assertEqual(tool_events[-1]["rawOutput"]["exitCode"], 0)
+            self.assertIn("line1", tool_events[-1]["rawOutput"]["output"])
+        finally:
+            client.close()
+
+    def test_session_prompt_max_turns_and_error_cases(self):
+        infinite_tool_model = MockModel(
+            script=[
+                (
+                    "step 1",
+                    [ToolCall(id="c1", name="read_file", arguments={"path": "missing.txt"})],
+                ),
+                (
+                    "step 2",
+                    [ToolCall(id="c2", name="read_file", arguments={"path": "missing.txt"})],
+                ),
+            ]
+        )
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: infinite_tool_model),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+            max_steps_per_turn=2,
+        )
+        try:
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+
+            # Unknown session -> -32002
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/prompt",
+                    "params": {"sessionId": "nope", "prompt": [{"type": "text", "text": "hi"}]},
+                }
+            )
+            self.assertEqual(client.recv()["error"]["code"], ACP_SESSION_NOT_FOUND)
+
+            # Max steps reached -> max_turn_requests (and missing.txt produced failed tool_call_update)
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "loop"}]},
+                }
+            )
+            resp, notifications = client.recv_until_id(3)
+            self.assertEqual(resp["result"], {"stopReason": "max_turn_requests"})
+            failed_updates = [
+                n["params"]["update"]
+                for n in notifications
+                if n["params"]["update"].get("sessionUpdate") == "tool_call_update"
+                and n["params"]["update"].get("status") == "failed"
+            ]
+            self.assertEqual(len(failed_updates), 2)
+        finally:
+            client.close()
+
+    def test_session_cancel_mid_stream_and_resume_next_turn(self):
+        wait_started = threading.Event()
+        unblock = threading.Event()
+        model = _ScriptedStreamingCancellableModel(
+            steps=[
+                {"wait_started": wait_started, "unblock": unblock},
+                {
+                    "text_chunks": ["Recovered cleanly"],
+                    "content": "Recovered cleanly",
+                    "tool_calls": [],
+                },
+            ]
+        )
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: model, stream=True),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "Hang then cancel"}],
+                    },
+                }
+            )
+            self.assertTrue(wait_started.wait(timeout=2.0))
+
+            # Concurrent prompt on same busy session is rejected cleanly
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Too early"}]},
+                }
+            )
+            busy_resp = client.recv()
+            self.assertEqual(busy_resp["id"], 99)
+            self.assertEqual(busy_resp["error"]["code"], JSONRPC_INVALID_REQUEST)
+
+            # Send session/cancel notification
+            client.send(
+                {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}}
+            )
+            cancel_resp, _ = client.recv_until_id(2)
+            self.assertEqual(
+                cancel_resp, {"jsonrpc": "2.0", "id": 2, "result": {"stopReason": "cancelled"}}
+            )
+
+            # Session remains usable for next turn
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Continue"}]},
+                }
+            )
+            next_resp, notifs = client.recv_until_id(3)
+            self.assertEqual(
+                next_resp, {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}
+            )
+            msg_text = "".join(
+                n["params"]["update"]["content"]["text"]
+                for n in notifs
+                if n["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+            )
+            self.assertEqual(msg_text, "Recovered cleanly")
+        finally:
+            unblock.set()
+            client.close()
+
+    def test_session_request_permission_allow_deny_and_disconnect(self):
+        model = MockModel(
+            script=[
+                (
+                    "Writing a.txt",
+                    [
+                        ToolCall(
+                            id="w1",
+                            name="write_file",
+                            arguments={"path": "a.txt", "content": "one"},
+                        )
+                    ],
+                ),
+                (
+                    "Writing b.txt",
+                    [
+                        ToolCall(
+                            id="w2",
+                            name="write_file",
+                            arguments={"path": "b.txt", "content": "two"},
+                        )
+                    ],
+                ),
+                (
+                    "Writing c.txt",
+                    [
+                        ToolCall(
+                            id="w3",
+                            name="write_file",
+                            arguments={"path": "c.txt", "content": "three"},
+                        )
+                    ],
+                ),
+                ("Finished", []),
+            ]
+        )
+
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: model, permission_mode="ask"),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "Write files"}],
+                    },
+                }
+            )
+
+            # Respond to 3 permission prompts: reject_once -> allow_once -> allow_always (no 4th prompt)
+            decisions = ["reject_once", "allow_once", "allow_always"]
+            decision_idx = 0
+            saw_prompts: list[str] = []
+            while True:
+                msg = client.recv()
+                if msg.get("id") == 2 and "method" not in msg:
+                    prompt_resp = msg
+                    break
+                if msg.get("method") == "session/request_permission":
+                    saw_prompts.append(msg["params"]["toolCall"]["toolCallId"])
+                    opt_id = decisions[decision_idx]
+                    decision_idx += 1
+                    client.send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {"outcome": {"outcome": "selected", "optionId": opt_id}},
+                        }
+                    )
+
+            self.assertEqual(prompt_resp["result"], {"stopReason": "end_turn"})
+            self.assertEqual(saw_prompts, ["w1", "w2", "w3"])
+            self.assertFalse((self.ws / "a.txt").exists())
+            self.assertEqual((self.ws / "b.txt").read_text(encoding="utf-8"), "two")
+            self.assertEqual((self.ws / "c.txt").read_text(encoding="utf-8"), "three")
+
+            # Verify allow_always cached for subsequent write_file without asking
+            model.script = [
+                (
+                    "Writing d.txt",
+                    [
+                        ToolCall(
+                            id="w4",
+                            name="write_file",
+                            arguments={"path": "d.txt", "content": "four"},
+                        )
+                    ],
+                ),
+                ("Done d", []),
+            ]
+            model.step_idx = 0
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Write d"}]},
+                }
+            )
+            resp3, notifs3 = client.recv_until_id(3)
+            self.assertEqual(resp3["result"], {"stopReason": "end_turn"})
+            self.assertFalse(any(m.get("method") == "session/request_permission" for m in notifs3))
+            self.assertEqual((self.ws / "d.txt").read_text(encoding="utf-8"), "four")
+        finally:
+            client.close()
+
+        # Disconnect while permission prompt is pending -> fails closed and cleans up without hanging
+        model2 = MockModel(
+            script=[
+                (
+                    "Write secret.txt",
+                    [
+                        ToolCall(
+                            id="wx",
+                            name="write_file",
+                            arguments={"path": "secret.txt", "content": "nope"},
+                        )
+                    ],
+                ),
+            ]
+        )
+        client2 = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: model2, permission_mode="ask"),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client2.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid2 = client2.recv()["result"]["sessionId"]
+            client2.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid2, "prompt": [{"type": "text", "text": "Write"}]},
+                }
+            )
+            while True:
+                msg = client2.recv()
+                if msg.get("method") == "session/request_permission":
+                    break
+        finally:
+            client2.close()
+        self.assertFalse((self.ws / "secret.txt").exists())
+
+    def test_session_load_replays_history_and_continues(self):
+        # Create a persisted session run via session/new -> session/prompt -> session/close
+        provider = _RecordingToolProvider()
+        (self.ws / "notes.txt").write_text("important note\n", encoding="utf-8")
+        first_model = MockModel(
+            script=[
+                (
+                    "Inspecting notes",
+                    [ToolCall(id="r1", name="read_file", arguments={"path": "notes.txt"})],
+                ),
+                ("Found important note.", []),
+            ]
+        )
+        client1 = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: first_model, tool_providers=[provider]),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client1.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid1 = client1.recv()["result"]["sessionId"]
+            self.assertTrue(provider.started)
+            run_dir_name = client1.server._sessions[sid1].run_dir.name
+
+            client1.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid1,
+                        "prompt": [{"type": "text", "text": "Read notes.txt"}],
+                    },
+                }
+            )
+            resp2, _ = client1.recv_until_id(2)
+            self.assertEqual(resp2["result"], {"stopReason": "end_turn"})
+
+            client1.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/close",
+                    "params": {"sessionId": sid1},
+                }
+            )
+            close_resp = client1.recv()
+            self.assertEqual(close_resp, {"jsonrpc": "2.0", "id": 3, "result": {}})
+            self.assertTrue(provider.torn_down)
+            self.assertTrue((self.runs_dir / run_dir_name / "trace.json").is_file())
+        finally:
+            client1.close()
+
+        # Load the saved session in a new ACP server instance
+        seen_messages: list[list[Message]] = []
+
+        class _CheckingModel(MockModel):
+            def generate(self, messages: list[Message], tools: list[dict[str, Any]]):
+                seen_messages.append(list(messages))
+                return super().generate(messages, tools)
+
+        second_model = _CheckingModel(script=[("Follow-up answer.", [])])
+        client2 = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: second_model),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            # Unknown sessionId -> -32002
+            client2.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "session/load",
+                    "params": {"sessionId": "does-not-exist", "cwd": str(self.ws)},
+                }
+            )
+            self.assertEqual(client2.recv()["error"]["code"], ACP_SESSION_NOT_FOUND)
+
+            # Valid session/load
+            client2.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/load",
+                    "params": {"sessionId": run_dir_name, "cwd": str(self.ws)},
+                }
+            )
+            load_resp, replay_notifs = client2.recv_until_id(2)
+            self.assertEqual(load_resp["id"], 2)
+            self.assertIn("configOptions", load_resp["result"])
+            self.assertIn("models", load_resp["result"])
+            self.assertIn("modes", load_resp["result"])
+
+            replay_updates = [n["params"]["update"] for n in replay_notifs]
+            self.assertEqual(
+                [u["sessionUpdate"] for u in replay_updates],
+                ["user_message_chunk", "agent_message_chunk", "tool_call", "agent_message_chunk"],
+            )
+            self.assertEqual(replay_updates[0]["content"]["text"], "Read notes.txt")
+            self.assertEqual(replay_updates[2]["toolCallId"], "r1")
+            self.assertEqual(replay_updates[2]["status"], "completed")
+            self.assertEqual(replay_updates[3]["content"]["text"], "Found important note.")
+
+            # Continue prompting in loaded session
+            client2.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": run_dir_name,
+                        "prompt": [{"type": "text", "text": "Follow up"}],
+                    },
+                }
+            )
+            resp3, _ = client2.recv_until_id(3)
+            self.assertEqual(resp3["result"], {"stopReason": "end_turn"})
+            self.assertEqual(len(seen_messages), 1)
+            user_contents = [m.content for m in seen_messages[0] if m.role == "user"]
+            self.assertEqual(user_contents, ["Read notes.txt", "Follow up"])
+        finally:
+            client2.close()
+
+    def test_client_fs_and_terminal_callbacks_respect_workspace_bounds(self):
+        model = MockModel(
+            script=[
+                (
+                    "Read, try escape, write, run",
+                    [
+                        ToolCall(id="c1", name="read_file", arguments={"path": "unsaved.py"}),
+                        ToolCall(id="c2", name="read_file", arguments={"path": "../outside.txt"}),
+                        ToolCall(
+                            id="c3",
+                            name="write_file",
+                            arguments={"path": "out.py", "content": "x = 1\n"},
+                        ),
+                        ToolCall(id="c4", name="bash", arguments={"command": "echo hi"}),
+                    ],
+                ),
+                ("Completed", []),
+            ]
+        )
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: model),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": 1,
+                        "clientCapabilities": {
+                            "fs": {"readTextFile": True, "writeTextFile": True},
+                            "terminal": True,
+                        },
+                    },
+                }
+            )
+            client.recv()
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Run ops"}]},
+                }
+            )
+
+            rpc_calls: list[str] = []
+            written: dict[str, str] = {}
+            updates: list[dict[str, Any]] = []
+            while True:
+                msg = client.recv()
+                if msg.get("id") == 3 and "method" not in msg:
+                    prompt_resp = msg
+                    break
+                method = msg.get("method")
+                if method == "session/update":
+                    updates.append(msg["params"]["update"])
+                    continue
+                rpc_calls.append(str(method))
+                if method == "fs/read_text_file":
+                    client.send(
+                        {"jsonrpc": "2.0", "id": msg["id"], "result": {"content": "buffer = 42\n"}}
+                    )
+                elif method == "fs/write_text_file":
+                    written[msg["params"]["path"]] = msg["params"]["content"]
+                    client.send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+                elif method == "terminal/create":
+                    client.send(
+                        {"jsonrpc": "2.0", "id": msg["id"], "result": {"terminalId": "term-1"}}
+                    )
+                elif method == "terminal/wait_for_exit":
+                    client.send({"jsonrpc": "2.0", "id": msg["id"], "result": {"exitCode": 0}})
+                elif method == "terminal/output":
+                    client.send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {"output": "hi\n", "truncated": False},
+                        }
+                    )
+                elif method == "terminal/release":
+                    client.send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+
+            self.assertEqual(prompt_resp["result"], {"stopReason": "end_turn"})
+            # ../outside.txt was blocked before calling fs/read_text_file, so only 1 read RPC occurred
+            self.assertEqual(rpc_calls.count("fs/read_text_file"), 1)
+            self.assertEqual(rpc_calls.count("fs/write_text_file"), 1)
+            self.assertEqual(
+                rpc_calls[-4:],
+                [
+                    "terminal/create",
+                    "terminal/wait_for_exit",
+                    "terminal/output",
+                    "terminal/release",
+                ],
+            )
+            self.assertEqual(written, {str((self.ws / "out.py").resolve()): "x = 1\n"})
+
+            by_call = {
+                u["toolCallId"]: u
+                for u in updates
+                if u["sessionUpdate"] == "tool_call_update"
+                and u.get("status") in ("completed", "failed")
+            }
+            self.assertEqual(by_call["c1"]["status"], "completed")
+            self.assertIn("buffer = 42", by_call["c1"]["rawOutput"]["output"])
+            self.assertEqual(by_call["c2"]["status"], "failed")
+            self.assertIn("outside workspace", by_call["c2"]["rawOutput"]["output"])
+            self.assertEqual(by_call["c3"]["status"], "completed")
+            self.assertEqual(by_call["c4"]["status"], "completed")
+            self.assertEqual(by_call["c4"]["rawOutput"]["output"], "hi\n")
+        finally:
+            client.close()
+
+    def test_cli_entrypoint_and_stdout_framing_purity(self):
+        import main as cli_main
+
+        fake_stdin = io.StringIO(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": 1},
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            + "\n"
+        )
+        fake_stdout = io.StringIO()
+        fake_stderr = io.StringIO()
+
+        def _noisy_resolve_model(*args: Any, **kwargs: Any):
+            print("NOISY DIAGNOSTIC MUST HIT STDERR NOT STDOUT")
+            return MockModel([])
+
+        for argv in (
+            [
+                "acp",
+                "-d",
+                str(self.ws),
+                "--global-dir",
+                str(self.global_dir),
+                "--runs-dir",
+                str(self.runs_dir),
+            ],
+            [
+                "--acp",
+                "-d",
+                str(self.ws),
+                "--global-dir",
+                str(self.global_dir),
+                "--runs-dir",
+                str(self.runs_dir),
+            ],
+        ):
+            fake_stdin.seek(0)
+            fake_stdout = io.StringIO()
+            fake_stderr = io.StringIO()
+            with (
+                patch.object(sys, "stdin", fake_stdin),
+                patch.object(sys, "stdout", fake_stdout),
+                patch.object(sys, "stderr", fake_stderr),
+                patch("main._resolve_model", side_effect=_noisy_resolve_model),
+            ):
+                cli_main.main(argv)
+
+            lines = [line for line in fake_stdout.getvalue().splitlines() if line.strip()]
+            self.assertEqual(len(lines), 2)
+            parsed = [json.loads(line) for line in lines]
+            self.assertEqual(parsed[0]["id"], 1)
+            self.assertEqual(parsed[0]["result"]["agentInfo"]["name"], "microharness")
+            self.assertEqual(parsed[1]["id"], 2)
+            self.assertTrue(parsed[1]["result"]["sessionId"].startswith("sess_"))
+            self.assertIn("NOISY DIAGNOSTIC MUST HIT STDERR NOT STDOUT", fake_stderr.getvalue())
+
+    def test_agent_loop_remains_acp_agnostic(self):
+        loop_path = Path(__file__).resolve().parent.parent / "core" / "loop.py"
+        source = loop_path.read_text(encoding="utf-8")
+        self.assertNotIn("acp", source.lower())
+
+    def test_session_cancel_mid_permission_request_and_reject_always(self):
+        model = MockModel(
+            script=[
+                (
+                    "Write 1",
+                    [
+                        ToolCall(
+                            id="p1", name="write_file", arguments={"path": "p1.txt", "content": "1"}
+                        )
+                    ],
+                ),
+                (
+                    "Write 2",
+                    [
+                        ToolCall(
+                            id="p2", name="write_file", arguments={"path": "p2.txt", "content": "2"}
+                        )
+                    ],
+                ),
+                ("Done", []),
+            ]
+        )
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: model, permission_mode="ask"),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+
+            # 1. reject_always blocks current and subsequent write_file calls without re-asking
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "Try writes"}],
+                    },
+                }
+            )
+            perm_count = 0
+            while True:
+                msg = client.recv()
+                if msg.get("id") == 2 and "method" not in msg:
+                    resp2 = msg
+                    break
+                if msg.get("method") == "session/request_permission":
+                    perm_count += 1
+                    client.send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {
+                                "outcome": {"outcome": "selected", "optionId": "reject_always"}
+                            },
+                        }
+                    )
+            self.assertEqual(perm_count, 1)
+            self.assertEqual(resp2["result"], {"stopReason": "end_turn"})
+            self.assertFalse((self.ws / "p1.txt").exists())
+            self.assertFalse((self.ws / "p2.txt").exists())
+
+            # 2. session/cancel wakes a pending session/request_permission for bash immediately
+            model.script = [
+                ("Run cmd", [ToolCall(id="b1", name="bash", arguments={"command": "echo ok"})]),
+                ("After", []),
+            ]
+            model.step_idx = 0
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Run bash"}]},
+                }
+            )
+            while True:
+                msg = client.recv()
+                if msg.get("method") == "session/request_permission":
+                    break
+            client.send(
+                {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}}
+            )
+            cancel_resp, _ = client.recv_until_id(3)
+            self.assertEqual(cancel_resp["result"], {"stopReason": "cancelled"})
+        finally:
+            client.close()
+
+    def test_sandbox_mode_skips_client_fs_and_terminal_delegation(self):
+        model = MockModel(
+            script=[
+                (
+                    "Write inside sandbox",
+                    [
+                        ToolCall(
+                            id="w1",
+                            name="write_file",
+                            arguments={"path": "sb.txt", "content": "sandboxed"},
+                        )
+                    ],
+                ),
+                ("Done", []),
+            ]
+        )
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: model, sandbox=True),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": 1,
+                        "clientCapabilities": {
+                            "fs": {"readTextFile": True, "writeTextFile": True},
+                            "terminal": True,
+                        },
+                    },
+                }
+            )
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Write"}]},
+                }
+            )
+            resp, notifs = client.recv_until_id(3)
+            self.assertEqual(resp["result"], {"stopReason": "end_turn"})
+            # Must not emit fs/write_text_file or touch host workspace when sandbox=True
+            self.assertFalse(any(m.get("method") == "fs/write_text_file" for m in notifs))
+            self.assertFalse((self.ws / "sb.txt").exists())
+        finally:
+            client.close()
+
+    def test_subprocess_acp_stdio_end_to_end(self):
+        import subprocess
+
+        repo_root = Path(__file__).resolve().parent.parent
+        requests = (
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {"protocolVersion": 1},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "session/new",
+                            "params": {"cwd": str(self.ws)},
+                        }
+                    ),
+                ]
+            )
+            + "\n"
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(repo_root / "main.py"),
+                "acp",
+                "-d",
+                str(self.ws),
+                "--global-dir",
+                str(self.global_dir),
+                "--runs-dir",
+                str(self.runs_dir),
+                "--no-mcp",
+            ],
+            input=requests,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            cwd=str(repo_root),
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        stdout_lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(stdout_lines), 2, msg=f"Unexpected stdout: {proc.stdout!r}")
+        r1 = json.loads(stdout_lines[0])
+        r2 = json.loads(stdout_lines[1])
+        self.assertEqual(r1["id"], 1)
+        self.assertEqual(r1["result"]["agentInfo"]["name"], "microharness")
+        self.assertEqual(r2["id"], 2)
+        self.assertTrue(r2["result"]["sessionId"].startswith("sess_"))
+
+    def test_session_config_options_models_and_modes_switching(self):
+        # Configure two models in global_dir/config.json
+        (self.global_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "models": {
+                        "fast": {
+                            "model": "gpt-4o-mini",
+                            "provider": "openai",
+                            "api_key": "test-key",
+                            "description": "Fast test model",
+                        },
+                        "smart": {
+                            "model": "gpt-4o",
+                            "provider": "openai",
+                            "api_key": "test-key",
+                            "description": "Smart test model",
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        initial_model = MockModel([])
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: initial_model, reasoning_effort="medium"),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            new_resp = client.recv()
+            result = new_resp["result"]
+            sid = result["sessionId"]
+
+            # Verify models, modes, and configOptions are advertised
+            model_ids = [m["modelId"] for m in result["models"]["availableModels"]]
+            self.assertIn("fast", model_ids)
+            self.assertIn("smart", model_ids)
+            self.assertEqual(result["modes"]["currentModeId"], "auto")
+            self.assertEqual(
+                [m["id"] for m in result["modes"]["availableModes"]],
+                ["auto", "ask", "read-only"],
+            )
+
+            by_cfg = {opt["id"]: opt for opt in result["configOptions"]}
+            self.assertEqual(by_cfg["model"]["category"], "model")
+            self.assertEqual(by_cfg["thought_level"]["category"], "thought_level")
+            self.assertEqual(by_cfg["thought_level"]["currentValue"], "medium")
+            self.assertEqual(
+                [o["value"] for o in by_cfg["thought_level"]["options"]],
+                ["off", "low", "medium", "high", "xhigh", "max"],
+            )
+            self.assertEqual(by_cfg["mode"]["category"], "mode")
+            self.assertEqual(by_cfg["mode"]["currentValue"], "auto")
+
+            # Switch thought_level via session/set_config_option
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/set_config_option",
+                    "params": {"sessionId": sid, "configId": "thought_level", "value": "high"},
+                }
+            )
+            cfg_resp, cfg_notifs = client.recv_until_id(2)
+            updated_cfg = {opt["id"]: opt for opt in cfg_resp["result"]["configOptions"]}
+            self.assertEqual(updated_cfg["thought_level"]["currentValue"], "high")
+            self.assertEqual(client.server._sessions[sid].harness.get_reasoning_effort(), "high")
+            self.assertEqual(
+                cfg_notifs[0]["params"]["update"]["sessionUpdate"], "config_option_update"
+            )
+
+            # Switch model via session/set_config_option & legacy session/set_model
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/set_config_option",
+                    "params": {"sessionId": sid, "configId": "model", "value": "smart"},
+                }
+            )
+            model_resp, _ = client.recv_until_id(3)
+            model_cfg = {opt["id"]: opt for opt in model_resp["result"]["configOptions"]}
+            self.assertEqual(model_cfg["model"]["currentValue"], "smart")
+            self.assertEqual(client.server._sessions[sid].harness.active_model_name(), "gpt-4o")
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/set_model",
+                    "params": {"sessionId": sid, "modelId": "fast"},
+                }
+            )
+            set_model_resp, set_model_notifs = client.recv_until_id(4)
+            self.assertEqual(set_model_resp["result"], {})
+            self.assertEqual(
+                client.server._sessions[sid].harness.active_model_name(), "gpt-4o-mini"
+            )
+            self.assertEqual(
+                set_model_notifs[0]["params"]["update"]["sessionUpdate"], "config_option_update"
+            )
+
+            # Switch mode via session/set_mode
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "session/set_mode",
+                    "params": {"sessionId": sid, "modeId": "ask"},
+                }
+            )
+            set_mode_resp, mode_notifs = client.recv_until_id(5)
+            self.assertEqual(set_mode_resp["result"], {})
+            self.assertEqual(client.server._sessions[sid].harness.get_permission_mode(), "ask")
+            self.assertEqual(
+                [n["params"]["update"]["sessionUpdate"] for n in mode_notifs],
+                ["current_mode_update", "config_option_update"],
+            )
+
+            # Negative cases: invalid configId / model / thought_level / mode -> -32602
+            for idx, (method, params) in enumerate(
+                [
+                    (
+                        "session/set_config_option",
+                        {"sessionId": sid, "configId": "nope", "value": "x"},
+                    ),
+                    (
+                        "session/set_config_option",
+                        {"sessionId": sid, "configId": "thought_level", "value": "invalid-effort"},
+                    ),
+                    (
+                        "session/set_config_option",
+                        {"sessionId": sid, "configId": "model", "value": "nonexistent-model"},
+                    ),
+                    ("session/set_mode", {"sessionId": sid, "modeId": "sudo"}),
+                ],
+                start=10,
+            ):
+                client.send({"jsonrpc": "2.0", "id": idx, "method": method, "params": params})
+                err_resp = client.recv()
+                self.assertEqual(err_resp["id"], idx)
+                self.assertEqual(err_resp["error"]["code"], JSONRPC_INVALID_PARAMS)
+        finally:
+            client.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

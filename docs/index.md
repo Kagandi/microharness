@@ -39,7 +39,7 @@ flowchart LR
 
 ## Design Principles
 
-- **Zero Runtime Dependencies**: Core functionality and all built-in transports (HTTP chat completions, SigV4 signing, Docker orchestration, MCP `stdio`/HTTP/SSE, curses TUI) use Python's standard library only.
+- **Zero Runtime Dependencies**: Core functionality and all built-in transports (HTTP chat completions, SigV4 signing, Docker orchestration, MCP `stdio`/HTTP/SSE, ACP `stdio`, curses TUI) use Python's standard library only.
 - **Protocol-Based Pluggability**: Models, capability opt-ins, tools, tool providers, hooks, request signers, and evaluators implement minimal `typing.Protocol` interfaces—no inheritance required.
 - **Declarative Defaults**: Operational thresholds, timeouts, retry counts, and provider profiles live in [`core/defaults.json`](https://github.com/Kagandi/microharness/blob/main/core/defaults.json) and [`core/providers.json`](https://github.com/Kagandi/microharness/blob/main/core/providers.json), not scattered inline.
 - **Cascading & Safe Extensibility**: Global (`~/.microharness/`) and project-local (`.microharness/`) configs, instructions (`AGENTS.md`), progressive skills, slash commands, subagents, presets, and tool plugins layer predictably with explicit trust boundaries.
@@ -55,6 +55,7 @@ flowchart LR
 - **[Subagents](subagents.md)** — Built-in `explore`, `reviewer`, and `worker` presets, custom `.md` subagents, and parallel delegation.
 - **[Agent Config Presets](presets.md)** — Self-contained portable agent bundles (`agent.md` + subagents, tools, skills, commands).
 - **[MCP & Python Code Mode](mcp.md)** — Lazy-loaded stdlib MCP client (`stdio`, Streamable HTTP, `/sse`) and loopback Python batching.
+- **[Agent Client Protocol (ACP)](acp.md)** — Zero-dependency JSON-RPC 2.0 `stdio` backend (`microharness acp`) for editors and orchestrators.
 - **[Architecture & Internals](architecture.md)** — Sandboxing, memory compaction, prompt caching, lifecycle hooks, and checkpoints.
 - **[Python API & Pluggability](pluggability.md)** — Extending `Harness` with custom `Model`, `Tool`, `ToolProvider`, `Evaluator`, and `HookProtocol` components.
 - **[Benchmarks & Experiments](benchmarks.md)** — Mini-SWE sanity suite, DeepSWE-mini / Harbor Docker evaluation, and CSV experiment tracking.

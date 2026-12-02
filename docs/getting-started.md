@@ -146,6 +146,7 @@ uv run microharness --demo greeting
 | `--preset`, `--agent NAME_OR_PATH` | Load a named agent preset or preset folder path |
 | `--list-presets`, `--list-agents` | List discovered presets and exit |
 | `--batch` | Run one task and exit without entering interactive chat |
+| `--acp` | Run the Agent Client Protocol (ACP) JSON-RPC 2.0 server over `stdio` (also `microharness acp`) |
 | `--resume [RUN_ID]` | Resume the most recent session or a specific run ID |
 | `--max-steps N` | Cap the maximum steps per task |
 | `--timeout SEC` | Task wall-clock timeout in seconds |
