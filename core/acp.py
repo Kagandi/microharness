@@ -25,6 +25,7 @@ from core.defaults import load_defaults
 from core.editing import apply_text_edit, apply_text_edits
 from core.environment import Environment, GuardedEnvironment
 from core.hooks import POST_TOOL, PRE_TOOL, HookContext, HookDecision, HookOutcome
+from core.interactive import format_model_desc
 from core.loop import AgentLoop
 from core.memory import Memory
 from core.model import NonRetryableModelError, RateLimitError
@@ -69,6 +70,57 @@ ACP_REQUEST_CANCELLED = -32800
 
 _RESERVED_INTERNAL_MCP_KEYS: frozenset[str] = frozenset(
     {"scope", "allow_in_sandbox", "sandbox", "required"}
+)
+
+_THOUGHT_LEVEL_OPTIONS: tuple[dict[str, str], ...] = (
+    {
+        "value": "off",
+        "name": "Off",
+        "description": "Disable explicit reasoning effort",
+    },
+    {
+        "value": "low",
+        "name": "Low",
+        "description": "Light reasoning effort",
+    },
+    {
+        "value": "medium",
+        "name": "Medium",
+        "description": "Balanced reasoning effort",
+    },
+    {
+        "value": "high",
+        "name": "High",
+        "description": "Deep reasoning effort",
+    },
+    {
+        "value": "xhigh",
+        "name": "Extra High",
+        "description": "Extended reasoning effort",
+    },
+    {
+        "value": "max",
+        "name": "Max",
+        "description": "Maximum reasoning effort",
+    },
+)
+
+_PERMISSION_MODE_OPTIONS: tuple[dict[str, str], ...] = (
+    {
+        "value": "auto",
+        "name": "Auto",
+        "description": "Execute workspace tools automatically",
+    },
+    {
+        "value": "ask",
+        "name": "Ask",
+        "description": "Prompt for confirmation before mutating files or running commands",
+    },
+    {
+        "value": "read-only",
+        "name": "Read-Only",
+        "description": "Block file edits and mutating commands",
+    },
 )
 
 _TOOL_KIND_MAP: dict[str, str] = {
@@ -1312,6 +1364,157 @@ class AcpSession:
             self.memory.drop_incomplete_tool_turn()
         return {"stopReason": stop_reason}
 
+    def build_session_state(self) -> dict[str, Any]:
+        """Builds ACP ``models``, ``modes``, and ``configOptions`` payloads for this session."""
+        raw_models = self.harness.get_available_models()
+        active_raw = (self.harness.active_model_name() or "").strip()
+        active_lower = active_raw.lower()
+
+        model_entries: list[dict[str, str]] = []
+        matched_id: str | None = None
+        for entry in raw_models:
+            name = str(entry.get("name") or "").strip()
+            if not name:
+                continue
+            desc = format_model_desc(entry)
+            model_entries.append({"modelId": name, "name": name, "description": desc})
+            if matched_id is None and active_lower:
+                underlying = str(entry.get("model") or "").strip().lower()
+                if name.lower() == active_lower or (underlying and underlying == active_lower):
+                    matched_id = name
+
+        if matched_id is not None:
+            current_model_id = matched_id
+        elif active_raw:
+            model_entries.insert(
+                0,
+                {
+                    "modelId": active_raw,
+                    "name": active_raw,
+                    "description": f"Active model ({active_raw})",
+                },
+            )
+            current_model_id = active_raw
+        elif model_entries:
+            current_model_id = model_entries[0]["modelId"]
+        else:
+            model_entries = [
+                {
+                    "modelId": "default",
+                    "name": "default",
+                    "description": "Default configured model",
+                }
+            ]
+            current_model_id = "default"
+
+        raw_effort = self.harness.get_reasoning_effort()
+        current_effort = raw_effort if isinstance(raw_effort, str) and raw_effort else "off"
+        effort_options = [dict(opt) for opt in _THOUGHT_LEVEL_OPTIONS]
+        if all(opt["value"] != current_effort for opt in effort_options):
+            effort_options.append(
+                {
+                    "value": current_effort,
+                    "name": f"{current_effort} tokens",
+                    "description": "Custom reasoning token budget",
+                }
+            )
+
+        current_mode = self.harness.get_permission_mode()
+        mode_options = [dict(opt) for opt in _PERMISSION_MODE_OPTIONS]
+
+        config_options = [
+            {
+                "id": "model",
+                "name": "Model",
+                "description": "Select the active model",
+                "category": "model",
+                "type": "select",
+                "currentValue": current_model_id,
+                "options": [
+                    {
+                        "value": m["modelId"],
+                        "name": m["name"],
+                        "description": m["description"],
+                    }
+                    for m in model_entries
+                ],
+            },
+            {
+                "id": "thought_level",
+                "name": "Effort",
+                "description": "Reasoning / thinking effort level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": current_effort,
+                "options": effort_options,
+            },
+            {
+                "id": "mode",
+                "name": "Permission Mode",
+                "description": "Host execution permission policy",
+                "category": "mode",
+                "type": "select",
+                "currentValue": current_mode,
+                "options": mode_options,
+            },
+        ]
+
+        return {
+            "models": {
+                "currentModelId": current_model_id,
+                "availableModels": model_entries,
+            },
+            "modes": {
+                "currentModeId": current_mode,
+                "availableModes": [
+                    {
+                        "id": opt["value"],
+                        "name": opt["name"],
+                        "description": opt["description"],
+                    }
+                    for opt in mode_options
+                ],
+            },
+            "configOptions": config_options,
+        }
+
+    def apply_config_option(self, config_id: str, value: str) -> list[dict[str, Any]]:
+        """Updates a session config option (model, thought_level, or mode) and notifies client."""
+        if config_id == "model":
+            ok, msg, _ = self.harness.switch_model(value)
+            if not ok:
+                raise JsonRpcError(JSONRPC_INVALID_PARAMS, msg)
+        elif config_id in ("thought_level", "reasoning", "effort"):
+            try:
+                self.harness.set_reasoning_effort(value)
+            except ValueError as exc:
+                raise JsonRpcError(JSONRPC_INVALID_PARAMS, str(exc)) from exc
+        elif config_id == "mode":
+            try:
+                normalized = self.harness.set_permission_mode(value)
+            except ValueError as exc:
+                raise JsonRpcError(JSONRPC_INVALID_PARAMS, str(exc)) from exc
+            self.emit_update(
+                {
+                    "sessionUpdate": "current_mode_update",
+                    "currentModeId": normalized,
+                }
+            )
+        else:
+            raise JsonRpcError(
+                JSONRPC_INVALID_PARAMS,
+                f"Unknown session config option '{config_id}'.",
+            )
+
+        config_options = self.build_session_state()["configOptions"]
+        self.emit_update(
+            {
+                "sessionUpdate": "config_option_update",
+                "configOptions": config_options,
+            }
+        )
+        return config_options
+
     def replay_history(self, messages: Sequence[Message]) -> None:
         """Replays persisted messages to the ACP client during ``session/load``."""
         tool_results_by_id: dict[str, Message] = {
@@ -1596,7 +1799,7 @@ class AcpServer:
         )
         with self._sessions_lock:
             self._sessions[session_id] = session
-        return {"sessionId": session_id}
+        return {"sessionId": session_id, **session.build_session_state()}
 
     def handle_session_load(self, params: Mapping[str, Any]) -> dict[str, Any]:
         raw_sid = params.get("sessionId")
@@ -1622,7 +1825,7 @@ class AcpServer:
                     )
                 messages_copy = existing.memory.get_messages()
             existing.replay_history(messages_copy)
-            return {}
+            return existing.build_session_state()
 
         probe_cwd = explicit_cwd or self._default_cwd
         runs_dir = self._runs_dir
@@ -1666,6 +1869,66 @@ class AcpServer:
             self._sessions[session_id] = session
 
         session.replay_history(messages)
+        return session.build_session_state()
+
+    def _get_idle_session(self, raw_sid: Any) -> AcpSession:
+        if not isinstance(raw_sid, str) or not raw_sid.strip():
+            raise JsonRpcError(
+                JSONRPC_INVALID_PARAMS,
+                "Invalid 'sessionId': expected a non-empty string.",
+            )
+        session_id = raw_sid.strip()
+        with self._sessions_lock:
+            session = self._sessions.get(session_id)
+        if session is None:
+            raise JsonRpcError(ACP_SESSION_NOT_FOUND, f"Unknown session '{session_id}'.")
+        with session.lock:
+            if session.closed:
+                raise JsonRpcError(ACP_SESSION_NOT_FOUND, f"Session '{session_id}' is closed.")
+            if session.turn_active:
+                raise JsonRpcError(
+                    JSONRPC_INVALID_REQUEST,
+                    f"Session '{session_id}' has an active prompt turn.",
+                )
+        return session
+
+    def handle_session_set_config_option(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        session = self._get_idle_session(params.get("sessionId"))
+        config_id = params.get("configId")
+        value = params.get("value")
+        if not isinstance(config_id, str) or not config_id.strip():
+            raise JsonRpcError(
+                JSONRPC_INVALID_PARAMS,
+                "Invalid 'configId': expected a non-empty string.",
+            )
+        if not isinstance(value, str) or not value.strip():
+            raise JsonRpcError(
+                JSONRPC_INVALID_PARAMS,
+                "Invalid 'value': expected a non-empty string.",
+            )
+        config_options = session.apply_config_option(config_id.strip(), value.strip())
+        return {"configOptions": config_options}
+
+    def handle_session_set_model(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        session = self._get_idle_session(params.get("sessionId"))
+        model_id = params.get("modelId")
+        if not isinstance(model_id, str) or not model_id.strip():
+            raise JsonRpcError(
+                JSONRPC_INVALID_PARAMS,
+                "Invalid 'modelId': expected a non-empty string.",
+            )
+        session.apply_config_option("model", model_id.strip())
+        return {}
+
+    def handle_session_set_mode(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        session = self._get_idle_session(params.get("sessionId"))
+        mode_id = params.get("modeId")
+        if not isinstance(mode_id, str) or not mode_id.strip():
+            raise JsonRpcError(
+                JSONRPC_INVALID_PARAMS,
+                "Invalid 'modeId': expected a non-empty string.",
+            )
+        session.apply_config_option("mode", mode_id.strip())
         return {}
 
     def handle_session_close(self, params: Mapping[str, Any]) -> dict[str, Any]:
@@ -1830,6 +2093,12 @@ class AcpServer:
                 self.transport.send_response(req_id, self.handle_session_new(params))
             elif method == "session/load":
                 self.transport.send_response(req_id, self.handle_session_load(params))
+            elif method == "session/set_config_option":
+                self.transport.send_response(req_id, self.handle_session_set_config_option(params))
+            elif method == "session/set_model":
+                self.transport.send_response(req_id, self.handle_session_set_model(params))
+            elif method == "session/set_mode":
+                self.transport.send_response(req_id, self.handle_session_set_mode(params))
             elif method == "session/close":
                 self.transport.send_response(req_id, self.handle_session_close(params))
             elif method == "session/prompt":

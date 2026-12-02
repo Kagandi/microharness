@@ -33,8 +33,9 @@ uv run microharness acp --sandbox --no-network-tools --no-mcp
 | Method | Direction | Behavior |
 | :--- | :--- | :--- |
 | `initialize` | Client → Agent | Negotiates `protocolVersion` (`1`), returns `agentInfo` (`microharness`, package version) and `agentCapabilities` (`loadSession`, `sessionCapabilities.close`, `promptCapabilities.embeddedContext`, `mcpCapabilities.http/sse`). |
-| `session/new` | Client → Agent | Validates an absolute workspace `cwd`, sanitizes client-supplied `mcpServers`, and initializes an isolated `Harness` + `AgentLoop` session returning `{sessionId}`. |
-| `session/load` | Client → Agent | Resumes a persisted session from `runs_dir` (`trace.json` / `trajectory.jsonl` via `load_session`) and replays conversation history (`user_message_chunk`, `agent_thought_chunk`, `agent_message_chunk`, `tool_call`) via `session/update`. |
+| `session/new` | Client → Agent | Validates an absolute workspace `cwd`, sanitizes client-supplied `mcpServers`, and initializes an isolated `Harness` + `AgentLoop` session returning `{sessionId, models, modes, configOptions}`. |
+| `session/load` | Client → Agent | Resumes a persisted session from `runs_dir` (`trace.json` / `trajectory.jsonl` via `load_session`), replays conversation history via `session/update`, and returns `{models, modes, configOptions}`. |
+| `session/set_config_option` | Client → Agent | Dynamically switches session `model`, `thought_level` (`off`, `low`, `medium`, `high`, `xhigh`, `max`), or `mode` (`auto`, `ask`, `read-only`) and emits `config_option_update` (legacy `session/set_model` and `session/set_mode` are also supported). |
 | `session/prompt` | Client → Agent | Maps `text`, `resource`, and `resource_link` prompt blocks into user input, streams live `session/update` notifications on a worker thread, and returns `{stopReason}` (`end_turn`, `cancelled`, `max_turn_requests`, or `refusal`). |
 | `session/cancel` | Client → Agent *(Notification)* | Triggers cooperative mid-turn cancellation (`CancellableModel.set_cancel_probe`), aborts pending reverse requests for the session, drops incomplete tool turns cleanly, and resolves the active `session/prompt` with `stopReason: "cancelled"`. |
 | `session/close` | Client → Agent | Cancels any active turn on the session, tears down `ToolProvider`s and `Environment`, and finalizes `trace.json` / `trace.md`. |

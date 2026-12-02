@@ -1126,7 +1126,10 @@ for line in sys.stdin:
                 }
             )
             load_resp, replay_notifs = client2.recv_until_id(2)
-            self.assertEqual(load_resp, {"jsonrpc": "2.0", "id": 2, "result": {}})
+            self.assertEqual(load_resp["id"], 2)
+            self.assertIn("configOptions", load_resp["result"])
+            self.assertIn("models", load_resp["result"])
+            self.assertIn("modes", load_resp["result"])
 
             replay_updates = [n["params"]["update"] for n in replay_notifs]
             self.assertEqual(
@@ -1576,6 +1579,160 @@ for line in sys.stdin:
         self.assertEqual(r1["result"]["agentInfo"]["name"], "microharness")
         self.assertEqual(r2["id"], 2)
         self.assertTrue(r2["result"]["sessionId"].startswith("sess_"))
+
+    def test_session_config_options_models_and_modes_switching(self):
+        # Configure two models in global_dir/config.json
+        (self.global_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "models": {
+                        "fast": {
+                            "model": "gpt-4o-mini",
+                            "provider": "openai",
+                            "api_key": "test-key",
+                            "description": "Fast test model",
+                        },
+                        "smart": {
+                            "model": "gpt-4o",
+                            "provider": "openai",
+                            "api_key": "test-key",
+                            "description": "Smart test model",
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        initial_model = MockModel([])
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: initial_model, reasoning_effort="medium"),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            new_resp = client.recv()
+            result = new_resp["result"]
+            sid = result["sessionId"]
+
+            # Verify models, modes, and configOptions are advertised
+            model_ids = [m["modelId"] for m in result["models"]["availableModels"]]
+            self.assertIn("fast", model_ids)
+            self.assertIn("smart", model_ids)
+            self.assertEqual(result["modes"]["currentModeId"], "auto")
+            self.assertEqual(
+                [m["id"] for m in result["modes"]["availableModes"]],
+                ["auto", "ask", "read-only"],
+            )
+
+            by_cfg = {opt["id"]: opt for opt in result["configOptions"]}
+            self.assertEqual(by_cfg["model"]["category"], "model")
+            self.assertEqual(by_cfg["thought_level"]["category"], "thought_level")
+            self.assertEqual(by_cfg["thought_level"]["currentValue"], "medium")
+            self.assertEqual(
+                [o["value"] for o in by_cfg["thought_level"]["options"]],
+                ["off", "low", "medium", "high", "xhigh", "max"],
+            )
+            self.assertEqual(by_cfg["mode"]["category"], "mode")
+            self.assertEqual(by_cfg["mode"]["currentValue"], "auto")
+
+            # Switch thought_level via session/set_config_option
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/set_config_option",
+                    "params": {"sessionId": sid, "configId": "thought_level", "value": "high"},
+                }
+            )
+            cfg_resp, cfg_notifs = client.recv_until_id(2)
+            updated_cfg = {opt["id"]: opt for opt in cfg_resp["result"]["configOptions"]}
+            self.assertEqual(updated_cfg["thought_level"]["currentValue"], "high")
+            self.assertEqual(client.server._sessions[sid].harness.get_reasoning_effort(), "high")
+            self.assertEqual(
+                cfg_notifs[0]["params"]["update"]["sessionUpdate"], "config_option_update"
+            )
+
+            # Switch model via session/set_config_option & legacy session/set_model
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/set_config_option",
+                    "params": {"sessionId": sid, "configId": "model", "value": "smart"},
+                }
+            )
+            model_resp, _ = client.recv_until_id(3)
+            model_cfg = {opt["id"]: opt for opt in model_resp["result"]["configOptions"]}
+            self.assertEqual(model_cfg["model"]["currentValue"], "smart")
+            self.assertEqual(client.server._sessions[sid].harness.active_model_name(), "gpt-4o")
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/set_model",
+                    "params": {"sessionId": sid, "modelId": "fast"},
+                }
+            )
+            set_model_resp, set_model_notifs = client.recv_until_id(4)
+            self.assertEqual(set_model_resp["result"], {})
+            self.assertEqual(
+                client.server._sessions[sid].harness.active_model_name(), "gpt-4o-mini"
+            )
+            self.assertEqual(
+                set_model_notifs[0]["params"]["update"]["sessionUpdate"], "config_option_update"
+            )
+
+            # Switch mode via session/set_mode
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "session/set_mode",
+                    "params": {"sessionId": sid, "modeId": "ask"},
+                }
+            )
+            set_mode_resp, mode_notifs = client.recv_until_id(5)
+            self.assertEqual(set_mode_resp["result"], {})
+            self.assertEqual(client.server._sessions[sid].harness.get_permission_mode(), "ask")
+            self.assertEqual(
+                [n["params"]["update"]["sessionUpdate"] for n in mode_notifs],
+                ["current_mode_update", "config_option_update"],
+            )
+
+            # Negative cases: invalid configId / model / thought_level / mode -> -32602
+            for idx, (method, params) in enumerate(
+                [
+                    (
+                        "session/set_config_option",
+                        {"sessionId": sid, "configId": "nope", "value": "x"},
+                    ),
+                    (
+                        "session/set_config_option",
+                        {"sessionId": sid, "configId": "thought_level", "value": "invalid-effort"},
+                    ),
+                    (
+                        "session/set_config_option",
+                        {"sessionId": sid, "configId": "model", "value": "nonexistent-model"},
+                    ),
+                    ("session/set_mode", {"sessionId": sid, "modeId": "sudo"}),
+                ],
+                start=10,
+            ):
+                client.send({"jsonrpc": "2.0", "id": idx, "method": method, "params": params})
+                err_resp = client.recv()
+                self.assertEqual(err_resp["id"], idx)
+                self.assertEqual(err_resp["error"]["code"], JSONRPC_INVALID_PARAMS)
+        finally:
+            client.close()
 
 
 if __name__ == "__main__":
