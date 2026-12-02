@@ -29,7 +29,7 @@ Instructions and project conventions for AI agents operating on `microharness`.
 
 - **Packaging Setup**:
   - The project uses `hatchling` as the build backend via PEP 621.
-  - The wheel target must include packages `["core", "benchmarks", "microharness"]` and force-include `"main.py"` so CLI entrypoints (`microharness`, `mini-harness`) and top-level imports resolve cleanly.
+  - The wheel target must include packages `["core", "plugins", "benchmarks", "microharness"]` and force-include `"main.py"` so CLI entrypoints (`microharness`) and top-level imports resolve cleanly.
   - Test package builds using `uv build` and verify artifacts in clean environments.
 
 - **Automated Publishing via GitHub Actions & PyPI Trusted Publishing (OIDC)**:

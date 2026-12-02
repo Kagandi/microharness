@@ -15,6 +15,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Changed
 - **Documentation updates & policy (`AGENTS.md`, `README.md`, `docs/plugins.md`, `docs/getting-started.md`):** Documented the bundled `plugins/background_shell/` plugin (`bg_start`, `bg_status`, `bg_write`, `bg_kill`, `bg` `code_mode` helper, `--background-shell` / `--no-background-shell`, `defaults.json`, and sandbox/teardown guarantees), added `--stream`/`--no-stream` and `--code-mode` to the CLI reference, updated `README.md` for `plugins/mcp/`, `plugins/background_shell/`, `core/sandbox.py`, and `core/plugins.py`, and codified documentation sync + `mkdocs build --strict` verification in `AGENTS.md`.
 
+### Removed
+- **Legacy `mini-harness` CLI entrypoint (`pyproject.toml`, `docs/getting-started.md`, `AGENTS.md`):** Removed the legacy `mini-harness` console script alias from `[project.scripts]` so only `microharness` is installed.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added
