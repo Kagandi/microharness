@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- **TUI scrolling & event-loop hang (`core/tui.py`):** Fixed `_read_pending()` resetting `stdscr` from its 50ms poll timeout to blocking mode on real `curses.window` instances (which lack `gettimeout()`), preventing the UI/spinner/streaming view from freezing after any escape sequence until the next keypress or message; enabled direct SGR (`1006`) + X10 mouse wheel fallback when `curses.BUTTON5_PRESSED` is unavailable (macOS system ncurses) so scrolling down works reliably after scrolling up; and split concatenated escape/mouse-wheel bursts in `_drain_escape_sequence()` while handling `KEY_SPREVIOUS` / `KEY_SNEXT` and clicked wheel masks.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added
