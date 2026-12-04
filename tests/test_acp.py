@@ -31,10 +31,12 @@ from core.types import (
     STREAM_REASONING,
     STREAM_TEXT,
     STREAM_TOOL_CALL,
+    STREAM_USAGE,
     Message,
     StreamEvent,
     ToolCall,
 )
+from core.usage import TokenUsage, UsageTelemetry
 
 
 class _BidirectionalStdioHarness:
@@ -400,6 +402,8 @@ class TestAcpServerIntegration(unittest.TestCase):
 
     def _make_factory(self, model_factory: Any, **harness_kwargs: Any):
         def _factory(cwd: Path, mcp_servers: dict[str, dict[str, Any]]) -> Harness:
+            kwargs = dict(harness_kwargs)
+            checkpoints = kwargs.pop("checkpoints", False)
             return Harness(
                 model=model_factory(),
                 workspace_dir=cwd,
@@ -407,8 +411,8 @@ class TestAcpServerIntegration(unittest.TestCase):
                 runs_dir=self.runs_dir,
                 mcp_servers=mcp_servers or None,
                 verbose=False,
-                checkpoints=False,
-                **harness_kwargs,
+                checkpoints=checkpoints,
+                **kwargs,
             )
 
         return _factory
@@ -443,7 +447,7 @@ class TestAcpServerIntegration(unittest.TestCase):
                         "protocolVersion": ACP_PROTOCOL_VERSION,
                         "agentCapabilities": {
                             "loadSession": True,
-                            "sessionCapabilities": {"close": {}},
+                            "sessionCapabilities": {"close": {}, "list": {}},
                             "promptCapabilities": {
                                 "image": True,
                                 "audio": False,
@@ -738,6 +742,10 @@ for line in sys.stdin:
                 }
             )
             sid = client.recv()["result"]["sessionId"]
+            self.assertEqual(
+                client.recv()["params"]["update"]["sessionUpdate"], "available_commands_update"
+            )
+            self.assertEqual(client.recv()["params"]["update"]["sessionUpdate"], "usage_update")
 
             client.send(
                 {
@@ -819,6 +827,12 @@ for line in sys.stdin:
                 }
             )
             sid = client.recv()["result"]["sessionId"]
+            # Drain initial available_commands_update + usage_update notifications
+            init_updates = [client.recv()["params"]["update"], client.recv()["params"]["update"]]
+            self.assertEqual(
+                [u["sessionUpdate"] for u in init_updates],
+                ["available_commands_update", "usage_update"],
+            )
 
             # Unknown session -> -32002
             client.send(
@@ -880,6 +894,10 @@ for line in sys.stdin:
                 }
             )
             sid = client.recv()["result"]["sessionId"]
+            self.assertEqual(
+                client.recv()["params"]["update"]["sessionUpdate"], "available_commands_update"
+            )
+            self.assertEqual(client.recv()["params"]["update"]["sessionUpdate"], "usage_update")
 
             client.send(
                 {
@@ -991,6 +1009,10 @@ for line in sys.stdin:
                 }
             )
             sid = client.recv()["result"]["sessionId"]
+            self.assertEqual(
+                client.recv()["params"]["update"]["sessionUpdate"], "available_commands_update"
+            )
+            self.assertEqual(client.recv()["params"]["update"]["sessionUpdate"], "usage_update")
 
             client.send(
                 {
@@ -1258,7 +1280,7 @@ for line in sys.stdin:
             ]
         )
         client = _BidirectionalStdioHarness.start(
-            harness_factory=self._make_factory(lambda: model),
+            harness_factory=self._make_factory(lambda: model, checkpoints=True),
             default_cwd=self.ws,
             runs_dir=self.runs_dir,
         )
@@ -1288,6 +1310,10 @@ for line in sys.stdin:
                 }
             )
             sid = client.recv()["result"]["sessionId"]
+            self.assertEqual(
+                client.recv()["params"]["update"]["sessionUpdate"], "available_commands_update"
+            )
+            self.assertEqual(client.recv()["params"]["update"]["sessionUpdate"], "usage_update")
 
             client.send(
                 {
@@ -1428,12 +1454,18 @@ for line in sys.stdin:
                 cli_main.main(argv)
 
             lines = [line for line in fake_stdout.getvalue().splitlines() if line.strip()]
-            self.assertEqual(len(lines), 2)
+            self.assertEqual(len(lines), 4)
             parsed = [json.loads(line) for line in lines]
             self.assertEqual(parsed[0]["id"], 1)
             self.assertEqual(parsed[0]["result"]["agentInfo"]["name"], "microharness")
             self.assertEqual(parsed[1]["id"], 2)
             self.assertTrue(parsed[1]["result"]["sessionId"].startswith("sess_"))
+            self.assertEqual(parsed[2]["method"], "session/update")
+            self.assertEqual(
+                parsed[2]["params"]["update"]["sessionUpdate"], "available_commands_update"
+            )
+            self.assertEqual(parsed[3]["method"], "session/update")
+            self.assertEqual(parsed[3]["params"]["update"]["sessionUpdate"], "usage_update")
             self.assertIn("NOISY DIAGNOSTIC MUST HIT STDERR NOT STDOUT", fake_stderr.getvalue())
 
     def test_agent_loop_remains_acp_agnostic(self):
@@ -1649,13 +1681,17 @@ for line in sys.stdin:
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         stdout_lines = [line for line in proc.stdout.splitlines() if line.strip()]
-        self.assertEqual(len(stdout_lines), 2, msg=f"Unexpected stdout: {proc.stdout!r}")
+        self.assertEqual(len(stdout_lines), 4, msg=f"Unexpected stdout: {proc.stdout!r}")
         r1 = json.loads(stdout_lines[0])
         r2 = json.loads(stdout_lines[1])
+        u1 = json.loads(stdout_lines[2])
+        u2 = json.loads(stdout_lines[3])
         self.assertEqual(r1["id"], 1)
         self.assertEqual(r1["result"]["agentInfo"]["name"], "microharness")
         self.assertEqual(r2["id"], 2)
         self.assertTrue(r2["result"]["sessionId"].startswith("sess_"))
+        self.assertEqual(u1["params"]["update"]["sessionUpdate"], "available_commands_update")
+        self.assertEqual(u2["params"]["update"]["sessionUpdate"], "usage_update")
 
     def test_session_config_options_models_and_modes_switching(self):
         # Configure two models in global_dir/config.json
@@ -1698,6 +1734,10 @@ for line in sys.stdin:
             new_resp = client.recv()
             result = new_resp["result"]
             sid = result["sessionId"]
+            self.assertEqual(
+                client.recv()["params"]["update"]["sessionUpdate"], "available_commands_update"
+            )
+            self.assertEqual(client.recv()["params"]["update"]["sessionUpdate"], "usage_update")
 
             # Verify models, modes, and configOptions are advertised
             model_ids = [m["modelId"] for m in result["models"]["availableModels"]]
@@ -1847,6 +1887,10 @@ for line in sys.stdin:
                 }
             )
             sid = client.recv()["result"]["sessionId"]
+            self.assertEqual(
+                client.recv()["params"]["update"]["sessionUpdate"], "available_commands_update"
+            )
+            self.assertEqual(client.recv()["params"]["update"]["sessionUpdate"], "usage_update")
 
             client.send(
                 {
@@ -1935,6 +1979,1083 @@ for line in sys.stdin:
             )
         finally:
             client.close()
+
+    def test_session_prompt_emits_usage_update_and_prompt_response_usage(self):
+        (self.ws / "note.txt").write_text("hello acp usage\n", encoding="utf-8")
+
+        class _UsageStreamingModel(UsageTelemetry):
+            def __init__(self, steps: list[dict[str, Any]]):
+                self.model = "usage-stream"
+                self.provider = "mock"
+                self._init_cache_telemetry()
+                self._steps = list(steps)
+                self._idx = 0
+
+            def generate(
+                self, messages: list[Message], tools: list[dict[str, Any]]
+            ) -> tuple[str, list[ToolCall]]:
+                return self.generate_stream(messages, tools, on_event=None)
+
+            def generate_stream(
+                self,
+                messages: list[Message],
+                tools: list[dict[str, Any]],
+                on_event: Any = None,
+            ) -> tuple[str, list[ToolCall]]:
+                spec = self._steps[self._idx]
+                self._idx += 1
+                usage = dict(spec.get("usage") or {})
+                self._update_usage(usage)
+                text = spec.get("content", "")
+                if on_event is not None:
+                    if text:
+                        on_event(StreamEvent(kind=STREAM_TEXT, text=text))
+                    if usage:
+                        on_event(StreamEvent(kind=STREAM_USAGE, usage=usage))
+                return text, list(spec.get("tool_calls", []))
+
+        model = _UsageStreamingModel(
+            steps=[
+                {
+                    "content": "Reading note.txt.",
+                    "tool_calls": [
+                        ToolCall(id="call_u1", name="read_file", arguments={"path": "note.txt"})
+                    ],
+                    "usage": {
+                        "prompt_tokens": 1200,
+                        "completion_tokens": 45,
+                        "cached_tokens": 300,
+                    },
+                },
+                {
+                    "content": "The note says hello acp usage.",
+                    "tool_calls": [],
+                    "usage": {
+                        "prompt_tokens": 1400,
+                        "completion_tokens": 60,
+                        "cached_tokens": 900,
+                    },
+                },
+                {
+                    "content": "Second turn reply.",
+                    "tool_calls": [],
+                    "usage": {
+                        "prompt_tokens": 1600,
+                        "completion_tokens": 25,
+                    },
+                },
+            ]
+        )
+
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: model, stream=True),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+            self.assertEqual(
+                client.recv()["params"]["update"]["sessionUpdate"], "available_commands_update"
+            )
+            self.assertEqual(client.recv()["params"]["update"]["sessionUpdate"], "usage_update")
+            session = client.server._sessions[sid]
+            expected_cap = session.memory.max_context_tokens
+
+            # Turn 1: 2 steps -> 2 usage_update notifications + aggregated turn usage
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "Read note.txt"}],
+                    },
+                }
+            )
+            resp1, notifs1 = client.recv_until_id(3)
+            self.assertEqual(
+                resp1["result"],
+                {
+                    "stopReason": "end_turn",
+                    "usage": {
+                        "inputTokens": 2600,
+                        "outputTokens": 105,
+                        "totalTokens": 2705,
+                        "cachedReadTokens": 1200,
+                    },
+                },
+            )
+            usage_updates1 = [
+                n["params"]["update"]
+                for n in notifs1
+                if n["params"]["update"].get("sessionUpdate") == "usage_update"
+            ]
+            self.assertEqual(len(usage_updates1), 2)
+            self.assertEqual(usage_updates1[0]["size"], expected_cap)
+            self.assertGreaterEqual(usage_updates1[0]["used"], 1200)
+            self.assertEqual(usage_updates1[1]["size"], expected_cap)
+            self.assertEqual(usage_updates1[1]["used"], session.memory.estimated_tokens())
+            self.assertGreaterEqual(usage_updates1[1]["used"], 1400)
+
+            # Turn 2: must report ONLY turn 2 tokens and omit cachedReadTokens when 0
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "Summarize"}],
+                    },
+                }
+            )
+            resp2, notifs2 = client.recv_until_id(4)
+            self.assertEqual(
+                resp2["result"],
+                {
+                    "stopReason": "end_turn",
+                    "usage": {
+                        "inputTokens": 1600,
+                        "outputTokens": 25,
+                        "totalTokens": 1625,
+                    },
+                },
+            )
+            usage_updates2 = [
+                n["params"]["update"]
+                for n in notifs2
+                if n["params"]["update"].get("sessionUpdate") == "usage_update"
+            ]
+            self.assertEqual(
+                usage_updates2,
+                [
+                    {
+                        "sessionUpdate": "usage_update",
+                        "used": session.memory.estimated_tokens(),
+                        "size": expected_cap,
+                    }
+                ],
+            )
+        finally:
+            client.close()
+
+    def test_session_model_switch_emits_usage_update_and_subagent_rollup(self):
+        (self.global_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "models": {
+                        "small": {
+                            "model": "gpt-4o-mini",
+                            "provider": "openai",
+                            "api_key": "test-key",
+                            "max_context_tokens": 16000,
+                        },
+                        "large": {
+                            "model": "gpt-4o",
+                            "provider": "openai",
+                            "api_key": "test-key",
+                            "max_context_tokens": 64000,
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        initial_model = MockModel([("Main reply.", []), ("Second reply.", [])])
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: initial_model),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+            self.assertEqual(
+                client.recv()["params"]["update"]["sessionUpdate"], "available_commands_update"
+            )
+            self.assertEqual(client.recv()["params"]["update"]["sessionUpdate"], "usage_update")
+            session = client.server._sessions[sid]
+
+            # Switching model emits config_option_update then usage_update with new cap
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/set_config_option",
+                    "params": {"sessionId": sid, "configId": "model", "value": "large"},
+                }
+            )
+            _, switch_notifs = client.recv_until_id(3)
+            self.assertEqual(
+                [n["params"]["update"]["sessionUpdate"] for n in switch_notifs],
+                ["config_option_update", "usage_update"],
+            )
+            self.assertEqual(switch_notifs[1]["params"]["update"]["size"], 64000)
+
+            # Restore MockModel and verify subagent usage delta rollup (without double counting)
+            session.harness.model = initial_model
+            session.loop.model = initial_model
+
+            sub_tool = session.loop.tools.get("subagent")
+            self.assertIsNotNone(sub_tool)
+            assert sub_tool is not None
+            sub_tool.total_usage = TokenUsage(prompt_tokens=100, completion_tokens=10)
+
+            # Simulate subagent work occurring during turn 1 by mutating total_usage inside step()
+            orig_step = session.loop.step
+
+            def _step_with_subagent(step_index: int):
+                sub_tool.total_usage = sub_tool.total_usage + TokenUsage(
+                    prompt_tokens=500, completion_tokens=50, cached_tokens=100
+                )
+                return orig_step(step_index=step_index)
+
+            session.loop.step = _step_with_subagent  # type: ignore[method-assign]
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "Delegate work"}],
+                    },
+                }
+            )
+            resp_sub, _ = client.recv_until_id(4)
+            self.assertEqual(
+                resp_sub["result"],
+                {
+                    "stopReason": "end_turn",
+                    "usage": {
+                        "inputTokens": 500,
+                        "outputTokens": 50,
+                        "totalTokens": 550,
+                        "cachedReadTokens": 100,
+                    },
+                },
+            )
+
+            # Turn 2 without subagent activity and zero context cap omits both usage and usage_update
+            session.loop.step = orig_step  # type: ignore[method-assign]
+            session.memory.max_context_tokens = 0
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "No usage"}],
+                    },
+                }
+            )
+            resp_plain, notifs_plain = client.recv_until_id(5)
+            self.assertEqual(resp_plain["result"], {"stopReason": "end_turn"})
+            self.assertEqual(
+                [
+                    n["params"]["update"]
+                    for n in notifs_plain
+                    if n["params"]["update"].get("sessionUpdate") == "usage_update"
+                ],
+                [],
+            )
+        finally:
+            client.close()
+
+    def test_session_list_filtering_pagination_and_errors(self):
+        other_ws = self.root / "other_workspace"
+        other_ws.mkdir(parents=True, exist_ok=True)
+        model = MockModel(
+            script=[
+                ("First ws reply", []),
+                ("Second ws reply", []),
+            ]
+        )
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: model, checkpoints=True),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            client.recv()
+
+            # Create and close session in self.ws (persisted on disk)
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid1 = client.recv()["result"]["sessionId"]
+            client.recv()
+            client.recv()
+            run_id1 = client.server._sessions[sid1].run_dir.name
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid1,
+                        "prompt": [{"type": "text", "text": "Primary repo task"}],
+                    },
+                }
+            )
+            client.recv_until_id(3)
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/close",
+                    "params": {"sessionId": sid1},
+                }
+            )
+            client.recv()
+
+            # Create active session in other_ws (not closed yet)
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "session/new",
+                    "params": {"cwd": str(other_ws)},
+                }
+            )
+            sid2 = client.recv()["result"]["sessionId"]
+            client.recv()
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid2,
+                        "prompt": [{"type": "text", "text": "Other repo task"}],
+                    },
+                }
+            )
+            client.recv_until_id(6)
+
+            # Unfiltered session/list sees both sessions (active sid2 + persisted run_id1)
+            client.send({"jsonrpc": "2.0", "id": 7, "method": "session/list", "params": {}})
+            list_all = client.recv()["result"]
+            all_ids = [s["sessionId"] for s in list_all["sessions"]]
+            self.assertEqual(all_ids, [sid2, run_id1])
+            self.assertEqual(list_all["sessions"][0]["cwd"], str(other_ws.resolve()))
+            self.assertEqual(list_all["sessions"][0]["title"], "Other repo task")
+            self.assertIn("T", list_all["sessions"][0]["updatedAt"])
+            self.assertEqual(list_all["sessions"][1]["cwd"], str(self.ws.resolve()))
+            self.assertEqual(list_all["sessions"][1]["title"], "Primary repo task")
+
+            # Filtered by self.ws returns only run_id1
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "session/list",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            list_ws = client.recv()["result"]
+            self.assertEqual([s["sessionId"] for s in list_ws["sessions"]], [run_id1])
+
+            # Pagination with nextCursor when page size is 1
+            with patch("core.acp.DEFAULT_ACP_SESSION_LIST_LIMIT", 1):
+                client.send({"jsonrpc": "2.0", "id": 9, "method": "session/list", "params": {}})
+                page1 = client.recv()["result"]
+                self.assertEqual([s["sessionId"] for s in page1["sessions"]], [sid2])
+                self.assertEqual(page1["nextCursor"], "1")
+
+                client.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "method": "session/list",
+                        "params": {"cursor": page1["nextCursor"]},
+                    }
+                )
+                page2 = client.recv()["result"]
+                self.assertEqual([s["sessionId"] for s in page2["sessions"]], [run_id1])
+                self.assertNotIn("nextCursor", page2)
+
+            # Listed historical sessionId loads cleanly via session/load
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "session/load",
+                    "params": {"sessionId": run_id1, "cwd": str(self.ws)},
+                }
+            )
+            load_resp, _ = client.recv_until_id(11)
+            self.assertIn("models", load_resp["result"])
+            # Drain post-load available_commands_update + usage_update
+            client.recv()
+            client.recv()
+
+            # Negative cases: non-absolute cwd and invalid cursor -> -32602
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "session/list",
+                    "params": {"cwd": "relative/path"},
+                }
+            )
+            self.assertEqual(client.recv()["error"]["code"], JSONRPC_INVALID_PARAMS)
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 13,
+                    "method": "session/list",
+                    "params": {"cursor": "not-a-number"},
+                }
+            )
+            self.assertEqual(client.recv()["error"]["code"], JSONRPC_INVALID_PARAMS)
+
+            # Non-ASCII unicode digits (e.g. "²") must return -32602, not ValueError -32603
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 14,
+                    "method": "session/list",
+                    "params": {"cursor": "²"},
+                }
+            )
+            self.assertEqual(client.recv()["error"]["code"], JSONRPC_INVALID_PARAMS)
+        finally:
+            client.close()
+
+    def test_available_commands_update_and_slash_command_dispatch(self):
+        cmd_dir = self.ws / ".microharness" / "commands"
+        cmd_dir.mkdir(parents=True, exist_ok=True)
+        (cmd_dir / "review.md").write_text("Review $ARGUMENTS carefully.", encoding="utf-8")
+
+        skill_dir = self.ws / ".microharness" / "skills" / "audit"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: audit\ndescription: Security audit skill\n---\nPerform a thorough audit.",
+            encoding="utf-8",
+        )
+
+        recorded_user_prompts: list[Any] = []
+
+        class _CapturePromptModel(MockModel):
+            def generate(self, messages: list[Message], tools: list[dict[str, Any]]):
+                for m in reversed(messages):
+                    if m.role == "user":
+                        recorded_user_prompts.append(m.content)
+                        break
+                return super().generate(messages, tools)
+
+        model = _CapturePromptModel(
+            script=[
+                (
+                    "Writing temp file",
+                    [
+                        ToolCall(
+                            id="w1",
+                            name="write_file",
+                            arguments={"path": "scratch.txt", "content": "hello\n"},
+                        )
+                    ],
+                ),
+                ("File created.", []),
+                ("Reviewed.", []),
+                ("Audited.", []),
+                ("Path handled.", []),
+                ("New feature handled.", []),
+            ]
+        )
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: model, checkpoints=True),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+            cmd_update = client.recv()["params"]["update"]
+            usage_update = client.recv()["params"]["update"]
+            self.assertEqual(cmd_update["sessionUpdate"], "available_commands_update")
+            self.assertEqual(usage_update["sessionUpdate"], "usage_update")
+            cmd_names = [c["name"] for c in cmd_update["availableCommands"]]
+            self.assertEqual(
+                cmd_names,
+                ["compact", "undo", "status", "new", "skill", "agent", "review", "audit"],
+            )
+
+            # Local /status does not consume model turns
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "/status"}]},
+                }
+            )
+            status_resp, status_notifs = client.recv_until_id(3)
+            self.assertEqual(status_resp["result"], {"stopReason": "end_turn"})
+            self.assertEqual(len(recorded_user_prompts), 0)
+            status_text = "".join(
+                n["params"]["update"]["content"]["text"]
+                for n in status_notifs
+                if n["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+            )
+            self.assertIn("Context", status_text)
+
+            # Local /compact & /skill listing & /agent listing do not call model
+            for req_id, text in [(4, "/compact"), (5, "/skill"), (6, "/agent")]:
+                client.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "session/prompt",
+                        "params": {"sessionId": sid, "prompt": [{"type": "text", "text": text}]},
+                    }
+                )
+                r, _ = client.recv_until_id(req_id)
+                self.assertIn("result", r, msg=f"Command {text!r} returned error: {r!r}")
+                self.assertEqual(r["result"], {"stopReason": "end_turn"})
+            self.assertEqual(len(recorded_user_prompts), 0)
+
+            # Real turn creates scratch.txt, then /undo reverts it
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "Create scratch.txt"}],
+                    },
+                }
+            )
+            r7, _ = client.recv_until_id(7)
+            self.assertEqual(r7["result"], {"stopReason": "end_turn"})
+            self.assertTrue((self.ws / "scratch.txt").is_file())
+
+            # Negative case: /undo blocked in read-only mode
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "session/set_mode",
+                    "params": {"sessionId": sid, "modeId": "read-only"},
+                }
+            )
+            client.recv_until_id(8)
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "/undo"}]},
+                }
+            )
+            undo_ro_resp, undo_ro_notifs = client.recv_until_id(9)
+            self.assertEqual(undo_ro_resp["result"], {"stopReason": "end_turn"})
+            self.assertIn(
+                "read-only",
+                undo_ro_notifs[0]["params"]["update"]["content"]["text"],
+            )
+            self.assertTrue((self.ws / "scratch.txt").is_file())
+
+            # Switch back to auto and /undo restores workspace
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "session/set_mode",
+                    "params": {"sessionId": sid, "modeId": "auto"},
+                }
+            )
+            client.recv_until_id(10)
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "/undo"}]},
+                }
+            )
+            undo_resp, undo_notifs = client.recv_until_id(11)
+            self.assertEqual(undo_resp["result"], {"stopReason": "end_turn"})
+            self.assertIn("Reverted turn #1", undo_notifs[0]["params"]["update"]["content"]["text"])
+            self.assertFalse((self.ws / "scratch.txt").exists())
+
+            # Custom slash command /review expands template before model call
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "/review src/app.py"}],
+                    },
+                }
+            )
+            r12, _ = client.recv_until_id(12)
+            self.assertEqual(r12["result"], {"stopReason": "end_turn"})
+            self.assertEqual(recorded_user_prompts[-1], "Review src/app.py carefully.")
+
+            # Skill slash command /audit activates skill before model call
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 13,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "/audit check auth"}],
+                    },
+                }
+            )
+            r13, _ = client.recv_until_id(13)
+            self.assertEqual(r13["result"], {"stopReason": "end_turn"})
+            self.assertIn("Perform a thorough audit.", recorded_user_prompts[-1])
+            self.assertIn("check auth", recorded_user_prompts[-1])
+
+            # Unknown leading slash path passes through untouched
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 14,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "/Users/demo/app.py explain"}],
+                    },
+                }
+            )
+            r14, _ = client.recv_until_id(14)
+            self.assertEqual(r14["result"], {"stopReason": "end_turn"})
+            self.assertEqual(recorded_user_prompts[-1], "/Users/demo/app.py explain")
+
+            # Built-in argument-less command name with trailing text must pass through as normal prompt
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 15,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "/new feature for login"}],
+                    },
+                }
+            )
+            r15, _ = client.recv_until_id(15)
+            self.assertEqual(r15["result"], {"stopReason": "end_turn"})
+            self.assertEqual(recorded_user_prompts[-1], "/new feature for login")
+            self.assertGreater(len(client.server._sessions[sid].memory.messages), 1)
+
+            # Local /new clears conversation history
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 16,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "/new"}]},
+                }
+            )
+            r16, notifs16 = client.recv_until_id(16)
+            self.assertEqual(r16["result"], {"stopReason": "end_turn"})
+            self.assertIn(
+                "fresh conversation context",
+                notifs16[0]["params"]["update"]["content"]["text"],
+            )
+            self.assertEqual(len(client.server._sessions[sid].memory.messages), 1)
+        finally:
+            client.close()
+
+    def test_tool_diff_blocks_and_live_terminal_blocks(self):
+        # Part 1: Local workspace write_file (new), edit_file (modify), and failed edit_file
+        local_model = MockModel(
+            script=[
+                (
+                    "Write, edit, and fail edit",
+                    [
+                        ToolCall(
+                            id="w_new",
+                            name="write_file",
+                            arguments={"path": "created.py", "content": "a = 1\n"},
+                        ),
+                        ToolCall(
+                            id="e_ok",
+                            name="edit_file",
+                            arguments={
+                                "path": "created.py",
+                                "edits": [{"old_str": "a = 1\n", "new_str": "a = 2\n"}],
+                            },
+                        ),
+                        ToolCall(
+                            id="e_fail",
+                            name="edit_file",
+                            arguments={
+                                "path": "created.py",
+                                "edits": [{"old_str": "missing", "new_str": "x"}],
+                            },
+                        ),
+                    ],
+                ),
+                ("Done local.", []),
+            ]
+        )
+        client1 = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: local_model),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client1.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            client1.recv()
+            client1.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client1.recv()["result"]["sessionId"]
+            client1.recv()
+            client1.recv()
+            client1.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Modify"}]},
+                }
+            )
+            resp, notifs = client1.recv_until_id(3)
+            self.assertEqual(resp["result"], {"stopReason": "end_turn"})
+            updates = [
+                n["params"]["update"]
+                for n in notifs
+                if n["params"]["update"].get("sessionUpdate") == "tool_call_update"
+                and n["params"]["update"].get("status") in ("completed", "failed")
+            ]
+            by_id = {u["toolCallId"]: u for u in updates}
+            created_abs = str((self.ws / "created.py").resolve())
+            self.assertEqual(
+                by_id["w_new"]["content"][0],
+                {"type": "diff", "path": created_abs, "oldText": None, "newText": "a = 1\n"},
+            )
+            self.assertEqual(
+                by_id["e_ok"]["content"][0],
+                {"type": "diff", "path": created_abs, "oldText": "a = 1\n", "newText": "a = 2\n"},
+            )
+            self.assertEqual(by_id["e_fail"]["status"], "failed")
+            self.assertFalse(
+                any(block.get("type") == "diff" for block in by_id["e_fail"].get("content", []))
+            )
+        finally:
+            client1.close()
+
+        # Part 2: Client-delegated fs + terminal emits diff block and live terminal block
+        remote_model = MockModel(
+            script=[
+                (
+                    "Client edit and bash",
+                    [
+                        ToolCall(
+                            id="ce1",
+                            name="edit_file",
+                            arguments={
+                                "path": "unsaved.py",
+                                "edits": [{"old_str": "buffer = 42\n", "new_str": "buffer = 99\n"}],
+                            },
+                        ),
+                        ToolCall(id="cb1", name="bash", arguments={"command": "echo live"}),
+                    ],
+                ),
+                ("Done remote.", []),
+            ]
+        )
+        client2 = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: remote_model),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client2.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": 1,
+                        "clientCapabilities": {
+                            "fs": {"readTextFile": True, "writeTextFile": True},
+                            "terminal": True,
+                        },
+                    },
+                }
+            )
+            client2.recv()
+            client2.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client2.recv()["result"]["sessionId"]
+            client2.recv()
+            client2.recv()
+
+            client2.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Run"}]},
+                }
+            )
+            updates: list[dict[str, Any]] = []
+            read_count = 0
+            while True:
+                msg = client2.recv()
+                if msg.get("id") == 3 and "method" not in msg:
+                    break
+                method = msg.get("method")
+                if method == "session/update":
+                    updates.append(msg["params"]["update"])
+                elif method == "fs/read_text_file":
+                    read_count += 1
+                    client2.send(
+                        {"jsonrpc": "2.0", "id": msg["id"], "result": {"content": "buffer = 42\n"}}
+                    )
+                elif method == "fs/write_text_file":
+                    client2.send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+                elif method == "terminal/create":
+                    client2.send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {"terminalId": "term-live-1"},
+                        }
+                    )
+                elif method == "terminal/wait_for_exit":
+                    client2.send({"jsonrpc": "2.0", "id": msg["id"], "result": {"exitCode": 0}})
+                elif method == "terminal/output":
+                    client2.send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {"output": "live\n", "truncated": False},
+                        }
+                    )
+                elif method == "terminal/release":
+                    client2.send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+
+            self.assertEqual(read_count, 1)
+            ce_done = next(
+                u
+                for u in updates
+                if u.get("toolCallId") == "ce1" and u.get("status") == "completed"
+            )
+            self.assertEqual(
+                ce_done["content"][0],
+                {
+                    "type": "diff",
+                    "path": str((self.ws / "unsaved.py").resolve()),
+                    "oldText": "buffer = 42\n",
+                    "newText": "buffer = 99\n",
+                },
+            )
+            terminal_blocks = [
+                u
+                for u in updates
+                if u.get("toolCallId") == "cb1"
+                and u.get("content") == [{"type": "terminal", "terminalId": "term-live-1"}]
+            ]
+            self.assertEqual(len(terminal_blocks), 1)
+        finally:
+            client2.close()
+
+    def test_cache_ttl_config_option_and_subagent_step_streaming(self):
+        model = MockModel(
+            script=[
+                (
+                    "Delegating",
+                    [
+                        ToolCall(
+                            id="s1",
+                            name="subagent",
+                            arguments={"agent": "explore", "task": "Inspect files"},
+                        )
+                    ],
+                ),
+                (
+                    "Child step read",
+                    [ToolCall(id="s1", name="glob", arguments={"pattern": "*.py"})],
+                ),
+                ("Child done.", []),
+                ("Parent done.", []),
+            ]
+        )
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: model, checkpoints=True),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            new_res = client.recv()["result"]
+            sid = new_res["sessionId"]
+            client.recv()
+            client.recv()
+
+            by_cfg = {opt["id"]: opt for opt in new_res["configOptions"]}
+            self.assertEqual(by_cfg["cache_ttl"]["currentValue"], "5m")
+            self.assertEqual(
+                [o["value"] for o in by_cfg["cache_ttl"]["options"]],
+                ["5m", "1h", "off"],
+            )
+
+            # Switch cache_ttl to 1h, then off
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/set_config_option",
+                    "params": {"sessionId": sid, "configId": "cache_ttl", "value": "1h"},
+                }
+            )
+            resp3, notifs3 = client.recv_until_id(3)
+            cfg3 = {opt["id"]: opt for opt in resp3["result"]["configOptions"]}
+            self.assertEqual(cfg3["cache_ttl"]["currentValue"], "1h")
+            self.assertEqual(
+                client.server._sessions[sid].harness.get_cache_stats()["cache_ttl"], "1h"
+            )
+            self.assertEqual(
+                notifs3[0]["params"]["update"]["sessionUpdate"], "config_option_update"
+            )
+
+            # Negative case: invalid cache_ttl -> -32602
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/set_config_option",
+                    "params": {"sessionId": sid, "configId": "cache_ttl", "value": "2h"},
+                }
+            )
+            err4 = client.recv()
+            self.assertEqual(err4["error"]["code"], JSONRPC_INVALID_PARAMS)
+
+            # Subagent step progress emits agent_thought_chunk updates
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "Explore workspace"}],
+                    },
+                }
+            )
+            resp5, notifs5 = client.recv_until_id(5)
+            self.assertEqual(resp5["result"]["stopReason"], "end_turn")
+            thought_texts = [
+                n["params"]["update"]["content"]["text"]
+                for n in notifs5
+                if n["params"]["update"].get("sessionUpdate") == "agent_thought_chunk"
+            ]
+            self.assertTrue(
+                any("↳ [explore]" in text for text in thought_texts),
+                msg=f"Expected subagent progress thought chunk, got {thought_texts!r}",
+            )
+            # Child tool call sharing ID "s1" is scoped ("s1:s1") and does not clobber parent "s1"
+            tool_starts = [
+                n["params"]["update"]
+                for n in notifs5
+                if n["params"]["update"].get("sessionUpdate") == "tool_call"
+            ]
+            tool_ends = [
+                n["params"]["update"]
+                for n in notifs5
+                if n["params"]["update"].get("sessionUpdate") == "tool_call_update"
+                and n["params"]["update"].get("status") == "completed"
+            ]
+            self.assertEqual([t["toolCallId"] for t in tool_starts], ["s1", "s1:s1"])
+            self.assertEqual([t["toolCallId"] for t in tool_ends], ["s1:s1", "s1"])
+            self.assertEqual(client.server._sessions[sid]._tool_stack(), [])
+        finally:
+            client.close()
+
+    def test_acp_client_env_aborts_before_rpc_when_cancelled(self):
+        from core.acp import AcpClientEnvironment, JsonRpcTransport
+        from core.environment import Environment
+        from core.protocols import ModelCancelledError
+
+        cancel_event = threading.Event()
+        cancel_event.set()
+        transport = JsonRpcTransport(io.StringIO(""), io.StringIO(), io.StringIO())
+        acp_env = AcpClientEnvironment(
+            Environment(workspace_dir=self.ws),
+            transport=transport,
+            session_id="sess_cancel",
+            fs_read=True,
+            fs_write=True,
+            terminal=True,
+            cancel_event=cancel_event,
+        )
+        with self.assertRaises(ModelCancelledError):
+            acp_env.read_file("any.py")
+        with self.assertRaises(ModelCancelledError):
+            acp_env.write_file("any.py", "x = 1\n")
+        with self.assertRaises(ModelCancelledError):
+            acp_env.execute_bash("echo never")
 
 
 if __name__ == "__main__":

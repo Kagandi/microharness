@@ -77,19 +77,22 @@ If you prefer running directly from the repository without `uv tool install`, al
 
 | Method | Direction | Behavior |
 | :--- | :--- | :--- |
-| `initialize` | Client → Agent | Negotiates `protocolVersion` (`1`), returns `agentInfo` (`microharness`, package version) and `agentCapabilities` (`loadSession`, `sessionCapabilities.close`, `promptCapabilities.image`, `promptCapabilities.embeddedContext`, `mcpCapabilities.http/sse`). |
-| `session/new` | Client → Agent | Validates an absolute workspace `cwd`, sanitizes client-supplied `mcpServers`, and initializes an isolated `Harness` + `AgentLoop` session returning `{sessionId, models, modes, configOptions}`. |
-| `session/load` | Client → Agent | Resumes a persisted session from `runs_dir` (`trace.json` / `trajectory.jsonl` via `load_session`), replays text and image conversation history via `session/update`, and returns `{models, modes, configOptions}`. |
-| `session/set_config_option` | Client → Agent | Dynamically switches session `model`, `thought_level` (`off`, `low`, `medium`, `high`, `xhigh`, `max`), or `mode` (`auto`, `ask`, `read-only`) and emits `config_option_update` (legacy `session/set_model` and `session/set_mode` are also supported). |
-| `session/prompt` | Client → Agent | Maps `text`, `image` (base64 `data` / `mimeType` or HTTP/data `uri`), `resource`, and `resource_link` prompt blocks into `Message` content, streams live `session/update` notifications on a worker thread, and returns `{stopReason}` (`end_turn`, `cancelled`, `max_turn_requests`, or `refusal`). |
+| `initialize` | Client → Agent | Negotiates `protocolVersion` (`1`), returns `agentInfo` (`microharness`, package version) and `agentCapabilities` (`loadSession`, `sessionCapabilities.close`, `sessionCapabilities.list`, `promptCapabilities.image`, `promptCapabilities.embeddedContext`, `mcpCapabilities.http/sse`). |
+| `session/new` | Client → Agent | Validates an absolute workspace `cwd`, sanitizes client-supplied `mcpServers`, initializes an isolated `Harness` + `AgentLoop` session returning `{sessionId, models, modes, configOptions}`, and emits initial `available_commands_update` and `usage_update` notifications. |
+| `session/load` | Client → Agent | Resumes a persisted session from `runs_dir` (`trace.json` / `trajectory.jsonl` via `load_session`), replays text and image conversation history via `session/update`, emits `available_commands_update` + `usage_update`, and returns `{models, modes, configOptions}`. |
+| `session/list` | Client → Agent | Lists active and persisted sessions (supporting optional `cwd` workspace filtering and `cursor` pagination) with `sessionId`, `cwd`, `title`, and ISO-8601 `updatedAt`. |
+| `session/set_config_option` | Client → Agent | Dynamically switches session `model`, `thought_level` (`off`, `low`, `medium`, `high`, `xhigh`, `max`), `mode` (`auto`, `ask`, `read-only`), or `cache_ttl` (`5m`, `1h`, `off`) and emits `config_option_update` (plus `usage_update` on model switches; legacy `session/set_model` and `session/set_mode` are also supported). |
+| `session/prompt` | Client → Agent | Maps `text`, `image` (base64 `data` / `mimeType` or HTTP/data `uri`), `resource`, and `resource_link` prompt blocks into `Message` content, dispatches built-in slash commands (`/compact`, `/undo`, `/status`, `/new`) and custom commands / skills (`/skill`, `/agent`, `/<command>`), streams live `session/update` notifications on a worker thread, and returns `{stopReason, usage?}` (`end_turn`, `cancelled`, `max_turn_requests`, or `refusal`, plus per-turn `inputTokens`, `outputTokens`, `totalTokens`, and optional `cachedReadTokens` when reported). |
 | `session/cancel` | Client → Agent *(Notification)* | Triggers cooperative mid-turn cancellation (`CancellableModel.set_cancel_probe`), aborts pending reverse requests for the session, drops incomplete tool turns cleanly, and resolves the active `session/prompt` with `stopReason: "cancelled"`. |
 | `session/close` | Client → Agent | Cancels any active turn on the session, tears down `ToolProvider`s and `Environment`, and finalizes `trace.json` / `trace.md`. |
 
 ### Live Streaming (`session/update`)
 
-- **`agent_thought_chunk`**: Emitted from `StreamingModel` `STREAM_REASONING` deltas (or non-streaming assistant reasoning fields).
+- **`available_commands_update`**: Emitted when a session is created or loaded, advertising built-in ACP commands (`compact`, `undo`, `status`, `new`, `skill`, `agent`) alongside discovered project/global commands and skills.
+- **`agent_thought_chunk`**: Emitted from `StreamingModel` `STREAM_REASONING` deltas (or non-streaming assistant reasoning fields), as well as child `subagent` step action summaries (`↳ [agent] ...`).
 - **`agent_message_chunk`**: Emitted from `StreamingModel` `STREAM_TEXT` deltas (or non-streaming assistant content).
-- **`tool_call` / `tool_call_update`**: Emitted via `PRE_TOOL` / `POST_TOOL` hooks with `core/tracer.py` action titles, ACP `kind` (`read`, `edit`, `search`, `execute`, `think`, `fetch`, `other`), `locations`, `rawInput`, `rawOutput`, and `status` (`pending` → `in_progress` → `completed` / `failed`).
+- **`tool_call` / `tool_call_update`**: Emitted via `PRE_TOOL` / `POST_TOOL` hooks with `core/tracer.py` action titles, ACP `kind` (`read`, `edit`, `search`, `execute`, `think`, `fetch`, `other`), `locations`, `rawInput`, `rawOutput`, `status` (`pending` → `in_progress` → `completed` / `failed`), structured `diff` content blocks (`path`, `oldText`, `newText`) on successful `edit_file` / `write_file` calls, and live `terminal` content blocks (`terminalId`) when delegating `bash` to client terminals.
+- **`usage_update`**: Emitted on session start/load, after each step, on cancellation rollback, and when switching models with calibrated active context occupancy (`used`) and the active model's context window capacity (`size`).
 
 ---
 
@@ -131,3 +134,5 @@ Operational ACP defaults live in [`core/defaults.json`](https://github.com/Kagan
 | `acp_max_sessions` | `32` | Maximum concurrent active sessions per ACP process |
 | `acp_max_message_bytes` | `10485760` | Maximum incoming JSON-RPC frame size (`10 MiB`) |
 | `acp_cancel_join_timeout` | `5.0` | Grace timeout (seconds) when joining worker threads on close/EOF |
+| `acp_session_list_limit` | `50` | Page size returned per `session/list` response |
+| `acp_session_scan_limit` | `500` | Maximum persisted sessions scanned per `session/list` call |
