@@ -164,6 +164,12 @@ RAW_KEY_SEQUENCES: dict[str, int] = {
 
 # SGR mouse wheel / button sequences: ESC [ < button ; x ; y M (or m).
 SGR_MOUSE_PATTERN = re.compile(r"^\x1b\[<(\d+);\d+;\d+[Mm]$")
+_SGR_MOUSE_TOKEN_RE = re.compile(r"\x1b\[<\d+;\d+;\d+[Mm]")
+_CSI_TOKEN_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_SS3_TOKEN_RE = re.compile(r"\x1bO[A-Za-z]")
+
+# Input poll timeout (ms) so the main loop redraws spinner/stream updates between keys.
+INPUT_TIMEOUT_MS: int = 50
 
 # Braille spinner frames and the seconds each frame is shown.
 SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
@@ -1232,19 +1238,23 @@ def _set_nodelay(window: Any, enabled: bool) -> None:
         pass
 
 
-def _read_pending(window: Any) -> list[str]:
+def _read_pending(window: Any, timeout_ms: int | None = None) -> list[str]:
     """Reads the characters pending on a window, leaving its read timeout unchanged.
 
     A window left in blocking mode stops timing out, so a caller that polls for
     input must hand the timeout back or the screen stops repainting between
-    keystrokes.
+    keystrokes. Real ``curses.window`` objects do not expose ``gettimeout()``, so
+    callers with a configured poll timeout pass ``timeout_ms`` as the fallback.
     """
     saved: int | None = None
     try:
         value = window.gettimeout()
-        saved = value if isinstance(value, int) else None
+        if isinstance(value, int):
+            saved = value
     except (curses.error, AttributeError):
         saved = None
+    if saved is None:
+        saved = timeout_ms
     _set_nodelay(window, True)
     try:
         chars: list[str] = []
@@ -1267,14 +1277,67 @@ def _read_pending(window: Any) -> list[str]:
                 pass
 
 
-def _drain_escape_sequence(window: Any) -> str:
+def _drain_escape_sequence(window: Any, timeout_ms: int | None = None) -> str:
     """Reads the remainder of an escape sequence without blocking.
 
     Returns the sequence text including its leading ESC. A bare Escape leaves
     nothing behind, which is how a lone keypress is told apart from CSI-u and
     modifyOtherKeys sequences that decode to ordinary characters.
     """
-    return "\x1b" + "".join(_read_pending(window))
+    return "\x1b" + "".join(_read_pending(window, timeout_ms=timeout_ms))
+
+
+def _split_escape_events(seq: str) -> list[str]:
+    """Splits a drained escape buffer into individual sequences and trailing characters.
+
+    Rapid trackpad scrolling or key bursts can queue multiple escape sequences
+    (e.g. concatenated SGR mouse wheel events) before ``_read_pending`` drains
+    them; splitting keeps every event intact instead of dropping the burst.
+    """
+    events: list[str] = []
+    pos = 0
+    length = len(seq)
+    while pos < length:
+        if seq[pos] != "\x1b":
+            events.append(seq[pos])
+            pos += 1
+            continue
+        if (match := _SGR_MOUSE_TOKEN_RE.match(seq, pos)) is not None:
+            events.append(match.group(0))
+            pos = match.end()
+            continue
+        if (
+            seq.startswith("\x1b[M", pos)
+            and pos + 6 <= length
+            and all(ord(c) >= 32 for c in seq[pos + 3 : pos + 6])
+        ):
+            events.append(seq[pos : pos + 6])
+            pos += 6
+            continue
+        if (match := _CSI_TOKEN_RE.match(seq, pos)) is not None:
+            events.append(match.group(0))
+            pos = match.end()
+            continue
+        if (match := _SS3_TOKEN_RE.match(seq, pos)) is not None:
+            events.append(match.group(0))
+            pos = match.end()
+            continue
+        if pos + 1 < length and seq[pos + 1] != "\x1b":
+            events.append(seq[pos : pos + 2])
+            pos += 2
+            continue
+        events.append("\x1b")
+        pos += 1
+    return events
+
+
+def _write_terminal_control(sequence: str) -> None:
+    """Best-effort write of a terminal control escape sequence to stdout."""
+    try:
+        sys.stdout.write(sequence)
+        sys.stdout.flush()
+    except OSError:
+        pass
 
 
 def _reset_key_reporting() -> None:
@@ -1283,11 +1346,7 @@ def _reset_key_reporting() -> None:
     Terminals left in modifyOtherKeys mode deliver shifted keys as escape
     sequences, which would turn ordinary typing into navigation.
     """
-    try:
-        sys.stdout.write("\x1b[>4;0m")
-        sys.stdout.flush()
-    except OSError:
-        pass
+    _write_terminal_control("\x1b[>4;0m")
 
 
 def decode_terminal_sequence(seq: str) -> str | None:
@@ -2029,15 +2088,27 @@ class CursesTUI:
                 self.stdscr.clear()
             return True
 
-        # 0a. Mouse wheel / SGR mouse events (transcript scrolling)
+        # 0a. Mouse wheel / SGR / X10 mouse events (transcript scrolling)
         if ch == getattr(curses, "KEY_MOUSE", -1):
             try:
                 _, _, _, _, bstate = curses.getmouse()
             except curses.error:
                 return True
-            if bstate & getattr(curses, "BUTTON4_PRESSED", 0):
+            up_mask = (
+                getattr(curses, "BUTTON4_PRESSED", 0)
+                | getattr(curses, "BUTTON4_CLICKED", 0)
+                | getattr(curses, "BUTTON4_DOUBLE_CLICKED", 0)
+                | getattr(curses, "BUTTON4_TRIPLE_CLICKED", 0)
+            )
+            down_mask = (
+                getattr(curses, "BUTTON5_PRESSED", 0)
+                | getattr(curses, "BUTTON5_CLICKED", 0)
+                | getattr(curses, "BUTTON5_DOUBLE_CLICKED", 0)
+                | getattr(curses, "BUTTON5_TRIPLE_CLICKED", 0)
+            )
+            if bstate & up_mask:
                 self.state.scroll_up(3)
-            elif bstate & getattr(curses, "BUTTON5_PRESSED", 0):
+            elif bstate & down_mask:
                 self.state.scroll_down(3)
             return True
 
@@ -2048,6 +2119,16 @@ class CursesTUI:
             elif base_button == 65:
                 self.state.scroll_down(3)
             return True
+
+        if isinstance(ch, str) and len(ch) == 6 and ch.startswith("\x1b[M"):
+            cb = ord(ch[3])
+            if cb >= 32:
+                base_button = (cb - 32) & ~28
+                if base_button == 64:
+                    self.state.scroll_up(3)
+                elif base_button == 65:
+                    self.state.scroll_down(3)
+                return True
 
         # 1. Shift+Enter / Alt+Enter: Insert newline for multiline input
         if ch in SHIFT_ENTER_SEQUENCES:
@@ -2165,11 +2246,11 @@ class CursesTUI:
             self.state.delete_forward()
             return True
 
-        if ch in (curses.KEY_PPAGE,):
+        if ch in (curses.KEY_PPAGE, getattr(curses, "KEY_SPREVIOUS", -1)):
             self.state.scroll_up(5)
             return True
 
-        if ch in (curses.KEY_NPAGE,):
+        if ch in (curses.KEY_NPAGE, getattr(curses, "KEY_SNEXT", -1)):
             self.state.scroll_down(5)
             return True
 
@@ -2238,16 +2319,33 @@ class CursesTUI:
             curses.cbreak()
             stdscr.keypad(True)
             curses.curs_set(1)
-            wheel_mask = getattr(curses, "BUTTON4_PRESSED", 0) | getattr(
-                curses, "BUTTON5_PRESSED", 0
-            )
-            if wheel_mask and hasattr(curses, "mousemask"):
+            if hasattr(curses, "set_escdelay"):
                 try:
-                    curses.mousemask(wheel_mask)
+                    curses.set_escdelay(25)
                 except curses.error:
                     pass
+            b4 = getattr(curses, "BUTTON4_PRESSED", 0)
+            b5 = getattr(curses, "BUTTON5_PRESSED", 0)
+            wheel_mask = b4 | b5
+            curses_mouse_enabled = False
+            direct_sgr_mouse_enabled = False
+            if b4 and b5 and hasattr(curses, "mousemask"):
+                try:
+                    avail, _ = curses.mousemask(wheel_mask)
+                    if (avail & b4) and (avail & b5):
+                        curses_mouse_enabled = True
+                    elif avail:
+                        curses.mousemask(0)
+                except curses.error:
+                    curses_mouse_enabled = False
+            if not curses_mouse_enabled:
+                # macOS system ncurses (mouse version 1) lacks BUTTON5_PRESSED (0),
+                # which otherwise lets wheel-up work while silently dropping wheel-down.
+                # Enable SGR mouse tracking directly so both 64 (up) and 65 (down) arrive.
+                _write_terminal_control("\x1b[?1000h\x1b[?1006h")
+                direct_sgr_mouse_enabled = True
             if hasattr(stdscr, "timeout"):
-                stdscr.timeout(50)
+                stdscr.timeout(INPUT_TIMEOUT_MS)
 
             _reset_key_reporting()
             saved_termios: tuple[int, list[Any]] | None = None
@@ -2280,7 +2378,9 @@ class CursesTUI:
 
                     try:
                         ch = stdscr.get_wch()
-                    except (KeyboardInterrupt, EOFError):
+                    except EOFError:
+                        break
+                    except KeyboardInterrupt:
                         if self._confirm_prompt is not None:
                             self._finish_confirm_prompt(False)
                             self.draw(stdscr)
@@ -2302,15 +2402,25 @@ class CursesTUI:
                         continue
 
                     if ch in (27, "\x1b"):
-                        seq = _drain_escape_sequence(stdscr)
-                        if len(seq) > 1:
-                            ch = seq
+                        seq = _drain_escape_sequence(stdscr, timeout_ms=INPUT_TIMEOUT_MS)
+                        events: list[str | int] = (
+                            list(_split_escape_events(seq)) if len(seq) > 1 else [ch]
+                        )
+                    else:
+                        events = [ch]
 
-                    if not self.handle_key(ch, _execute_submit):
+                    should_exit = False
+                    for event in events:
+                        if not self.handle_key(event, _execute_submit):
+                            should_exit = True
+                            break
+                    if should_exit:
                         break
                     self.draw(stdscr)
             finally:
-                if hasattr(curses, "mousemask"):
+                if direct_sgr_mouse_enabled:
+                    _write_terminal_control("\x1b[?1006l\x1b[?1000l")
+                if curses_mouse_enabled and hasattr(curses, "mousemask"):
                     try:
                         curses.mousemask(0)
                     except curses.error:

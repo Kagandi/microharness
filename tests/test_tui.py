@@ -4,18 +4,21 @@ import contextlib
 import io
 import unicodedata
 import unittest
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 from core.commands import Command
 from core.interactive import COMMAND_SPECS
 from core.skills import Skill
 from core.tui import (
+    INPUT_TIMEOUT_MS,
     SPINNER_FRAMES,
     SPINNER_INTERVAL,
     CursesTUI,
     TUILine,
     TUIState,
     _read_pending,
+    _split_escape_events,
     decode_terminal_sequence,
     parse_inline_segments,
     render_markdown_table,
@@ -2641,3 +2644,192 @@ class TestCommandCatalog(unittest.TestCase):
         tui.handle_key(27, lambda _: None)
         worker_esc.join(timeout=2.0)
         self.assertEqual(results, [False])
+
+    def test_read_pending_without_gettimeout_restores_explicit_timeout(self):
+        """Invariant: real curses windows lack gettimeout(); _read_pending must restore timeout_ms instead of switching to blocking mode."""
+        import curses
+
+        class RealLikeWindow:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, Any]] = []
+                self._pending = ["[", "A"]
+
+            def nodelay(self, enabled: bool) -> None:
+                self.calls.append(("nodelay", enabled))
+
+            def timeout(self, ms: int) -> None:
+                self.calls.append(("timeout", ms))
+
+            def get_wch(self) -> str:
+                if self._pending:
+                    return self._pending.pop(0)
+                raise curses.error("no input")
+
+        win = RealLikeWindow()
+        self.assertEqual(_read_pending(win, timeout_ms=50), ["[", "A"])
+        self.assertEqual(win.calls, [("nodelay", True), ("timeout", 50)])
+
+        # Without timeout_ms fallback, a window lacking gettimeout still falls back to blocking
+        win2 = RealLikeWindow()
+        win2._pending = []
+        self.assertEqual(_read_pending(win2), [])
+        self.assertEqual(win2.calls, [("nodelay", True), ("nodelay", False)])
+
+    def test_split_escape_events_and_x10_mouse_and_sgr_fallback_scroll(self):
+        """Invariant: concatenated SGR/X10 scroll bursts split cleanly and SGR fallback runs when BUTTON5_PRESSED is 0."""
+        import curses as _curses
+
+        # 1. Splitting concatenated SGR bursts, X10 mouse, CSI keys, Alt+char, and trailing chars
+        self.assertEqual(
+            _split_escape_events("\x1b[<64;10;5M\x1b[<65;10;5M\x1b[<65;10;5Ma"),
+            ["\x1b[<64;10;5M", "\x1b[<65;10;5M", "\x1b[<65;10;5M", "a"],
+        )
+        self.assertEqual(
+            _split_escape_events("\x1b[M`**\x1b[Ma**"),
+            ["\x1b[M`**", "\x1b[Ma**"],
+        )
+        self.assertEqual(_split_escape_events("\x1b[M"), ["\x1b[M"])
+        self.assertEqual(_split_escape_events("\x1b\x1b[A"), ["\x1b", "\x1b[A"])
+
+        # 2. X10 mouse wheel and KEY_SPREVIOUS / KEY_SNEXT scroll both up and down
+        state = TUIState()
+        tui = CursesTUI(state)
+        for i in range(30):
+            state.add_action(f"line {i}")
+        tui.handle_key("\x1b[M\x60\x2a\x25", lambda _: None)
+        self.assertEqual(state.scroll_offset, 3)
+        tui.handle_key("\x1b[M\x61\x2a\x25", lambda _: None)
+        self.assertEqual(state.scroll_offset, 0)
+        tui.handle_key("\x1b[M\x20\x2a\x25", lambda _: None)
+        self.assertEqual(state.scroll_offset, 0)
+
+        sprev = getattr(_curses, "KEY_SPREVIOUS", -1)
+        snext = getattr(_curses, "KEY_SNEXT", -1)
+        if sprev != -1 and snext != -1:
+            tui.handle_key(sprev, lambda _: None)
+            self.assertEqual(state.scroll_offset, 5)
+            tui.handle_key(snext, lambda _: None)
+            self.assertEqual(state.scroll_offset, 0)
+
+        # 3. In run(), when BUTTON5_PRESSED == 0 (macOS ncurses 5), direct SGR mouse tracking
+        #    is enabled/disabled, concatenated scroll bursts work, and Escape preserves timeout(50).
+        class ScriptedWindow:
+            def __init__(self) -> None:
+                self.timeouts: list[int] = []
+                self.nodelays: list[bool] = []
+                # Simulate: Esc -> drained '[' '<' '6' '4' ... (scroll up 6) -> timeout -> scroll down 3 -> /exit
+                self._events: list[Any] = [
+                    "\x1b",
+                    "[",
+                    "<",
+                    "6",
+                    "4",
+                    ";",
+                    "1",
+                    "0",
+                    ";",
+                    "5",
+                    "M",
+                    "\x1b",
+                    "[",
+                    "<",
+                    "6",
+                    "4",
+                    ";",
+                    "1",
+                    "0",
+                    ";",
+                    "5",
+                    "M",
+                    _curses.error("timeout"),
+                    "\x1b",
+                    "[",
+                    "<",
+                    "6",
+                    "5",
+                    ";",
+                    "1",
+                    "0",
+                    ";",
+                    "5",
+                    "M",
+                    "/",
+                    "e",
+                    "x",
+                    "i",
+                    "t",
+                    "\n",
+                ]
+
+            def erase(self) -> None:
+                pass
+
+            def addstr(self, *_args: Any) -> None:
+                pass
+
+            def move(self, *_args: Any) -> None:
+                pass
+
+            def refresh(self) -> None:
+                pass
+
+            def getmaxyx(self) -> tuple[int, int]:
+                return (24, 80)
+
+            def keypad(self, _v: bool) -> None:
+                pass
+
+            def timeout(self, ms: int) -> None:
+                self.timeouts.append(ms)
+
+            def nodelay(self, v: bool) -> None:
+                self.nodelays.append(v)
+
+            def get_wch(self) -> Any:
+                if not self._events:
+                    raise EOFError
+                item = self._events.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        scr = ScriptedWindow()
+        tui2 = CursesTUI(state)
+        stdout_buf = io.StringIO()
+        draw_calls = 0
+        orig_draw = tui2.draw
+
+        def counting_draw(w: Any) -> None:
+            nonlocal draw_calls
+            if state.turn_active:
+                draw_calls += 1
+            orig_draw(w)
+            # End active turn once the post-scroll timeout tick has drawn so /exit submits cleanly
+            if state.scroll_offset == 6 and draw_calls >= 2:
+                state.turn_active = False
+
+        state.turn_active = True
+        with (
+            patch.object(tui2, "draw", counting_draw),
+            patch.object(_curses, "wrapper", lambda fn: fn(scr)),
+            patch.object(_curses, "cbreak", lambda: None),
+            patch.object(_curses, "curs_set", lambda _v: None),
+            patch.object(_curses, "BUTTON5_PRESSED", 0, create=True),
+            patch.object(_curses, "mousemask") as mock_mousemask,
+            patch.object(tui2, "_init_colors", lambda: None),
+            contextlib.redirect_stdout(stdout_buf),
+        ):
+            tui2.run(on_user_submit=lambda _t: None)
+
+        mock_mousemask.assert_not_called()
+        out = stdout_buf.getvalue()
+        self.assertIn("\x1b[?1000h\x1b[?1006h", out)
+        self.assertIn("\x1b[?1006l\x1b[?1000l", out)
+        # Scroll up twice (+6) then down once (-3) => +3 (never stuck!)
+        self.assertEqual(state.scroll_offset, 3)
+        # Timeout was restored after every _read_pending drain, never left blocking
+        self.assertTrue(scr.timeouts)
+        self.assertTrue(all(t == INPUT_TIMEOUT_MS for t in scr.timeouts))
+        self.assertNotIn(False, scr.nodelays)
+        # Timeout tick during active turn triggered redraw
+        self.assertGreaterEqual(draw_calls, 1)
