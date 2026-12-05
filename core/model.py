@@ -7,6 +7,7 @@ import json
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -34,6 +35,7 @@ from core.protocols import (
 )
 from core.providers import (
     build_model_from_spec,
+    deep_merge_dicts,
     find_provider_by_endpoint,
     get_available_models_from_config,
     load_builtin_providers,
@@ -441,6 +443,10 @@ class HttpChatModel(UsageTelemetry):
         reasoning_effort: str | None = None,
         reasoning_format: str | None = None,
         cache_strategy: str | None = None,
+        session_affinity_header: str | None = None,
+        session_id: str | None = None,
+        provider_options: dict[str, Any] | None = None,
+        provider_options_key: str | None = None,
         deadline: float | None = None,
         provider: str | None = None,
         retry: RetryPolicy | None = None,
@@ -463,6 +469,13 @@ class HttpChatModel(UsageTelemetry):
         default_headers = dict(profile.get("headers") or {})
         default_reasoning_format = profile.get("reasoning_format", "standard")
         default_cache_strategy = profile.get("cache_strategy", "implicit")
+        default_affinity_header = profile.get("session_affinity_header")
+        default_provider_options = (
+            profile.get("provider_options")
+            if isinstance(profile.get("provider_options"), dict)
+            else None
+        )
+        default_provider_options_key = profile.get("provider_options_key")
 
         self.provider = provider or prov_name
         self.model = model
@@ -479,6 +492,43 @@ class HttpChatModel(UsageTelemetry):
         self.reasoning_effort = normalize_reasoning_effort(reasoning_effort)
         self.reasoning_format = (reasoning_format or default_reasoning_format).lower()
         self.cache_strategy = (cache_strategy or default_cache_strategy).lower()
+        raw_affinity = (
+            session_affinity_header
+            if session_affinity_header is not None
+            else default_affinity_header
+        )
+        self.session_affinity_header: str | None = (
+            str(raw_affinity).strip() or None if isinstance(raw_affinity, str) else None
+        )
+        self._session_id: str = (
+            session_id.strip()
+            if isinstance(session_id, str) and session_id.strip()
+            else f"mh-{uuid.uuid4().hex[:16]}"
+        )
+        self.provider_options: dict[str, Any] = deep_merge_dicts(
+            default_provider_options, provider_options
+        )
+        raw_po_key = (
+            provider_options_key
+            if provider_options_key is not None
+            else default_provider_options_key
+        )
+        self.provider_options_key: str = (
+            str(raw_po_key).strip() or "providerOptions"
+            if isinstance(raw_po_key, str)
+            else "providerOptions"
+        )
+        if self.provider_options_key in {
+            "model",
+            "messages",
+            "tools",
+            "tool_choice",
+            "stream",
+            "stream_options",
+        }:
+            raise ValueError(
+                f"provider_options_key cannot override reserved payload key {self.provider_options_key!r}."
+            )
         raw_streaming = (
             supports_streaming
             if supports_streaming is not None
@@ -629,6 +679,10 @@ class HttpChatModel(UsageTelemetry):
         if self.auth_scheme == "bearer" and self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         if self.cache_ttl:
+            if self.session_affinity_header:
+                existing_lower = {k.lower() for k in headers}
+                if self.session_affinity_header.lower() not in existing_lower:
+                    headers[self.session_affinity_header] = self._session_id
             if self.cache_strategy == "anthropic_block":
                 if self.cache_ttl == "1h":
                     headers.setdefault("anthropic-beta", "extended-cache-ttl-2025-04-11")
@@ -729,8 +783,14 @@ class HttpChatModel(UsageTelemetry):
             "model": self.model,
             "messages": formatted_messages,
         }
-        if self.cache_ttl and self.cache_strategy == "gateway_auto":
-            payload["providerOptions"] = {"gateway": {"caching": "auto"}}
+        base_provider_options = (
+            {"gateway": {"caching": "auto"}}
+            if (self.cache_ttl and self.cache_strategy == "gateway_auto")
+            else {}
+        )
+        merged_provider_options = deep_merge_dicts(base_provider_options, self.provider_options)
+        if merged_provider_options:
+            payload[self.provider_options_key] = merged_provider_options
         if self.reasoning_format == "explicit_none":
             # Shims that reject tools alongside an unset effort want reasoning
             # stated off explicitly. An explicit user effort still wins.

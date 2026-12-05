@@ -1292,6 +1292,8 @@ class TestVercelAIGatewayProvider(unittest.TestCase):
                 },
                 "reasoning_format": "gateway",
                 "cache_strategy": "gateway_auto",
+                "session_affinity_header": "x-session-id",
+                "provider_options_key": "providerOptions",
                 "supports_streaming": True,
                 "supports_stream_usage": True,
                 "supports_vision": True,
@@ -1423,9 +1425,73 @@ class TestVercelAIGatewayProvider(unittest.TestCase):
         self.assertEqual(model.api_key, "vck-test")
         self.assertEqual(model.reasoning_format, "gateway")
         self.assertEqual(model.cache_strategy, "gateway_auto")
+        self.assertEqual(model.session_affinity_header, "x-session-id")
         self.assertEqual(
             model.extra_headers,
             {"HTTP-Referer": "https://github.com/microharness", "X-Title": "microharness"},
+        )
+
+    def test_provider_options_and_session_affinity_merge_and_negative_cases(self):
+        """Invariant: provider_options deep-merges profile < config < spec; empty affinity disables it."""
+        registry = load_builtin_providers()
+        cfg = {
+            "session_affinity_header": "",
+            "provider_options": {"gateway": {"order": ["baseten"], "caching": "auto"}},
+            "models": {
+                "glm-pareto": {
+                    "model": "zai/glm-5.3-flash",
+                    "provider": "vercel",
+                    "provider_options": {"gateway": {"only": ["pareto"]}},
+                },
+                "bad-po": {
+                    "model": "zai/glm-5.3-flash",
+                    "provider": "vercel",
+                    "provider_options": "not-a-dict",
+                },
+            },
+        }
+        with patch.dict(os.environ, {"AI_GATEWAY_API_KEY": "vck-test"}, clear=True):
+            conn = resolve_connection(
+                {"model": "glm-pareto", "providerOptions": {"gateway": {"sort": "cost"}}},
+                config=cfg,
+                registry=registry,
+            )
+            bad_conn = resolve_connection(
+                "bad-po", config={"models": cfg["models"]}, registry=registry
+            )
+        self.assertIsNone(conn.session_affinity_header)
+        self.assertEqual(
+            conn.provider_options,
+            {
+                "gateway": {
+                    "order": ["baseten"],
+                    "caching": "auto",
+                    "only": ["pareto"],
+                    "sort": "cost",
+                }
+            },
+        )
+        self.assertEqual(bad_conn.provider_options, {})
+
+    def test_openrouter_uses_provider_payload_key_for_provider_options(self):
+        """Invariant: openrouter emits provider_options under payload['provider']."""
+        registry = load_builtin_providers()
+        cfg = {
+            "models": {
+                "or-claude": {
+                    "model": "anthropic/claude-sonnet-5.5",
+                    "provider": "openrouter",
+                    "provider_options": {"only": ["anthropic"], "allow_fallbacks": False},
+                }
+            }
+        }
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "or-test"}, clear=True):
+            model = build_model_from_spec("or-claude", config=cfg, registry=registry)
+        self.assertIsInstance(model, HttpChatModel)
+        self.assertEqual(model.provider_options_key, "provider")
+        self.assertEqual(
+            model.provider_options,
+            {"only": ["anthropic"], "allow_fallbacks": False},
         )
 
     def test_default_model_is_offered_in_discovery(self):

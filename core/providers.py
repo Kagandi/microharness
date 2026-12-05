@@ -95,6 +95,31 @@ def seed_user_providers(global_dir: Path | None = None) -> Path | None:
         return None
 
 
+def deep_merge_dicts(
+    base: dict[str, Any] | None, override: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Deep-merges two mappings without mutating either input."""
+    merged: dict[str, Any] = copy.deepcopy(base) if isinstance(base, dict) else {}
+    if not isinstance(override, dict):
+        return merged
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = deep_merge_dicts(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def _extract_provider_options(mapping: dict[str, Any] | None) -> dict[str, Any]:
+    """Reads optional ``provider_options`` (or ``providerOptions``) from a config mapping."""
+    if not isinstance(mapping, dict):
+        return {}
+    raw = mapping.get("provider_options")
+    if raw is None:
+        raw = mapping.get("providerOptions")
+    return copy.deepcopy(raw) if isinstance(raw, dict) else {}
+
+
 def _merge_profiles(
     registry: dict[str, dict[str, Any]], data: dict[str, Any]
 ) -> dict[str, dict[str, Any]]:
@@ -327,6 +352,7 @@ class ModelRequest:
     api_key: str | None = None
     headers: dict[str, Any] = field(default_factory=dict)
     supports_vision: bool | None = None
+    provider_options: dict[str, Any] = field(default_factory=dict)
 
 
 def _follow_config_alias(spec: str | dict[str, Any], config: dict[str, Any]) -> Any:
@@ -395,6 +421,9 @@ def _merge_alias_into_dict_spec(
         if key == "headers" and isinstance(value, dict):
             base = merged.get("headers")
             merged["headers"] = {**(base if isinstance(base, dict) else {}), **value}
+        elif key in ("provider_options", "providerOptions") and isinstance(value, dict):
+            merged["provider_options"] = deep_merge_dicts(_extract_provider_options(merged), value)
+            merged.pop("providerOptions", None)
         else:
             merged[key] = value
     if not isinstance(merged.get("model"), str) or not merged["model"]:
@@ -420,6 +449,7 @@ def parse_model_spec(
             api_key=resolved.get("api_key"),
             headers=dict(headers) if isinstance(headers, dict) else {},
             supports_vision=_coerce_bool(raw_vision) if raw_vision is not None else None,
+            provider_options=_extract_provider_options(resolved),
         )
 
     raw = str(resolved).strip()
@@ -750,6 +780,9 @@ class Connection:
     headers: dict[str, Any] = field(default_factory=dict)
     reasoning_format: str = "standard"
     cache_strategy: str = "implicit"
+    session_affinity_header: str | None = None
+    provider_options: dict[str, Any] = field(default_factory=dict)
+    provider_options_key: str = "providerOptions"
     supports_streaming: bool = True
     supports_stream_usage: bool = True
     supports_vision: bool = False
@@ -911,6 +944,32 @@ def resolve_connection(
         defaults["supports_vision"] if raw_vision is None else raw_vision
     )
 
+    raw_affinity = (
+        cfg.get("session_affinity_header")
+        if cfg.get("session_affinity_header") is not None
+        else profile.get("session_affinity_header")
+    )
+    session_affinity_header = (
+        str(raw_affinity).strip() or None if isinstance(raw_affinity, str) else None
+    )
+    provider_options = deep_merge_dicts(
+        deep_merge_dicts(
+            _extract_provider_options(profile),
+            _extract_provider_options(cfg),
+        ),
+        request.provider_options,
+    )
+    raw_po_key = (
+        cfg.get("provider_options_key")
+        if cfg.get("provider_options_key") is not None
+        else profile.get("provider_options_key")
+    )
+    provider_options_key = (
+        str(raw_po_key).strip() or "providerOptions"
+        if isinstance(raw_po_key, str)
+        else "providerOptions"
+    )
+
     resolved_provider = provider_name or profile.get("name")
     return Connection(
         model=(
@@ -933,6 +992,9 @@ def resolve_connection(
         headers=headers,
         reasoning_format=profile.get("reasoning_format", "standard"),
         cache_strategy=profile.get("cache_strategy", "implicit"),
+        session_affinity_header=session_affinity_header,
+        provider_options=provider_options,
+        provider_options_key=provider_options_key,
         supports_streaming=supports_streaming,
         supports_stream_usage=supports_stream_usage,
         supports_vision=supports_vision,
@@ -1019,6 +1081,9 @@ def build_model_from_spec(
         reasoning_effort=reasoning_effort,
         reasoning_format=connection.reasoning_format,
         cache_strategy=connection.cache_strategy,
+        session_affinity_header=connection.session_affinity_header,
+        provider_options=connection.provider_options,
+        provider_options_key=connection.provider_options_key,
         supports_streaming=connection.supports_streaming,
         supports_stream_usage=connection.supports_stream_usage,
         supports_vision=connection.supports_vision,

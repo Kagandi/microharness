@@ -255,17 +255,102 @@ class TestGatewayAutoCache(unittest.TestCase):
         self.assertEqual(m.provider, "vercel")
         self.assertEqual(m.cache_strategy, "gateway_auto")
         self.assertEqual(m.reasoning_format, "gateway")
+        self.assertEqual(m.session_affinity_header, "x-session-id")
         payload = m._build_payload([Message(role="user", content="hi")], [])
         self.assertEqual(payload["providerOptions"], {"gateway": {"caching": "auto"}})
-        self.assertEqual(
-            m._build_headers(),
-            {
-                "Content-Type": "application/json",
-                "HTTP-Referer": "https://github.com/microharness",
-                "X-Title": "microharness",
-                "Authorization": "Bearer vck-test",
-            },
+        hdrs1 = m._build_headers()
+        hdrs2 = m._build_headers()
+        self.assertIn("x-session-id", hdrs1)
+        self.assertTrue(hdrs1["x-session-id"].startswith("mh-"))
+        self.assertEqual(hdrs1["x-session-id"], hdrs2["x-session-id"])
+        expected_hdrs = {
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://github.com/microharness",
+            "X-Title": "microharness",
+            "Authorization": "Bearer vck-test",
+            "x-session-id": hdrs1["x-session-id"],
+        }
+        self.assertEqual(hdrs1, expected_hdrs)
+
+        # Distinct model instances generate distinct session affinity IDs.
+        m_other = HttpChatModel(
+            base_url="https://ai-gateway.vercel.sh/v1",
+            model="openai/gpt-4o",
+            api_key="vck-test",
+            cache_ttl="5m",
         )
+        self.assertNotEqual(
+            m_other._build_headers()["x-session-id"],
+            hdrs1["x-session-id"],
+        )
+
+        # Explicit header override (even differently cased) is respected without duplicate header.
+        m_override = HttpChatModel(
+            base_url="https://ai-gateway.vercel.sh/v1",
+            model="openai/gpt-4o",
+            api_key="vck-test",
+            cache_ttl="5m",
+            headers={"X-Session-Id": "custom-sess"},
+        )
+        override_hdrs = m_override._build_headers()
+        self.assertNotIn("x-session-id", override_hdrs)
+        self.assertEqual(override_hdrs["X-Session-Id"], "custom-sess")
+
+        # cache_ttl="off" omits session affinity header too.
+        m_off = HttpChatModel(
+            base_url="https://ai-gateway.vercel.sh/v1",
+            model="openai/gpt-4o",
+            api_key="vck-test",
+            cache_ttl="off",
+        )
+        self.assertNotIn("x-session-id", m_off._build_headers())
+
+    def test_provider_options_deep_merge_with_gateway_auto_and_off(self):
+        m = HttpChatModel(
+            base_url="https://ai-gateway.vercel.sh/v1",
+            model="zai/glm-5.3-flash",
+            api_key="vck-test",
+            cache_ttl="5m",
+            provider_options={"gateway": {"only": ["pareto"]}},
+        )
+        payload = m._build_payload([Message(role="user", content="hi")], [])
+        self.assertEqual(
+            payload["providerOptions"],
+            {"gateway": {"caching": "auto", "only": ["pareto"]}},
+        )
+
+        m_override = HttpChatModel(
+            base_url="https://ai-gateway.vercel.sh/v1",
+            model="zai/glm-5.3-flash",
+            api_key="vck-test",
+            cache_ttl="off",
+            provider_options={"gateway": {"only": ["pareto"]}},
+        )
+        payload_off = m_override._build_payload([Message(role="user", content="hi")], [])
+        self.assertEqual(
+            payload_off["providerOptions"],
+            {"gateway": {"only": ["pareto"]}},
+        )
+
+    def test_custom_provider_options_key_for_openrouter_and_reserved_key_rejected(self):
+        m = HttpChatModel(
+            base_url="https://openrouter.ai/api/v1",
+            model="anthropic/claude-sonnet-5.5",
+            api_key="or-test",
+            cache_ttl="5m",
+            provider_options={"only": ["anthropic"], "allow_fallbacks": False},
+        )
+        payload = m._build_payload([Message(role="user", content="hi")], [])
+        self.assertEqual(m.provider_options_key, "provider")
+        self.assertEqual(payload["provider"], {"only": ["anthropic"], "allow_fallbacks": False})
+        self.assertNotIn("providerOptions", payload)
+
+        with self.assertRaises(ValueError):
+            HttpChatModel(
+                base_url="https://openrouter.ai/api/v1",
+                model="anthropic/claude-sonnet-5.5",
+                provider_options_key="messages",
+            )
 
 
 if __name__ == "__main__":

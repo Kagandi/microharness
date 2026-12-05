@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Gateway session affinity & declarative `provider_options` (`core/providers.json`, `core/providers.py`, `core/model.py`, `docs/configuration.md`):** Added `session_affinity_header` (set to `"x-session-id"` on `vercel` in `core/providers.json`) so `HttpChatModel` emits a stable per-session identifier header while prompt caching is enabled (`5m`/`1h`), preserving upstream cluster affinity for KV-cache hits; and added `provider_options` + `provider_options_key` support on `models.<alias>`, `config.json`, and `providers.json` (deep-merged into `payload["providerOptions"]` on `vercel` / default or `payload["provider"]` on `openrouter` for routing rules such as `{"gateway": {"only": [...]}}` or `{"only": ["anthropic"]}`).
+
 ## [0.4.1] - 2026-12-05
 
 ### Added
