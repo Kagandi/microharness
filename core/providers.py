@@ -832,6 +832,102 @@ class Connection:
         return not bool(self.api_key)
 
 
+def _cfg_default_model(cfg: dict[str, Any]) -> str | None:
+    """Returns the top-level configured fallback model name, if any."""
+    for key in ("default_model", "defaultModel", "model"):
+        raw = cfg.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return None
+
+
+def _alias_entry_matches_provider(
+    alias_name: str,
+    target_provider: str,
+    cfg: dict[str, Any],
+    registry: dict[str, dict[str, Any]],
+) -> bool:
+    """Returns False when ``alias_name`` in ``cfg['models']`` is pinned to a different provider."""
+    cfg_models = cfg.get("models")
+    if not isinstance(cfg_models, dict) or alias_name not in cfg_models:
+        return True
+    entry = cfg_models[alias_name]
+    if isinstance(entry, dict):
+        entry_provider = entry.get("provider")
+        if isinstance(entry_provider, str) and entry_provider.strip():
+            return _canonical_provider_name(entry_provider) == target_provider
+        entry_ep = entry.get("endpoint")
+        if isinstance(entry_ep, str) and entry_ep.strip():
+            detected, _ = find_provider_by_endpoint(registry, entry_ep)
+            if detected:
+                return _canonical_provider_name(detected) == target_provider
+            _, target_profile = resolve_provider(registry, target_provider)
+            target_ep = target_profile.get("endpoint")
+            if target_ep:
+                return _normalize_endpoint(entry_ep) == _normalize_endpoint(target_ep)
+        return True
+    if (
+        isinstance(entry, str)
+        and entry.strip()
+        and not _canonical_provider_name(cfg.get("provider"))
+    ):
+        parsed = parse_model_spec(entry.strip(), {}, registry)
+        if parsed.provider:
+            return _canonical_provider_name(parsed.provider) == target_provider
+    return True
+
+
+def _is_cfg_model_compatible(
+    cfg_model: str,
+    cfg: dict[str, Any],
+    registry: dict[str, dict[str, Any]],
+    *,
+    request_provider: str | None = None,
+    request_endpoint: str | None = None,
+) -> bool:
+    """Returns True when ``cfg['model']`` / ``cfg['default_model']`` applies to the request."""
+    canon_req = _canonical_provider_name(request_provider)
+    canon_cfg = _canonical_provider_name(cfg.get("provider"))
+
+    endpoint_provider: str | None = None
+    if not canon_req and not canon_cfg and request_endpoint:
+        detected, _ = find_provider_by_endpoint(registry, request_endpoint)
+        endpoint_provider = _canonical_provider_name(detected)
+
+    target_override = canon_req or endpoint_provider
+    if not target_override:
+        return True
+
+    if canon_cfg and canon_cfg != target_override:
+        return False
+
+    return _alias_entry_matches_provider(cfg_model, target_override, cfg, registry)
+
+
+def _apply_cfg_model_fallback(
+    spec: str | dict[str, Any],
+    request: ModelRequest,
+    cfg: dict[str, Any],
+    registry: dict[str, dict[str, Any]],
+) -> tuple[str | dict[str, Any], ModelRequest]:
+    """Applies provider-scoped ``cfg['default_model']`` / ``cfg['model']`` when ``request.model`` is unset."""
+    if isinstance(request.model, str) and request.model.strip():
+        return spec, request
+    cfg_model = _cfg_default_model(cfg)
+    if not cfg_model or not _is_cfg_model_compatible(
+        cfg_model,
+        cfg,
+        registry,
+        request_provider=request.provider,
+        request_endpoint=request.endpoint,
+    ):
+        return spec, request
+    fallback_spec = dict(spec) if isinstance(spec, dict) else {}
+    fallback_spec["model"] = cfg_model
+    merged = _merge_alias_into_dict_spec(fallback_spec, cfg)
+    return merged, parse_model_spec(merged, cfg, registry)
+
+
 def resolve_connection(
     spec: str | dict[str, Any],
     config: dict[str, Any] | None = None,
@@ -849,6 +945,7 @@ def resolve_connection(
     resolved_registry = load_builtin_providers() if registry is None else registry
     merged_spec = _merge_alias_into_dict_spec(spec, cfg)
     request = parse_model_spec(merged_spec, cfg, resolved_registry)
+    merged_spec, request = _apply_cfg_model_fallback(merged_spec, request, cfg, resolved_registry)
 
     provider_name, profile = resolve_provider(
         resolved_registry, request.provider or cfg.get("provider")
@@ -974,9 +1071,6 @@ def resolve_connection(
     return Connection(
         model=(
             request.model
-            or cfg.get("default_model")
-            or cfg.get("defaultModel")
-            or cfg.get("model")
             or os.getenv("MODEL_NAME")
             or profile.get("default_model", LAST_RESORT_MODEL)
         ),
@@ -1156,40 +1250,43 @@ def resolve_model_context_tokens(
     config = cfg if isinstance(cfg, dict) else {}
     resolved_registry = load_builtin_providers() if registry is None else registry
 
+    effective_spec: str | dict[str, Any] | None = spec
     if isinstance(spec, dict):
         hit = _strict_context_tokens(spec.get("max_context_tokens"))
         if hit is not None:
             return hit
-        # Startup dicts carry the alias/model id under "model": fall through
-        # to the alias entry so --model <alias> honors per-model caps.
-        model_ref = spec.get("model")
-        if isinstance(model_ref, str):
-            models = config.get("models")
-            if isinstance(models, dict):
-                entry = models.get(model_ref)
-                if isinstance(entry, dict):
-                    hit = _strict_context_tokens(entry.get("max_context_tokens"))
-                    if hit is not None:
-                        return hit
+        merged_spec = _merge_alias_into_dict_spec(spec, config)
+        try:
+            parsed_req = parse_model_spec(merged_spec, config, resolved_registry)
+        except Exception:
+            parsed_req = None
+        if parsed_req is not None:
+            effective_spec, _ = _apply_cfg_model_fallback(
+                merged_spec, parsed_req, config, resolved_registry
+            )
+        if isinstance(effective_spec, dict):
+            hit = _strict_context_tokens(effective_spec.get("max_context_tokens"))
+            if hit is not None:
+                return hit
 
-    if isinstance(spec, str):
+    if isinstance(effective_spec, str):
         models = config.get("models")
         if isinstance(models, dict):
-            entry = models.get(spec)
+            entry = models.get(effective_spec)
             if isinstance(entry, dict):
                 hit = _strict_context_tokens(entry.get("max_context_tokens"))
                 if hit is not None:
                     return hit
 
-    if isinstance(spec, (str, dict)):
+    if isinstance(effective_spec, (str, dict)):
         try:
-            request = parse_model_spec(spec, config, resolved_registry)
+            request = parse_model_spec(effective_spec, config, resolved_registry)
         except Exception:
             request = None
         if request is not None:
             provider_name = request.provider or config.get("provider")
-            if provider_name is None and isinstance(spec, str):
-                provider_name = spec.strip() or None
+            if provider_name is None and isinstance(effective_spec, str):
+                provider_name = effective_spec.strip() or None
             _, profile = resolve_provider(resolved_registry, provider_name)
             hit = _strict_context_tokens(profile.get("context_tokens"))
             if hit is not None:

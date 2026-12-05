@@ -515,7 +515,7 @@ def _startup_model_spec(
 ) -> dict[str, Any]:
     """Assembles the startup model spec from flags/env (config defaults stay fallbacks)."""
     spec: dict[str, Any] = {
-        "model": args.model or os.getenv("MODEL_NAME") or config.get("model"),
+        "model": args.model or os.getenv("MODEL_NAME"),
         "provider": args.provider,
         "endpoint": args.endpoint or os.getenv("MODEL_ENDPOINT"),
         "api_key": args.api_key or os.getenv("MODEL_API_KEY"),

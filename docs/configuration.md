@@ -75,6 +75,9 @@ From highest priority to lowest:
 6. **Global Config** (`~/.microharness/config.json`)
 7. **Declarative Built-in Defaults** (`core/defaults.json`, `core/providers.json`, `MockModel`)
 
+!!! note "Provider-scoped `model` / `default_model` fallback"
+    Top-level `"model"` / `"default_model"` in `config.json` is scoped to its configured `"provider"` (and any provider pinned on that alias in `"models"`). Passing `--provider <other>` (or an explicit spec `provider`) without `--model` / `MODEL_NAME` ignores a mismatched `config.json` default model—canonicalizing provider aliases such as `vercel-ai-gateway` -> `vercel`—and falls back to `MODEL_NAME` or the target provider profile's `default_model`.
+
 !!! note "Trust boundary for `trust_project_tools`"
     Project `.microharness/config.json` **cannot** enable `"trust_project_tools": true` on its own. Project tools, project `mcp_servers`, and project command hooks are only trusted via `--trust-project-tools` or `"trust_project_tools": true` in `~/.microharness/config.json`.
 

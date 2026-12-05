@@ -748,6 +748,242 @@ class TestWave8EndpointRouting(unittest.TestCase):
         self.assertEqual(conn.provider, "custom")
 
 
+class TestProviderScopedConfigModelFallback(unittest.TestCase):
+    """Config default_model / model fallbacks never leak onto a different target provider."""
+
+    @staticmethod
+    def _startup_spec(**overrides: object) -> dict:
+        spec: dict = {
+            "model": None,
+            "provider": None,
+            "endpoint": None,
+            "api_key": None,
+            "headers": None,
+        }
+        spec.update(overrides)
+        return spec
+
+    def test_provider_override_ignores_foreign_config_model_and_alias(self):
+        """Invariant: --provider <other> without --model falls back to target profile default_model."""
+        registry = load_builtin_providers()
+        config = {
+            "provider": "vercel",
+            "model": "hy4-flash",
+            "models": {
+                "hy4-flash": {
+                    "model": "tencent/hy4-flash",
+                    "provider": "vercel",
+                    "max_context_tokens": 131072,
+                    "provider_options": {"gateway": {"only": ["baseten"]}},
+                }
+            },
+        }
+        with patch.dict(
+            os.environ,
+            {"OPENAI_API_KEY": "sk-openai", "AI_GATEWAY_API_KEY": "vck-vercel"},
+            clear=True,
+        ):
+            conn_other = resolve_connection(
+                self._startup_spec(provider="openai"),
+                config=config,
+                registry=registry,
+            )
+            conn_alias_match = resolve_connection(
+                self._startup_spec(provider="vercel-ai-gateway"),
+                config=config,
+                registry=registry,
+            )
+            conn_default = resolve_connection(
+                self._startup_spec(),
+                config=config,
+                registry=registry,
+            )
+            conn_unknown = resolve_connection(
+                self._startup_spec(provider="custom-unknown"),
+                config=config,
+                registry=registry,
+            )
+
+        self.assertEqual(conn_other.provider, "openai")
+        self.assertEqual(conn_other.model, "gpt-4o")
+        self.assertEqual(conn_other.endpoint, "https://api.openai.com/v1")
+        self.assertEqual(conn_other.provider_options, {})
+
+        self.assertEqual(conn_alias_match.provider, "vercel")
+        self.assertEqual(conn_alias_match.model, "tencent/hy4-flash")
+        self.assertEqual(conn_alias_match.endpoint, "https://ai-gateway.vercel.sh/v1")
+        self.assertEqual(conn_alias_match.provider_options, {"gateway": {"only": ["baseten"]}})
+
+        self.assertEqual(conn_default.provider, "vercel")
+        self.assertEqual(conn_default.model, "tencent/hy4-flash")
+        self.assertEqual(conn_default.endpoint, "https://ai-gateway.vercel.sh/v1")
+
+        self.assertEqual(conn_unknown.provider, "custom-unknown")
+        self.assertEqual(conn_unknown.model, LAST_RESORT_MODEL)
+
+    def test_default_model_key_is_provider_scoped(self):
+        """Invariant: config default_model and defaultModel respect provider canonicalization."""
+        registry = load_builtin_providers()
+        for key in ("default_model", "defaultModel"):
+            config = {"provider": "vercel-ai-gateway", key: "tencent/hy4-flash"}
+            with patch.dict(os.environ, {}, clear=True):
+                conn_other = resolve_connection(
+                    {"provider": "openrouter"}, config=config, registry=registry
+                )
+                conn_same = resolve_connection(
+                    {"provider": "vercel"}, config=config, registry=registry
+                )
+            self.assertEqual(conn_other.provider, "openrouter")
+            self.assertEqual(conn_other.model, "anthropic/claude-5.5-sonnet")
+            self.assertEqual(conn_same.provider, "vercel")
+            self.assertEqual(conn_same.model, "tencent/hy4-flash")
+
+    def test_alias_pinned_to_different_provider_is_rejected_even_when_cfg_provider_unset_or_same(
+        self,
+    ):
+        """Invariant: config['model'] naming an alias bound to provider A never applies to provider B."""
+        registry = load_builtin_providers()
+
+        # Case 1: config['provider'] is unset, alias dict pins provider='vercel'
+        cfg_unset = {
+            "model": "hy4-flash",
+            "models": {"hy4-flash": {"model": "tencent/hy4-flash", "provider": "vercel"}},
+        }
+        with patch.dict(os.environ, {}, clear=True):
+            conn_openai = resolve_connection(
+                {"provider": "openai"}, config=cfg_unset, registry=registry
+            )
+            conn_default = resolve_connection(
+                self._startup_spec(), config=cfg_unset, registry=registry
+            )
+        self.assertEqual(conn_openai.provider, "openai")
+        self.assertEqual(conn_openai.model, "gpt-4o")
+        self.assertEqual(conn_default.provider, "vercel")
+        self.assertEqual(conn_default.model, "tencent/hy4-flash")
+
+        # Case 2: config['provider'] matches target, but alias pins a different provider
+        cfg_conflict = {
+            "provider": "openrouter",
+            "model": "hy4-flash",
+            "models": {"hy4-flash": {"model": "tencent/hy4-flash", "provider": "vercel"}},
+        }
+        with patch.dict(os.environ, {}, clear=True):
+            conn_or = resolve_connection(
+                {"provider": "openrouter"}, config=cfg_conflict, registry=registry
+            )
+        self.assertEqual(conn_or.provider, "openrouter")
+        self.assertEqual(conn_or.model, "anthropic/claude-5.5-sonnet")
+
+        # Case 3: alias pins a foreign endpoint (unregistered local port) without provider key
+        cfg_ep_alias = {
+            "model": "desk",
+            "models": {"desk": {"model": "llama-3", "endpoint": "http://localhost:9999/v1"}},
+        }
+        with patch.dict(os.environ, {}, clear=True):
+            conn_ep_openai = resolve_connection(
+                {"provider": "openai"}, config=cfg_ep_alias, registry=registry
+            )
+        self.assertEqual(conn_ep_openai.provider, "openai")
+        self.assertEqual(conn_ep_openai.model, "gpt-4o")
+        self.assertEqual(conn_ep_openai.endpoint, "https://api.openai.com/v1")
+
+        # Case 4: string alias with provider prefix when config['provider'] is unset
+        cfg_str_alias = {
+            "model": "gw",
+            "models": {"gw": "vercel/tencent/hy4-flash"},
+        }
+        with patch.dict(os.environ, {}, clear=True):
+            conn_str_openai = resolve_connection(
+                {"provider": "openai"}, config=cfg_str_alias, registry=registry
+            )
+        self.assertEqual(conn_str_openai.provider, "openai")
+        self.assertEqual(conn_str_openai.model, "gpt-4o")
+
+    def test_unset_cfg_provider_with_unpinned_model_preserves_backwards_compatibility(self):
+        """Invariant: an unpinned config['model'] still applies when config['provider'] is unset."""
+        registry = load_builtin_providers()
+        with patch.dict(os.environ, {}, clear=True):
+            conn = resolve_connection(
+                {"provider": "openai"},
+                config={"model": "gpt-4o-mini"},
+                registry=registry,
+            )
+        self.assertEqual(conn.provider, "openai")
+        self.assertEqual(conn.model, "gpt-4o-mini")
+
+    def test_env_model_name_still_applies_on_provider_override(self):
+        """Invariant: MODEL_NAME env still applies when config['model'] is skipped by --provider."""
+        registry = load_builtin_providers()
+        config = {"provider": "vercel", "model": "tencent/hy4-flash"}
+        with patch.dict(os.environ, {"MODEL_NAME": "gpt-4.1"}, clear=True):
+            conn = resolve_connection({"provider": "openai"}, config=config, registry=registry)
+        self.assertEqual(conn.provider, "openai")
+        self.assertEqual(conn.model, "gpt-4.1")
+
+    def test_cli_startup_model_spec_and_resolve_model_with_provider_override(self):
+        """Invariant: main._startup_model_spec + _resolve_model + context cap respect --provider."""
+        import argparse
+
+        from core.providers import resolve_model_context_tokens
+        from main import _resolve_model, _startup_model_spec
+
+        registry = load_builtin_providers()
+        config = {
+            "provider": "vercel",
+            "model": "hy4-flash",
+            "models": {
+                "hy4-flash": {
+                    "model": "tencent/hy4-flash",
+                    "provider": "vercel",
+                    "max_context_tokens": 131072,
+                }
+            },
+        }
+        args_other = argparse.Namespace(model=None, provider="openai", endpoint=None, api_key=None)
+        args_same = argparse.Namespace(
+            model=None, provider="vercel-ai-gateway", endpoint=None, api_key=None
+        )
+        args_default = argparse.Namespace(model=None, provider=None, endpoint=None, api_key=None)
+        with patch.dict(
+            os.environ,
+            {"OPENAI_API_KEY": "sk-openai", "AI_GATEWAY_API_KEY": "vck-vercel"},
+            clear=True,
+        ):
+            spec_other = _startup_model_spec(args_other, config, registry)
+            self.assertIsNone(spec_other["model"])
+            self.assertEqual(spec_other["provider"], "openai")
+            self.assertEqual(resolve_model_context_tokens(spec_other, config, registry), 128000)
+            model_other = _resolve_model(
+                args_other, config=config, cache_ttl="off", registry=registry
+            )
+            self.assertIsInstance(model_other, HttpChatModel)
+            self.assertEqual(model_other.provider, "openai")
+            self.assertEqual(model_other.model, "gpt-4o")
+            self.assertEqual(model_other.endpoint, "https://api.openai.com/v1/chat/completions")
+
+            spec_same = _startup_model_spec(args_same, config, registry)
+            self.assertEqual(resolve_model_context_tokens(spec_same, config, registry), 131072)
+            model_same = _resolve_model(
+                args_same, config=config, cache_ttl="off", registry=registry
+            )
+            self.assertIsInstance(model_same, HttpChatModel)
+            self.assertEqual(model_same.provider, "vercel")
+            self.assertEqual(model_same.model, "tencent/hy4-flash")
+            self.assertEqual(
+                model_same.endpoint, "https://ai-gateway.vercel.sh/v1/chat/completions"
+            )
+
+            spec_default = _startup_model_spec(args_default, config, registry)
+            self.assertIsNone(spec_default["model"])
+            self.assertEqual(resolve_model_context_tokens(spec_default, config, registry), 131072)
+            model_default = _resolve_model(
+                args_default, config=config, cache_ttl="off", registry=registry
+            )
+            self.assertIsInstance(model_default, HttpChatModel)
+            self.assertEqual(model_default.provider, "vercel")
+            self.assertEqual(model_default.model, "tencent/hy4-flash")
+
+
 class TestBedrockProvider(unittest.TestCase):
     """Bedrock ships as an OpenAI-compatible shim with a regional endpoint and a bearer token."""
 
