@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-05
+
 ### Added
 - **ACP token & context-window usage reporting (`core/acp.py`, `docs/acp.md`, `tests/test_acp.py`):** Emits live `session/update` (`usage_update` with calibrated `used` context tokens and model `size` capacity) on session creation/load, after each prompt step, on cancellation rollback, and on model switches, and includes per-turn `usage` (`inputTokens`, `outputTokens`, `totalTokens`, and `cachedReadTokens` when present, including subagent usage deltas) in `session/prompt` responses.
 - **Complete ACP session, command, diff, terminal, cache, and subagent support (`core/acp.py`, `core/defaults.json`, `docs/acp.md`, `tests/test_acp.py`):** Added `session/list` (`sessionCapabilities.list` with `cwd` filtering and `nextCursor` pagination across active and persisted runs), `available_commands_update` + slash-command/skill dispatch (`/compact`, `/undo`, `/status`, `/new`, `/skill`, `/agent`, and discovered project/global commands and skills), structured `diff` content blocks on `edit_file` / `write_file`, live `terminal` content blocks in `AcpClientEnvironment.execute_bash`, `cache_ttl` (`5m`, `1h`, `off`) session `configOptions`, and `SubagentTool.on_step` progress streaming via `agent_thought_chunk`.
