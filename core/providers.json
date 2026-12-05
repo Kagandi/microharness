@@ -19,6 +19,7 @@
     },
     "reasoning_format": "openrouter",
     "cache_strategy": "anthropic_block",
+    "provider_options_key": "provider",
     "supports_streaming": true,
     "supports_stream_usage": true,
     "supports_vision": true
@@ -33,6 +34,8 @@
     },
     "reasoning_format": "gateway",
     "cache_strategy": "gateway_auto",
+    "session_affinity_header": "x-session-id",
+    "provider_options_key": "providerOptions",
     "supports_streaming": true,
     "supports_stream_usage": true,
     "supports_vision": true
