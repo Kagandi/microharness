@@ -58,7 +58,8 @@ Inside the interactive chat or TUI, `/plugin` (or `/plugins`) supports the same 
 ~/.microharness/plugins/my-plugin/
 ├── plugin.json         # Required manifest (JSON or JSONC with // and # comments)
 ├── defaults.json       # Optional plugin-owned declarative defaults
-├── provider.py         # Optional ToolProvider / PluginContribution factory
+├── providers.json      # Optional plugin-owned provider profiles
+├── provider.py         # Optional ToolProvider / ModelProvider / AuthFlowProvider / PluginContribution factory
 ├── tools/              # Optional *.py tool modules
 ├── skills/             # Optional <name>/SKILL.md or *.md skills
 ├── subagents/          # Optional *.md or <name>/AGENT.md subagents (agents/ also accepted)
@@ -73,6 +74,8 @@ Example `plugin.json`:
   "version": "0.1.0",
   "description": "Custom bundle with provider, skills, hooks, and CLI flags",
   "defaults": "defaults.json",
+  "providers": "providers.json",
+  "provides": ["model", "auth"],
   "provider": "provider.py:create_plugin",
   "activate_on_config_keys": ["my_plugin_enabled"],
   "frontmatter_keys": {
@@ -107,7 +110,9 @@ Example `plugin.json`:
 | :--- | :--- |
 | `name` / `id` | Lowercase plugin identifier (`[a-z0-9][a-z0-9._-]*`) |
 | `defaults` | Inline object or relative path (e.g. `"defaults.json"`) for plugin-owned defaults |
-| `provider` | Module/file factory (`"provider.py:create_plugin"` or `"pkg.mod:fn"`) receiving `PluginContext` and returning a `ToolProvider` or `PluginContribution` |
+| `providers` | Inline object or relative path (e.g. `"providers.json"`) contributing default provider profiles (`built-in -> plugin -> global -> project -> inline`) |
+| `provides` | Optional capability tags (e.g. `["model", "auth"]`; `capabilities` alias accepted). Plugins declaring `providers` or `model`/`auth` tags load during startup model resolution & `microharness auth` commands without importing tool-only plugins |
+| `provider` | Module/file factory (`"provider.py:create_plugin"` or `"pkg.mod:fn"`) receiving `PluginContext` and returning a `ToolProvider`, `ModelProvider`, `AuthFlowProvider`, sequence of providers, or `PluginContribution` |
 | `activate_on_config_keys` | Optional list of config keys; when set, the plugin's Python module stays unimported unless one of those keys is configured |
 | `cli` | Declarative `argparse` options contributed by the plugin (colliding built-in flags are skipped with a warning) |
 | `frontmatter_keys` | Optional `agent.md` frontmatter keys (`"bool"`, `"str"`, `"int"`, `"float"`) recognized by `core/presets.py` |
@@ -178,6 +183,65 @@ class MyProvider:
 ```
 
 Enable standalone `code_mode` via `--code-mode` or `Harness(..., enable_code_mode=True)`.
+
+---
+
+## Contributing `ModelProvider`, `AuthFlowProvider` & Custom Auth Schemes
+
+Plugins can contribute custom LLM backends (e.g. non-ChatCompletions protocols, local SDKs, or subscription endpoints) and structured login flows via `PluginContribution`:
+
+```python
+from core.plugins import PluginContribution
+from core.providers import Connection
+
+
+class MyModelProvider:
+    name = "my-backend"
+
+    def supports(self, connection: Connection) -> bool:
+        return connection.provider == "myprovider"
+
+    def create_model(
+        self,
+        connection: Connection,
+        *,
+        cache_ttl=None,
+        reasoning_effort=None,
+        global_dir=None,
+        config=None,
+    ):
+        token = (connection.auth_record or {}).get("access_token") or connection.api_key
+        return MyCustomModel(model=connection.model, token=token)
+
+    def list_models(self, *, config=None, registry=None, global_dir=None):
+        # Optional ModelCatalogProvider method: dynamically populates /model, TUI autocomplete, ACP, and --list-models
+        return [{"model": "my-model-1", "description": "My Custom Model", "context_window": 128000}]
+
+
+class MyOAuthFlow:
+    provider = "myprovider"
+
+    def login(self, *, global_dir, config=None, profile=None, prompt_fn=None, secret_fn=None):
+        # Perform interactive PKCE / device-code / token exchange and return a typed auth.json record
+        return {
+            "type": "oauth",
+            "access_token": "...",
+            "refresh_token": "...",
+            "message": "Authenticated with myprovider.",
+        }
+
+
+def create_plugin(ctx):
+    return PluginContribution(
+        model_providers=[MyModelProvider()],
+        auth_flows=[MyOAuthFlow()],
+        auth_signers={"my_scheme": my_signer},
+    )
+```
+
+- Set `"provides": ["model", "auth"]` (and optional `"providers": "providers.json"`) in `plugin.json` so `main.py` and `microharness auth login/list` discover them at startup without importing tool-only plugins.
+- Stored non-`api_key` records (e.g. `"type": "oauth"`) are written atomically with `0o600` permissions to `~/.microharness/auth.json` via `save_auth_record()` and exposed on `Connection.auth_record` without revealing tokens in `inspect_provider_auth_statuses()`.
+- Custom `auth_signers` register through `core/auth.py` `register_scheme()` and cannot override built-in Tier 1 schemes (`none`, `bearer`, `header`, `sigv4`). Executable `model_providers`, `auth_flows`, and `auth_signers` in project-local plugins stay gated behind `--trust-project-tools`.
 
 ---
 

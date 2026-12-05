@@ -124,7 +124,17 @@ class MyToolProvider:
 harness = Harness(model=my_model, tool_providers=[MyToolProvider()])
 ```
 
-See [Plugin System](plugins.md) for packaging bundles (`plugin.json`), CLI/TUI management (`microharness plugin ...`, `/plugin`), and isolated `uv`/`stdio` plugin runtimes.
+See [Plugin System](plugins.md) for packaging bundles (`plugin.json`), `ModelProvider` / `AuthFlowProvider` extensions, CLI/TUI management (`microharness plugin ...`, `/plugin`), and isolated `uv`/`stdio` plugin runtimes.
+
+---
+
+## ModelProvider & AuthFlowProvider Protocols (`core/protocols.py`)
+
+Pluggable model backends can also register `ModelProvider` and `AuthFlowProvider` implementations (either via `Harness(..., model_providers=[...], auth_flows=[...])` or a `PluginContribution`):
+
+- **`ModelProvider`**: `name: str`, `supports(connection) -> bool`, `create_model(connection, *, cache_ttl=None, reasoning_effort=None, global_dir=None, config=None) -> Model`. `build_model_from_spec()` checks matching `ModelProvider` instances before falling back to `HttpChatModel` / `MockModel`.
+- **`ModelCatalogProvider`** *(optional companion protocol)*: `list_models(*, config=None, registry=None, global_dir=None) -> Sequence[str | Mapping[str, Any]]`. Dynamically feeds `Harness.get_available_models()`, `/model`, TUI autocomplete, ACP model lists, and `--list-models` alongside `config['models']`.
+- **`AuthFlowProvider`**: `provider: str`, `login(*, global_dir, config=None, profile=None, prompt_fn=None, secret_fn=None) -> Mapping[str, Any]`. Used by `microharness auth login <provider>` and `/login <provider>` to obtain and atomically persist typed records (`"type": "oauth"`, etc.) in `~/.microharness/auth.json`.
 
 ---
 

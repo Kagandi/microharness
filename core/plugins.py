@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from core import __version__ as _CORE_VERSION
+from core.auth import register_scheme
 from core.code_mode import CodeModeHelper
 from core.commands import Command, _load_command
 from core.config import (
@@ -59,7 +60,12 @@ from core.config import (
 from core.defaults import get_default
 from core.environment import Environment, is_read_only_environment
 from core.hooks import HookProtocol, parse_hook_specs
-from core.protocols import CodeModeHelperProvider, ToolProvider
+from core.protocols import (
+    AuthFlowProvider,
+    CodeModeHelperProvider,
+    ModelProvider,
+    ToolProvider,
+)
 from core.sandbox import (
     DEFAULT_SANDBOX_TEARDOWN_TIMEOUT,
     PreparedSandboxCommand,
@@ -336,6 +342,8 @@ class PluginManifest:
     enabled: bool = True
     provider: str | None = None
     defaults: dict[str, Any] = field(default_factory=dict)
+    providers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    provides: tuple[str, ...] = ()
     tools_dir: Path | None = None
     skills_dir: Path | None = None
     subagents_dir: Path | None = None
@@ -384,6 +392,10 @@ class PluginContribution:
     """Capabilities contributed by a loaded plugin."""
 
     tool_providers: Sequence[ToolProvider] = ()
+    model_providers: Sequence[ModelProvider] = ()
+    provider_profiles: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    auth_signers: Mapping[str, Any] = field(default_factory=dict)
+    auth_flows: Sequence[AuthFlowProvider] = ()
     hooks: Sequence[HookProtocol | Mapping[str, Any]] = ()
     skills: Mapping[str, Skill] = field(default_factory=dict)
     subagents: Mapping[str, Subagent] = field(default_factory=dict)
@@ -520,24 +532,63 @@ def resolve_plugin_deferral(
     return defer_all, frozenset(defer_tools)
 
 
-def _load_plugin_defaults(plugin_dir: Path, raw_defaults: Any, plugin_id: str) -> dict[str, Any]:
-    if raw_defaults is None:
-        default_file = plugin_dir / "defaults.json"
+def _load_plugin_json_mapping(
+    plugin_dir: Path,
+    raw_value: Any,
+    plugin_id: str,
+    *,
+    field_name: str,
+    default_filename: str,
+) -> dict[str, Any]:
+    """Loads a plugin JSON/JSONC object from inline manifest data or a relative file path."""
+    if raw_value is None:
+        default_file = plugin_dir / default_filename
         if default_file.is_file():
             return read_jsonc(default_file)
         return {}
-    if isinstance(raw_defaults, Mapping):
-        return dict(raw_defaults)
-    if isinstance(raw_defaults, str) and raw_defaults.strip():
-        target = (plugin_dir / raw_defaults.strip()).resolve()
+    if isinstance(raw_value, Mapping):
+        return dict(raw_value)
+    if isinstance(raw_value, str) and raw_value.strip():
+        target = (plugin_dir / raw_value.strip()).resolve()
         if not target.is_relative_to(plugin_dir):
-            raise ValueError(f"Plugin '{plugin_id}' defaults path escapes plugin directory.")
+            raise ValueError(f"Plugin '{plugin_id}' {field_name} path escapes plugin directory.")
         if not target.is_file():
             raise FileNotFoundError(
-                f"Plugin '{plugin_id}' defaults file not found: '{raw_defaults}'."
+                f"Plugin '{plugin_id}' {field_name} file not found: '{raw_value}'."
             )
         return read_jsonc(target)
-    raise ValueError(f"Plugin '{plugin_id}' 'defaults' must be an object or relative JSON path.")
+    raise ValueError(
+        f"Plugin '{plugin_id}' '{field_name}' must be an object or relative JSON path."
+    )
+
+
+def _load_plugin_defaults(plugin_dir: Path, raw_defaults: Any, plugin_id: str) -> dict[str, Any]:
+    return _load_plugin_json_mapping(
+        plugin_dir,
+        raw_defaults,
+        plugin_id,
+        field_name="defaults",
+        default_filename="defaults.json",
+    )
+
+
+def _load_plugin_providers(
+    plugin_dir: Path, raw_providers: Any, plugin_id: str
+) -> dict[str, dict[str, Any]]:
+    raw_map = _load_plugin_json_mapping(
+        plugin_dir,
+        raw_providers,
+        plugin_id,
+        field_name="providers",
+        default_filename="providers.json",
+    )
+    providers: dict[str, dict[str, Any]] = {}
+    for key, profile in raw_map.items():
+        clean_key = str(key).strip().lower()
+        if not clean_key or not isinstance(profile, Mapping):
+            raise ValueError(f"Plugin '{plugin_id}' invalid providers entry {key!r}.")
+        providers[clean_key] = dict(profile)
+    return providers
 
 
 def load_plugin_manifest(
@@ -580,6 +631,11 @@ def load_plugin_manifest(
     )
 
     defaults = _load_plugin_defaults(resolved, data.get("defaults"), norm_id)
+    providers = _load_plugin_providers(resolved, data.get("providers"), norm_id)
+    raw_provides = data.get("provides", data.get("capabilities"))
+    provides = tuple(
+        item.lower() for item in _coerce_string_list(raw_provides, f"plugins['{norm_id}'].provides")
+    )
 
     tools_dir = _resolve_component_dir(resolved, data.get("tools"), ("tools",))
     skills_dir = _resolve_component_dir(resolved, data.get("skills"), ("skills",))
@@ -659,6 +715,8 @@ def load_plugin_manifest(
         enabled=enabled,
         provider=provider,
         defaults=defaults,
+        providers=providers,
+        provides=provides,
         tools_dir=tools_dir,
         skills_dir=skills_dir,
         subagents_dir=subagents_dir,
@@ -967,7 +1025,12 @@ def _import_object_from_spec(plugin: PluginManifest, spec: str) -> Any:
             if mod_spec is None or mod_spec.loader is None:
                 raise ImportError(f"Cannot load module from '{file_path}'.")
             mod = importlib.util.module_from_spec(mod_spec)
-            mod_spec.loader.exec_module(mod)
+            sys.modules[mod_name] = mod
+            try:
+                mod_spec.loader.exec_module(mod)
+            except BaseException:
+                sys.modules.pop(mod_name, None)
+                raise
     else:
         mod = importlib.import_module(target)
 
@@ -981,10 +1044,31 @@ def _import_object_from_spec(plugin: PluginManifest, spec: str) -> Any:
     )
 
 
+def _classify_provider_items(items: Sequence[Any]) -> PluginContribution:
+    """Partitions direct provider instances into a :class:`PluginContribution`."""
+    tool_providers: list[ToolProvider] = []
+    model_providers: list[ModelProvider] = []
+    auth_flows: list[AuthFlowProvider] = []
+    for item in items:
+        if isinstance(item, ToolProvider):
+            tool_providers.append(item)
+        if isinstance(item, ModelProvider):
+            model_providers.append(item)
+        if isinstance(item, AuthFlowProvider):
+            auth_flows.append(item)
+    return PluginContribution(
+        tool_providers=tool_providers,
+        model_providers=model_providers,
+        auth_flows=auth_flows,
+    )
+
+
 def _invoke_provider_factory(target: Any, ctx: PluginContext) -> PluginContribution:
     """Normalizes a plugin factory/class/instance into a :class:`PluginContribution`."""
-    if isinstance(target, ToolProvider):
-        return PluginContribution(tool_providers=[target])
+    if not inspect.isclass(target) and isinstance(
+        target, (ToolProvider, ModelProvider, AuthFlowProvider)
+    ):
+        return _classify_provider_items([target])
 
     if callable(target):
         sig = inspect.signature(target)
@@ -1004,11 +1088,10 @@ def _invoke_provider_factory(target: Any, ctx: PluginContext) -> PluginContribut
 
     if isinstance(res, PluginContribution):
         return res
-    if isinstance(res, ToolProvider):
-        return PluginContribution(tool_providers=[res])
+    if isinstance(res, (ToolProvider, ModelProvider, AuthFlowProvider)):
+        return _classify_provider_items([res])
     if isinstance(res, Sequence) and not isinstance(res, (str, bytes)):
-        providers = [p for p in res if isinstance(p, ToolProvider)]
-        return PluginContribution(tool_providers=providers)
+        return _classify_provider_items(res)
     if res is None:
         return PluginContribution()
     raise TypeError(
@@ -1521,6 +1604,7 @@ def load_plugin_contribution(
         trust_project_tools=ctx.trust_project_tools,
         enable_entrypoint_plugins=True,  # entrypoint discovery itself is gated by enable_entrypoint_plugins
     )
+    provider_profiles = {k: dict(v) for k, v in plugin.providers.items()}
     base = load_plugin_declarative_components(
         plugin,
         workspace_dir=ctx.workspace_dir,
@@ -1529,10 +1613,9 @@ def load_plugin_contribution(
         env=env,
         warn_untrusted=False,
     )
-
-    if not trusted and plugin.has_executable_surface:
+    if not trusted and (plugin.has_executable_surface or plugin.providers):
         print(
-            f"⚠️ Warning: Skipping untrusted {plugin.scope} plugin '{plugin.id}' executable components "
+            f"⚠️ Warning: Skipping untrusted {plugin.scope} plugin '{plugin.id}' executable/provider components "
             f"in '{plugin.path}'. Pass --trust-project-tools to enable.",
             file=sys.stderr,
         )
@@ -1542,6 +1625,7 @@ def load_plugin_contribution(
     mcp_servers: dict[str, dict[str, Any]] = {k: dict(v) for k, v in plugin.mcp_servers.items()}
 
     contrib = PluginContribution(
+        provider_profiles=provider_profiles,
         hooks=hooks,
         skills=base.skills,
         subagents=base.subagents,
@@ -1602,8 +1686,16 @@ def _merge_contributions(base: PluginContribution, extra: PluginContribution) ->
                 if isinstance(h, CodeModeHelper):
                     helpers.append(h)
 
+    merged_profiles = {k: dict(v) for k, v in base.provider_profiles.items()}
+    for k, v in extra.provider_profiles.items():
+        merged_profiles[k] = {**merged_profiles.get(k, {}), **dict(v)}
+
     return PluginContribution(
         tool_providers=[*base.tool_providers, *extra.tool_providers],
+        model_providers=[*base.model_providers, *extra.model_providers],
+        provider_profiles=merged_profiles,
+        auth_signers={**base.auth_signers, **extra.auth_signers},
+        auth_flows=[*base.auth_flows, *extra.auth_flows],
         hooks=[*base.hooks, *extra.hooks],
         skills={**base.skills, **extra.skills},
         subagents={**base.subagents, **extra.subagents},
@@ -1612,6 +1704,150 @@ def _merge_contributions(base: PluginContribution, extra: PluginContribution) ->
         mcp_servers={**base.mcp_servers, **extra.mcp_servers},
         code_mode_helpers=helpers,
         request_code_mode=base.request_code_mode or extra.request_code_mode,
+    )
+
+
+def register_plugin_auth_signers(
+    signers: Mapping[str, Any],
+    *,
+    plugin_id: str = "",
+) -> dict[str, Any]:
+    """Registers custom auth signers contributed by a plugin, skipping collisions safely."""
+    from core.auth import get_signer
+
+    registered: dict[str, Any] = {}
+    label = f" from plugin '{plugin_id}'" if plugin_id else ""
+    for scheme_name, signer in signers.items():
+        clean_name = str(scheme_name or "").strip().lower()
+        if not clean_name:
+            continue
+        try:
+            existing = get_signer(clean_name)
+        except KeyError:
+            existing = None
+        if existing is not None:
+            if existing is not signer:
+                print(
+                    f"Warning: Skipping auth scheme '{clean_name}'{label}: scheme {clean_name!r} already registered",
+                    file=sys.stderr,
+                )
+            continue
+        try:
+            register_scheme(clean_name, signer)
+            registered[clean_name] = signer
+        except Exception as exc:
+            print(
+                f"Warning: Skipping auth scheme '{clean_name}'{label}: {exc}",
+                file=sys.stderr,
+            )
+    return registered
+
+
+_MODEL_CAPABILITY_TAGS = frozenset({"model", "models", "model_provider", "auth"})
+
+
+def load_model_plugins(
+    layers: ConfigLayers,
+    *,
+    workspace_dir: Path | None = None,
+    global_dir: Path | None = None,
+    preset: AgentPreset | None = None,
+    trust_project_tools: bool = False,
+    enable_plugins: bool = True,
+    enable_entrypoint_plugins: bool = False,
+    plugin_options: Mapping[str, Any] | None = None,
+    explicit_plugins: Mapping[str, Mapping[str, Any]] | None = None,
+    disabled_plugins: Sequence[str] = (),
+) -> PluginContribution:
+    """Discovers and loads model/auth capabilities from enabled, trusted plugins.
+
+    Only plugins declaring ``providers`` (e.g. ``providers.json``) or ``provides``
+    containing model/auth capability tags are imported here, keeping startup fast
+    when only tool plugins are installed.
+    """
+    if not enable_plugins:
+        return PluginContribution()
+
+    resolved_global = Path(global_dir) if global_dir is not None else get_default_global_dir()
+    inherit_global = preset.inherit_global if preset is not None else True
+    inherit_project = preset.inherit_project if preset is not None else True
+    global_state = load_plugin_state(resolved_global) if inherit_global else {"plugins": {}}
+    project_state = (
+        load_plugin_state(workspace_dir / ".microharness")
+        if (inherit_project and workspace_dir is not None)
+        else {"plugins": {}}
+    )
+    discovered = discover_plugins(
+        workspace=workspace_dir,
+        global_dir=resolved_global,
+        preset=preset,
+        enable_entrypoint_plugins=enable_entrypoint_plugins,
+        inherit_global=inherit_global,
+        inherit_project=inherit_project,
+    )
+
+    merged = PluginContribution()
+    base_opts = dict(plugin_options or {})
+    explicit_map = dict(explicit_plugins or {})
+
+    for pid, item in discovered.items():
+        manifest = item.manifest
+        if not resolve_plugin_enabled(
+            manifest,
+            layers,
+            global_state=global_state,
+            project_state=project_state,
+            explicit_disabled=disabled_plugins,
+            explicit_plugins=explicit_map,
+        ):
+            continue
+        has_model_tag = any(tag in _MODEL_CAPABILITY_TAGS for tag in manifest.provides)
+        if not has_model_tag and not manifest.providers:
+            continue
+        if manifest.activate_on_config_keys and not should_activate_plugin(
+            manifest,
+            layers,
+            base_opts,
+        ):
+            continue
+
+        item_explicit = dict(base_opts)
+        if pid in explicit_map and isinstance(explicit_map[pid], Mapping):
+            item_explicit.update(explicit_map[pid])
+        ctx = PluginContext(
+            plugin=manifest,
+            layers=layers,
+            explicit_config=item_explicit,
+            trust_project_tools=trust_project_tools,
+            allow_network_tools=True,
+            sandboxed=False,
+            docker=False,
+            preset=preset,
+            global_dir=resolved_global,
+            workspace_dir=workspace_dir,
+        )
+        contrib = load_plugin_contribution(manifest, ctx)
+        if contrib.auth_signers:
+            register_plugin_auth_signers(contrib.auth_signers, plugin_id=pid)
+        merged = _merge_contributions(merged, contrib)
+
+    # Higher-precedence plugins appear later in discovery order, so reverse
+    # provider/flow priority so overrides match first while profiles stay
+    # merged lowest -> highest.
+    return PluginContribution(
+        tool_providers=merged.tool_providers,
+        model_providers=list(reversed(merged.model_providers)),
+        provider_profiles=merged.provider_profiles,
+        auth_signers=merged.auth_signers,
+        auth_flows=list(reversed(merged.auth_flows)),
+        hooks=merged.hooks,
+        skills=merged.skills,
+        subagents=merged.subagents,
+        commands=merged.commands,
+        tools=merged.tools,
+        mcp_servers=merged.mcp_servers,
+        code_mode_helpers=merged.code_mode_helpers,
+        request_code_mode=merged.request_code_mode,
     )
 
 

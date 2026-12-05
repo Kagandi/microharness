@@ -1001,7 +1001,7 @@ class CommandRouter:
     def _cmd_model(self, arg: str) -> str:
         if not arg:
             harness = self.ctx.harness
-            self.ctx.ui.info("🤖 Available Models (from config):")
+            self.ctx.ui.info("🤖 Available Models:")
             for line in render_model_lines(
                 harness.get_available_models(), harness.active_model_name()
             ):
@@ -1160,24 +1160,32 @@ class CommandRouter:
 
     def _refresh_tui_providers(self) -> None:
         state = getattr(self.ctx.ui, "state", None)
-        setter = getattr(state, "set_available_providers", None) if state is not None else None
+        if state is None:
+            return
+        setter = getattr(state, "set_available_providers", None)
         if callable(setter):
             setter(self.ctx.harness.get_auth_statuses())
+        model_setter = getattr(state, "set_available_models", None)
+        if callable(model_setter):
+            model_setter(self.ctx.harness.get_available_models())
 
-    def _prompt_api_key(self, canonical: str) -> tuple[bool, str | None]:
+    def _prompt_api_key(
+        self, canonical: str, *, prompt: str | None = None
+    ) -> tuple[bool, str | None]:
         """Obtains an API key from UI secret prompt or getpass.
 
         Returns ``(handled, api_key)`` where ``handled=False`` means no
         interactive prompt mechanism was available.
         """
+        prompt_text = prompt or f"API key for {canonical} (Enter to save, Esc to cancel): "
         prompt_fn = getattr(self.ctx.ui, "prompt_secret", None)
         supports_prompt = getattr(self.ctx.ui, "supports_secret_prompt", True)
         if callable(prompt_fn) and supports_prompt:
-            secret = prompt_fn(f"API key for {canonical} (Enter to save, Esc to cancel): ")
+            secret = prompt_fn(prompt_text)
             return True, secret
         if sys.stdin.isatty():
             try:
-                return True, getpass.getpass(f"API key for {canonical}: ")
+                return True, getpass.getpass(prompt or f"API key for {canonical}: ")
             except (EOFError, KeyboardInterrupt):
                 return True, None
         return False, None
@@ -1194,7 +1202,7 @@ class CommandRouter:
             self.ctx.ui.refresh()
             return SKIP
 
-        from core.providers import PROVIDER_ALIASES
+        from core.providers import PROVIDER_ALIASES, resolve_auth_flow
 
         clean_arg = arg.strip()
         lowered_arg = clean_arg.lower()
@@ -1223,8 +1231,47 @@ class CommandRouter:
             self.ctx.ui.refresh()
             return SKIP
 
+        auth_flows = getattr(harness, "auth_flows", None)
         if inline_key is not None:
             api_key: str | None = inline_key
+        elif (
+            isinstance(auth_flows, (list, tuple))
+            and resolve_auth_flow(canonical, auth_flows) is not None
+        ):
+
+            def _prompt_secret(prompt_text: str) -> str:
+                handled_p, val = self._prompt_api_key(canonical, prompt=prompt_text)
+                if not handled_p:
+                    raise RuntimeError(prompt_text)
+                if val is None:
+                    raise KeyboardInterrupt
+                return val
+
+            def _prompt_plain(prompt_text: str) -> str:
+                ui_prompt = getattr(self.ctx.ui, "prompt_text", None) or getattr(
+                    self.ctx.ui, "prompt_secret", None
+                )
+                if callable(ui_prompt) and getattr(self.ctx.ui, "supports_secret_prompt", True):
+                    val = ui_prompt(prompt_text)
+                    if val is None:
+                        raise KeyboardInterrupt
+                    return val
+                if sys.stdin.isatty():
+                    return input(prompt_text)
+                raise RuntimeError(prompt_text)
+
+            saved, message = harness.login_provider_flow(
+                canonical,
+                prompt_fn=_prompt_plain,
+                secret_fn=_prompt_secret,
+            )
+            if saved:
+                self.ctx.ui.success(message)
+                self._refresh_tui_providers()
+            else:
+                self.ctx.ui.error(message)
+            self.ctx.ui.refresh()
+            return SKIP
         else:
             handled, api_key = self._prompt_api_key(canonical)
             if not handled:

@@ -12,13 +12,16 @@ import main as cli_main
 from core.auth_store import (
     AUTH_FILENAME,
     AUTH_TYPE_API_KEY,
+    AUTH_TYPE_OAUTH,
     canonicalize_provider,
     get_auth_credential,
+    get_auth_record,
     get_auth_store_path,
     load_auth_store,
     mask_secret,
     remove_auth_credential,
     save_auth_credential,
+    save_auth_record,
 )
 from core.providers import PROVIDER_ALIASES
 
@@ -375,6 +378,48 @@ class TestCliAuthCommands(unittest.TestCase):
             msg = stderr.getvalue()
             self.assertIn("microharness auth login [provider]", msg)
             self.assertIn("/login", msg)
+
+    def test_save_and_get_oauth_record_isolated_from_api_key_lookup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            global_dir = Path(tmp)
+            record = {
+                "type": AUTH_TYPE_OAUTH,
+                "access_token": "tok-access-secret-123",
+                "refresh_token": "tok-refresh-secret-456",
+                "expires_at": 1800000000,
+                "account_id": "acct_01",
+            }
+            dest = save_auth_record(
+                global_dir, "vercel-ai-gateway", record, aliases=PROVIDER_ALIASES
+            )
+            self.assertEqual(dest, global_dir / AUTH_FILENAME)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o600)
+
+            loaded = get_auth_record(global_dir, "vercel", aliases=PROVIDER_ALIASES)
+            self.assertEqual(loaded, record)
+            # Mutating returned copy must not mutate store
+            assert loaded is not None
+            loaded["access_token"] = "mutated"
+            self.assertEqual(
+                get_auth_record(global_dir, "vercel", aliases=PROVIDER_ALIASES)["access_token"],
+                "tok-access-secret-123",
+            )
+            # API-key-only getter ignores non-api_key records
+            self.assertIsNone(get_auth_credential(global_dir, "vercel", aliases=PROVIDER_ALIASES))
+
+    def test_save_auth_record_rejects_invalid_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                save_auth_record(None, "codex", {"type": "oauth", "access_token": "x"})
+            with self.assertRaises(ValueError):
+                save_auth_record(tmp, "  ", {"type": "oauth", "access_token": "x"})
+            with self.assertRaises(ValueError):
+                save_auth_record(tmp, "codex", {})
+            with self.assertRaises(ValueError):
+                save_auth_record(tmp, "codex", {"access_token": "missing-type"})
+            with self.assertRaises(ValueError):
+                save_auth_record(tmp, "codex", {"type": "   ", "access_token": "blank-type"})
 
 
 if __name__ == "__main__":

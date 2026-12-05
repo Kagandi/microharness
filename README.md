@@ -111,7 +111,7 @@ uv run microharness auth list
 uv run microharness auth logout openrouter
 ```
 
-Pass `--global-dir <dir>` (or `-d <project-dir>`) to any `microharness auth` subcommand to target a custom configuration directory. Credentials are stored per canonical provider name (for example `openrouter`, `google-ai-studio`, `vercel`, `openai`, `anthropic`) and resolve in this order: explicit CLI/model-spec key $\to$ provider environment variables (`env_keys`) $\to$ `~/.microharness/auth.json` $\to$ `providers.json` `api_key` (literal or `env:VAR`) $\to$ fallback environment variables $\to$ top-level `config.json` `"api_key"`.
+Pass `--global-dir <dir>` (or `-d <project-dir>`) to any `microharness auth` subcommand to target a custom configuration directory. Credentials are stored per canonical provider name (for example `openrouter`, `google-ai-studio`, `vercel`, `openai`, `anthropic`, or plugin-defined providers contributing `ModelProvider` / `AuthFlowProvider` flows) and resolve in this order: explicit CLI/model-spec key $\to$ provider environment variables (`env_keys`) $\to$ `~/.microharness/auth.json` (supporting API keys and plugin OAuth records) $\to$ `providers.json` `api_key` (literal or `env:VAR`) $\to$ fallback environment variables $\to$ top-level `config.json` `"api_key"`.
 
 #### Amazon Bedrock
 `bedrock` is a built-in provider that targets Bedrock's official OpenAI-compatible endpoint.

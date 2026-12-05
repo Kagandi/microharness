@@ -8,6 +8,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from core.auth import load_auth_plugins
+from core.auth_store import canonicalize_provider
 from core.checkpoints import CheckpointManager, UndoResult
 from core.commands import (
     Command,
@@ -56,9 +58,11 @@ from core.plugins import (
     PluginContribution,
     collect_code_mode_helpers,
     discover_plugins,
+    load_model_plugins,
     load_plugin_contribution,
     load_plugin_declarative_components,
     load_plugin_state,
+    register_plugin_auth_signers,
     resolve_plugin_deferral,
     resolve_plugin_enabled,
     should_activate_plugin,
@@ -73,16 +77,26 @@ from core.presets import (
     resolve_preset,
 )
 from core.prompts import DEFAULT_SYSTEM_PROMPT, build_system_prompt, load_agents_instructions
-from core.protocols import StreamCallback, StreamingModel, ToolProvider
+from core.protocols import (
+    AuthFlowProvider,
+    ModelProvider,
+    StreamCallback,
+    StreamingModel,
+    ToolProvider,
+)
 from core.providers import (
+    PROVIDER_ALIASES,
     ModelRequest,
     build_model_from_spec,
     get_available_models_from_config,
     inspect_provider_auth_statuses,
     login_provider_credential,
+    login_provider_with_flow,
     logout_provider_credential,
     resolve_api_key,
+    resolve_auth_flow,
     resolve_auth_provider,
+    resolve_connection,
     resolve_model_context_tokens,
     resolve_model_spec,
     resolve_provider,
@@ -203,6 +217,9 @@ class Harness:
         permission_mode: str | None = None,
         checkpoints: bool | None = None,
         tool_providers: Sequence[ToolProvider] | None = None,
+        model_providers: Sequence[ModelProvider] | None = None,
+        auth_flows: Sequence[AuthFlowProvider] | None = None,
+        plugin_provider_profiles: Mapping[str, Mapping[str, Any]] | None = None,
         enable_plugins: bool | None = None,
         enable_entrypoint_plugins: bool | None = None,
         enable_code_mode: bool | None = None,
@@ -384,10 +401,39 @@ class Harness:
 
         from core.model import load_provider_registry
 
+        self.model_providers: list[ModelProvider] = list(model_providers or [])
+        self.auth_flows: list[AuthFlowProvider] = list(auth_flows or [])
+        self.plugin_provider_profiles: dict[str, dict[str, Any]] = (
+            {str(k).strip().lower(): dict(v) for k, v in plugin_provider_profiles.items()}
+            if plugin_provider_profiles is not None
+            else {}
+        )
+        if self.enable_plugins and plugin_provider_profiles is None:
+            load_auth_plugins(self.global_dir / "auth")
+            config_ws = (
+                self._config_workspace(self.explicit_workspace_dir)
+                if self.explicit_workspace_dir
+                else None
+            )
+            model_contrib = load_model_plugins(
+                self.layers,
+                workspace_dir=config_ws,
+                global_dir=self.global_dir,
+                preset=self.preset,
+                trust_project_tools=self.trust_project_tools,
+                enable_plugins=self.enable_plugins,
+                enable_entrypoint_plugins=self.enable_entrypoint_plugins,
+                plugin_options=self.plugin_options,
+                explicit_plugins=self.plugin_configs,
+                disabled_plugins=self.disabled_plugins,
+            )
+            self._merge_model_plugin_contrib(model_contrib)
+
         self.provider_registry = load_provider_registry(
             global_dir=self.global_dir,
             project_dir=self.explicit_workspace_dir,
             inline_providers=self.merged_config.get("providers"),
+            plugin_providers=self.plugin_provider_profiles,
         )
         self.active_loop: AgentLoop | None = None
         self.active_env: Environment | None = None
@@ -488,8 +534,13 @@ class Harness:
         return self.checkpoint_manager.undo(memory=memory)
 
     def get_available_models(self) -> list[dict[str, Any]]:
-        """Returns configured and available models for dynamic /model switching."""
-        return get_available_models_from_config(self.merged_config, self.provider_registry)
+        """Returns configured, discovered, and plugin-catalog models for dynamic /model switching."""
+        return get_available_models_from_config(
+            self.merged_config,
+            self.provider_registry,
+            model_providers=self.model_providers,
+            global_dir=self.global_dir,
+        )
 
     def active_model_name(self) -> str:
         """Display name for the model in use, empty when it does not report one."""
@@ -536,7 +587,24 @@ class Harness:
             )
 
         ok, canonical, error = self.resolve_model_spec(clean)
-        return (True, canonical, "") if ok else (False, None, error)
+        if ok:
+            return (True, canonical, "")
+        if self.model_providers:
+            try:
+                conn = resolve_connection(
+                    clean,
+                    config=self.merged_config,
+                    registry=self.provider_registry,
+                    global_dir=self.global_dir,
+                )
+                if any(
+                    isinstance(mp, ModelProvider) and mp.supports(conn)
+                    for mp in self.model_providers
+                ):
+                    return (True, clean, "")
+            except Exception:
+                pass
+        return (False, None, error)
 
     def _resolve_model_context_cap(
         self,
@@ -597,6 +665,7 @@ class Harness:
                 cache_ttl=self.cache_ttl,
                 reasoning_effort=self.reasoning_effort,
                 global_dir=self.global_dir,
+                model_providers=self.model_providers,
             )
         except Exception as exc:
             return False, f"Failed to switch model to '{spec}': {exc}", self.model
@@ -641,10 +710,44 @@ class Harness:
                 cache_ttl=self.cache_ttl,
                 reasoning_effort=effective_effort,
                 global_dir=self.global_dir,
+                model_providers=self.model_providers,
             )
         except Exception as exc:
             return False, f"Failed to build subagent model '{spec}': {exc}", self.model
         return True, "", new_model
+
+    def _merge_model_plugin_contrib(self, contrib: PluginContribution) -> None:
+        """Merges plugin-contributed model providers, profiles, signers, and auth flows."""
+        if contrib.auth_signers:
+            register_plugin_auth_signers(contrib.auth_signers)
+        for prov_key, profile in contrib.provider_profiles.items():
+            norm_key = str(prov_key).strip().lower()
+            if norm_key:
+                self.plugin_provider_profiles[norm_key] = {
+                    **self.plugin_provider_profiles.get(norm_key, {}),
+                    **dict(profile),
+                }
+        seen_models = {getattr(p, "name", "") or f"id:{id(p)}" for p in self.model_providers}
+        for mp in contrib.model_providers:
+            mkey = getattr(mp, "name", "") or f"id:{id(mp)}"
+            if mkey in seen_models:
+                continue
+            seen_models.add(mkey)
+            self.model_providers.append(mp)
+        seen_flows = {
+            canonicalize_provider(getattr(f, "provider", None), aliases=PROVIDER_ALIASES)
+            or f"id:{id(f)}"
+            for f in self.auth_flows
+        }
+        for af in contrib.auth_flows:
+            fkey = (
+                canonicalize_provider(getattr(af, "provider", None), aliases=PROVIDER_ALIASES)
+                or f"id:{id(af)}"
+            )
+            if fkey in seen_flows:
+                continue
+            seen_flows.add(fkey)
+            self.auth_flows.append(af)
 
     def get_auth_statuses(self) -> list[dict[str, Any]]:
         """Returns per-provider credential statuses without exposing full secrets."""
@@ -652,7 +755,36 @@ class Harness:
             self.provider_registry,
             self.merged_config,
             self.global_dir,
+            auth_flows=self.auth_flows,
         )
+
+    def get_auth_flow(self, provider: str) -> AuthFlowProvider | None:
+        """Returns a plugin :class:`AuthFlowProvider` registered for ``provider``, if any."""
+        return resolve_auth_flow(provider, self.auth_flows)
+
+    def login_provider_flow(
+        self,
+        provider: str,
+        *,
+        prompt_fn: Callable[[str], str] | None = None,
+        secret_fn: Callable[[str], str] | None = None,
+    ) -> tuple[bool, str]:
+        """Runs a registered :class:`AuthFlowProvider` for ``provider`` and stores credentials."""
+        flow = self.get_auth_flow(provider)
+        if flow is None:
+            return False, f"No interactive auth plugin registered for '{provider}'."
+        ok, canonical, message = login_provider_with_flow(
+            provider,
+            flow,
+            registry=self.provider_registry,
+            config=self.merged_config,
+            global_dir=self.global_dir,
+            prompt_fn=prompt_fn,
+            secret_fn=secret_fn,
+        )
+        if ok:
+            self._refresh_active_model_api_key(canonical)
+        return ok, message
 
     def resolve_auth_provider(self, spec: str) -> tuple[bool, str, str]:
         """Resolves a provider name, alias, or 1-based index into a canonical provider."""
@@ -661,14 +793,37 @@ class Harness:
             self.provider_registry,
             self.merged_config,
             self.global_dir,
+            auth_flows=self.auth_flows,
         )
 
     def _refresh_active_model_api_key(self, canonical: str) -> None:
-        """Syncs the active model's in-memory bearer key with current credentials."""
+        """Syncs the active model's in-memory credentials after login/logout."""
         active_provider, _ = resolve_provider(
             self.provider_registry, getattr(self.model, "provider", None)
         )
-        if active_provider != canonical or getattr(self.model, "auth_scheme", "bearer") != "bearer":
+        if active_provider != canonical:
+            return
+        active_scheme = getattr(self.model, "auth_scheme", "bearer") or "bearer"
+        active_name = self.active_model_name()
+        if active_name and (active_scheme != "bearer" or self.model_providers):
+            try:
+                spec_str = active_name if "/" in active_name else f"{canonical}/{active_name}"
+                rebuilt = build_model_from_spec(
+                    spec=spec_str,
+                    config=self.merged_config,
+                    registry=self.provider_registry,
+                    cache_ttl=self.cache_ttl,
+                    reasoning_effort=self.reasoning_effort,
+                    global_dir=self.global_dir,
+                    model_providers=self.model_providers,
+                )
+                self.model = rebuilt
+                if self.active_loop is not None:
+                    self.active_loop.model = rebuilt
+                return
+            except Exception:
+                pass
+        if active_scheme != "bearer":
             return
         profile = self.provider_registry.get(canonical, {})
         effective = resolve_api_key(
@@ -1049,6 +1204,22 @@ class Harness:
                 extra_helpers.append(helper)
             for srv_name, srv_spec in contrib.mcp_servers.items():
                 plugin_mcp_servers[srv_name] = dict(srv_spec)
+            if (
+                contrib.model_providers
+                or contrib.provider_profiles
+                or contrib.auth_signers
+                or contrib.auth_flows
+            ):
+                self._merge_model_plugin_contrib(contrib)
+                if contrib.provider_profiles:
+                    from core.model import load_provider_registry
+
+                    self.provider_registry = load_provider_registry(
+                        global_dir=self.global_dir,
+                        project_dir=self.explicit_workspace_dir,
+                        inline_providers=self.merged_config.get("providers"),
+                        plugin_providers=self.plugin_provider_profiles,
+                    )
             defer_spec = resolve_plugin_deferral(
                 item.manifest,
                 self.layers,
@@ -1063,7 +1234,7 @@ class Harness:
                 self._provider_deferrals[id(prov)] = defer_spec
                 providers.append(prov)
 
-        # Pass 1: unconditional plugins (may contribute mcp_servers or ToolProviders)
+        # Pass 1: unconditional plugins (may contribute mcp_servers or providers)
         for item in enabled_plugins.values():
             if item.manifest.activate_on_config_keys:
                 deferred_plugins.append(item)
@@ -1073,6 +1244,7 @@ class Harness:
                 or item.manifest.entrypoint_object
                 or item.manifest.runtime
                 or item.manifest.mcp_servers
+                or item.manifest.providers
             ):
                 continue
             ctx = self._plugin_context(
