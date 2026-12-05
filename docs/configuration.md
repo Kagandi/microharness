@@ -191,6 +191,10 @@ For full multi-component extensions (`provider.py`, `tools/`, `skills/`, `subage
 
 ---
 
-## 7. Pluggable Request Auth Schemes (`~/.microharness/auth/`)
+## 7. Pluggable Request Auth Schemes & Structured Credentials (`~/.microharness/auth/`)
 
-Built-in request-signing schemes in `core/auth.py` are `none`, `bearer`, `header`, and `sigv4`. Additional single-file `RequestSigner` plugins can be placed in `~/.microharness/auth/<scheme>.py` (global directory only, never project-local) and referenced from `providers.json` under `"auth": {"scheme": "<scheme>"}`.
+Built-in request-signing schemes in `core/auth.py` are `none`, `bearer`, `header`, and `sigv4`. Additional single-file `RequestSigner` plugins can be placed in `~/.microharness/auth/<scheme>.py` (global directory only, never project-local, loaded automatically at CLI/`Harness` startup) or exported via `PluginContribution.auth_signers`, and referenced from `providers.json` under `"auth": {"scheme": "<scheme>"}`.
+
+Provider registry precedence merges profiles in order: `core/providers.json` (built-in) $\to$ plugin `providers` / `PluginContribution.provider_profiles` $\to$ `~/.microharness/providers.json` $\to$ `.microharness/providers.json` $\to$ inline `config.json` `"providers"`.
+
+`~/.microharness/auth.json` stores atomic `0o600` per-provider records keyed by `"type"` (`"api_key"` or structured records such as `"oauth"` saved via `save_auth_record()` or plugin `AuthFlowProvider` login flows), and `inspect_provider_auth_statuses()` masks secrets across all record types.

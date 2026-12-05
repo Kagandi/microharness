@@ -17,6 +17,7 @@ from typing import Any
 
 AUTH_FILENAME = "auth.json"
 AUTH_TYPE_API_KEY = "api_key"
+AUTH_TYPE_OAUTH = "oauth"
 
 
 def get_auth_store_path(global_dir: Path | str | None) -> Path | None:
@@ -101,6 +102,21 @@ def load_auth_store(
     return store
 
 
+def get_auth_record(
+    global_dir: Path | str | None,
+    provider: str | None,
+    *,
+    aliases: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Returns a copy of the stored credential record dict for ``provider``, or ``None``."""
+    canonical = canonicalize_provider(provider, aliases)
+    if not canonical:
+        return None
+    store = load_auth_store(global_dir, aliases=aliases)
+    entry = store.get(canonical)
+    return dict(entry) if isinstance(entry, dict) else None
+
+
 def get_auth_credential(
     global_dir: Path | str | None,
     provider: str | None,
@@ -108,12 +124,8 @@ def get_auth_credential(
     aliases: Mapping[str, str] | None = None,
 ) -> str | None:
     """Returns the stored API key for ``provider`` (canonicalized), or ``None``."""
-    canonical = canonicalize_provider(provider, aliases)
-    if not canonical:
-        return None
-    store = load_auth_store(global_dir, aliases=aliases)
-    entry = store.get(canonical)
-    if not isinstance(entry, dict):
+    entry = get_auth_record(global_dir, provider, aliases=aliases)
+    if not entry:
         return None
     entry_type = entry.get("type", AUTH_TYPE_API_KEY)
     if entry_type != AUTH_TYPE_API_KEY:
@@ -153,6 +165,33 @@ def _write_auth_store(dest: Path, data: dict[str, Any]) -> Path:
     return dest
 
 
+def save_auth_record(
+    global_dir: Path | str | None,
+    provider: str,
+    record: Mapping[str, Any],
+    *,
+    aliases: Mapping[str, str] | None = None,
+) -> Path:
+    """Atomically stores a structured credential record for ``provider`` in ``auth.json``."""
+    dest = get_auth_store_path(global_dir)
+    if dest is None:
+        raise ValueError("global_dir is required to save credentials.")
+    canonical = canonicalize_provider(provider, aliases)
+    if not canonical:
+        raise ValueError("Provider name cannot be empty.")
+    if not isinstance(record, Mapping) or not record:
+        raise ValueError("Credential record must be a non-empty mapping.")
+    raw_type = record.get("type")
+    if not isinstance(raw_type, str) or not raw_type.strip():
+        raise ValueError("Credential record requires a non-empty string 'type'.")
+
+    payload = dict(record)
+    payload["type"] = raw_type.strip()
+    store = load_auth_store(global_dir, aliases=aliases)
+    store[canonical] = payload
+    return _write_auth_store(dest, store)
+
+
 def save_auth_credential(
     global_dir: Path | str | None,
     provider: str,
@@ -161,21 +200,14 @@ def save_auth_credential(
     aliases: Mapping[str, str] | None = None,
 ) -> Path:
     """Saves or updates an API key for ``provider`` in ``<global_dir>/auth.json``."""
-    dest = get_auth_store_path(global_dir)
-    if dest is None:
-        raise ValueError("global_dir is required to save credentials.")
-    canonical = canonicalize_provider(provider, aliases)
-    if not canonical:
-        raise ValueError("Provider name cannot be empty.")
     if not isinstance(api_key, str) or not api_key.strip():
         raise ValueError("API key cannot be empty.")
-
-    store = load_auth_store(global_dir, aliases=aliases)
-    store[canonical] = {
-        "type": AUTH_TYPE_API_KEY,
-        "key": api_key.strip(),
-    }
-    return _write_auth_store(dest, store)
+    return save_auth_record(
+        global_dir,
+        provider,
+        {"type": AUTH_TYPE_API_KEY, "key": api_key.strip()},
+        aliases=aliases,
+    )
 
 
 def remove_auth_credential(

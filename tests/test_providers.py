@@ -5,8 +5,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from core.auth_store import save_auth_credential
+from core.auth_store import save_auth_credential, save_auth_record
 from core.model import HttpChatModel, MockModel
+from core.protocols import AuthFlowProvider, ModelProvider
 from core.providers import (
     FALLBACK_ENV_KEYS,
     LAST_RESORT_MODEL,
@@ -19,8 +20,10 @@ from core.providers import (
     inspect_provider_auth_statuses,
     load_builtin_providers,
     load_provider_registry,
+    login_provider_with_flow,
     parse_model_spec,
     resolve_api_key,
+    resolve_auth_flow,
     resolve_connection,
     resolve_model_spec,
     resolve_provider,
@@ -1724,6 +1727,246 @@ class TestGlobalAuthStorePrecedenceAndInspection(unittest.TestCase):
         self.assertNotIn("sk-o", serialized)
         self.assertNotIn("3456", serialized)
         self.assertNotIn("9999", serialized)
+
+    def test_plugin_provider_registry_precedence(self):
+        """Invariant: plugin profiles sit above built-ins and below global/project/inline."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            global_dir = root / "global"
+            proj_dir = root / "proj"
+            global_dir.mkdir()
+            (proj_dir / ".microharness").mkdir(parents=True)
+            (global_dir / "providers.json").write_text(
+                json.dumps({"openai": {"default_model": "from-global"}}), encoding="utf-8"
+            )
+            (proj_dir / ".microharness" / "providers.json").write_text(
+                json.dumps({"plugprov": {"endpoint": "https://proj.example/v1"}}),
+                encoding="utf-8",
+            )
+            registry = load_provider_registry(
+                global_dir=global_dir,
+                project_dir=proj_dir,
+                plugin_providers={
+                    "openai": {"default_model": "from-plugin"},
+                    "plugprov": {
+                        "endpoint": "https://plugin.example/v1",
+                        "default_model": "plug-m1",
+                        "auth": "oauth",
+                    },
+                },
+                inline_providers={"plugprov": {"default_model": "inline-m2"}},
+            )
+        # Global overrides plugin on built-in key; plugin adds new profile;
+        # project overrides plugin endpoint; inline overrides default_model.
+        self.assertEqual(registry["openai"]["default_model"], "from-global")
+        self.assertEqual(registry["plugprov"]["endpoint"], "https://proj.example/v1")
+        self.assertEqual(registry["plugprov"]["default_model"], "inline-m2")
+        self.assertEqual(registry["plugprov"]["auth"], "oauth")
+
+    def test_oauth_connection_record_and_statuses_never_leak_tokens(self):
+        """Invariant: oauth auth records satisfy Connection.missing_credentials and mask secrets."""
+        registry = {
+            "subplug": {
+                "endpoint": "https://sub.example/backend",
+                "default_model": "sub-1",
+                "auth": "oauth",
+            }
+        }
+        secret_tok = "oauth-secret-access-token-xyz"
+        with tempfile.TemporaryDirectory() as tmp:
+            global_dir = Path(tmp)
+            with patch.dict(os.environ, {}, clear=True):
+                missing_conn = resolve_connection(
+                    {"provider": "subplug", "model": "sub-1"},
+                    registry=registry,
+                    global_dir=global_dir,
+                )
+            self.assertTrue(missing_conn.missing_credentials)
+            self.assertIsNone(missing_conn.auth_record)
+
+            save_auth_record(
+                global_dir,
+                "subplug",
+                {"type": "oauth", "access_token": secret_tok, "refresh_token": "ref-999"},
+                aliases=PROVIDER_ALIASES,
+            )
+            with patch.dict(os.environ, {}, clear=True):
+                conn = resolve_connection(
+                    {"provider": "subplug", "model": "sub-1"},
+                    registry=registry,
+                    global_dir=global_dir,
+                )
+            self.assertFalse(conn.missing_credentials)
+            self.assertEqual(conn.auth_record["access_token"], secret_tok)
+            self.assertNotIn(secret_tok, repr(conn))
+
+            class FakeFlow:
+                provider = "subplug"
+
+                def login(
+                    self, *, global_dir, config=None, profile=None, prompt_fn=None, secret_fn=None
+                ):
+                    return {}
+
+            statuses = inspect_provider_auth_statuses(
+                registry, {}, global_dir, auth_flows=[FakeFlow()]
+            )
+            self.assertEqual(len(statuses), 1)
+            st = statuses[0]
+            self.assertTrue(st["configured"])
+            self.assertEqual(st["effective_source"], "auth.json (oauth)")
+            self.assertEqual(st["effective_masked"], "****")
+            self.assertEqual(st["auth_record_type"], "oauth")
+            self.assertTrue(st["has_login_flow"])
+            self.assertNotIn(secret_tok, json.dumps(st))
+
+    def test_build_model_from_spec_dispatches_to_matching_model_provider(self):
+        """Invariant: first matching ModelProvider handles creation (even offline/endpointless); non-matching falls back."""
+        captured: list[tuple[str, str | None, str | None]] = []
+
+        class CustomBackendProvider:
+            name = "custom-sdk"
+
+            def supports(self, connection: Connection) -> bool:
+                return connection.provider == "plugsdk"
+
+            def create_model(
+                self,
+                connection: Connection,
+                *,
+                cache_ttl=None,
+                reasoning_effort=None,
+                global_dir=None,
+                config=None,
+            ):
+                captured.append((connection.model, cache_ttl, reasoning_effort))
+                return MockModel([("from-custom-provider", [])])
+
+        self.assertIsInstance(CustomBackendProvider(), ModelProvider)
+        registry = {"plugsdk": {"default_model": "sdk-v1"}}
+        model = build_model_from_spec(
+            "plugsdk/sdk-v2",
+            registry=registry,
+            cache_ttl="1h",
+            reasoning_effort="high",
+            model_providers=[CustomBackendProvider()],
+        )
+        self.assertIsInstance(model, MockModel)
+        self.assertEqual(captured, [("sdk-v2", "1h", "high")])
+        self.assertEqual(model.generate([], []), ("from-custom-provider", []))
+
+        # Non-matching provider falls back to standard HttpChatModel path
+        std_reg = {
+            "openai": {
+                "endpoint": "https://api.openai.com/v1",
+                "default_model": "gpt-4o",
+                "env_keys": ["OPENAI_API_KEY"],
+            }
+        }
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-fallback"}, clear=True):
+            fallback = build_model_from_spec(
+                "openai/gpt-4o",
+                registry=std_reg,
+                model_providers=[CustomBackendProvider()],
+            )
+        self.assertIsInstance(fallback, HttpChatModel)
+
+    def test_login_provider_with_flow_saves_and_handles_negative_cases(self):
+        """Invariant: AuthFlowProvider saves typed credential records and surfaces failures cleanly."""
+        registry = {"subplug": {"default_model": "sub-1", "auth": "oauth"}}
+
+        class GoodFlow:
+            provider = "subplug"
+
+            def login(
+                self, *, global_dir, config=None, profile=None, prompt_fn=None, secret_fn=None
+            ):
+                return {
+                    "type": "oauth",
+                    "access_token": "tok-good",
+                    "message": "Authenticated subplug via test OAuth.",
+                }
+
+        class FailFlow:
+            provider = "subplug"
+
+            def login(
+                self, *, global_dir, config=None, profile=None, prompt_fn=None, secret_fn=None
+            ):
+                return {"saved": False, "message": "User denied consent"}
+
+        class CrashFlow:
+            provider = "subplug"
+
+            def login(
+                self, *, global_dir, config=None, profile=None, prompt_fn=None, secret_fn=None
+            ):
+                raise RuntimeError("network timeout")
+
+        self.assertIsInstance(GoodFlow(), AuthFlowProvider)
+        self.assertIsNotNone(resolve_auth_flow("subplug", [GoodFlow()]))
+        self.assertIsNone(resolve_auth_flow("openai", [GoodFlow()]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            global_dir = Path(tmp)
+            ok, canon, msg = login_provider_with_flow(
+                "subplug", GoodFlow(), registry=registry, global_dir=global_dir
+            )
+            self.assertTrue(ok)
+            self.assertEqual(canon, "subplug")
+            self.assertEqual(msg, "Authenticated subplug via test OAuth.")
+
+            ok_f, _, msg_f = login_provider_with_flow(
+                "subplug", FailFlow(), registry=registry, global_dir=global_dir
+            )
+            self.assertFalse(ok_f)
+            self.assertEqual(msg_f, "User denied consent")
+
+            ok_c, _, msg_c = login_provider_with_flow(
+                "subplug", CrashFlow(), registry=registry, global_dir=global_dir
+            )
+            self.assertFalse(ok_c)
+            self.assertEqual(msg_c, "Login failed for 'subplug': network timeout")
+
+            # Custom auth scheme backed by api_key satisfies missing_credentials; empty fails
+            self.assertFalse(
+                Connection(
+                    model="m1",
+                    endpoint="https://api.example.com/v1",
+                    auth_scheme="custom_header_auth",
+                    api_key="tok-123",
+                ).missing_credentials
+            )
+            self.assertTrue(
+                Connection(
+                    model="m1",
+                    endpoint="https://api.example.com/v1",
+                    auth_scheme="custom_header_auth",
+                ).missing_credentials
+            )
+
+            # Flow-only provider (absent from registry) still appears in auth statuses and resolves
+            flow_only_dir = global_dir / "flow_only_dir"
+            flow_only_dir.mkdir()
+
+            class FlowOnly:
+                provider = "flowonly"
+
+                def login(
+                    self, *, global_dir, config=None, profile=None, prompt_fn=None, secret_fn=None
+                ):
+                    return {"type": "oauth", "access_token": "tok-only"}
+
+            statuses = inspect_provider_auth_statuses(
+                {}, {}, flow_only_dir, auth_flows=[FlowOnly()]
+            )
+            self.assertEqual([s["provider"] for s in statuses], ["flowonly"])
+            self.assertTrue(statuses[0]["has_login_flow"])
+            ok_only, canon_only, _ = login_provider_with_flow(
+                "flowonly", FlowOnly(), registry={}, global_dir=flow_only_dir
+            )
+            self.assertTrue(ok_only)
+            self.assertEqual(canon_only, "flowonly")
 
 
 if __name__ == "__main__":

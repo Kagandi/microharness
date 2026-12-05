@@ -8,7 +8,7 @@ therefore means adding one small protocol here, never editing the harness.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
 from core.types import Message, StreamEvent, ToolCall
@@ -159,3 +159,39 @@ class CodeModeHelperProvider(Protocol):
     """Optional capability for a ToolProvider to inject helpers into ``code_mode``."""
 
     def get_code_mode_helpers(self) -> Sequence[Any]: ...
+
+
+@runtime_checkable
+class ModelProvider(Protocol):
+    """Pluggable backend factory capable of constructing custom ``Model`` instances."""
+
+    name: str
+
+    def supports(self, connection: Any) -> bool: ...
+
+    def create_model(
+        self,
+        connection: Any,
+        *,
+        cache_ttl: str | None = None,
+        reasoning_effort: str | None = None,
+        global_dir: Any = None,
+        config: Mapping[str, Any] | None = None,
+    ) -> Model: ...
+
+
+@runtime_checkable
+class AuthFlowProvider(Protocol):
+    """Optional login flow handler contributed by a model or auth plugin."""
+
+    provider: str
+
+    def login(
+        self,
+        *,
+        global_dir: Any,
+        config: Mapping[str, Any] | None = None,
+        profile: Mapping[str, Any] | None = None,
+        prompt_fn: Callable[[str], str] | None = None,
+        secret_fn: Callable[[str], str] | None = None,
+    ) -> Mapping[str, Any]: ...

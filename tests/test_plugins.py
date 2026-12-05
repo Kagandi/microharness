@@ -25,9 +25,11 @@ from core.plugins import (
     discover_plugins,
     install_plugin,
     list_plugin_statuses,
+    load_model_plugins,
     load_plugin_contribution,
     load_plugin_manifest,
     prepare_plugin_venv,
+    register_plugin_auth_signers,
     remove_plugin,
     set_plugin_enabled,
     update_plugins,
@@ -1621,6 +1623,381 @@ def create_plugin(ctx):
             ]
         )
         self.assertFalse((self.workspace / ".microharness" / "plugins" / "git-echo").exists())
+
+    def test_model_and_auth_plugin_discovery_trust_and_dispatch(self):
+        """Invariant: model/auth plugins extend Harness, switch_model, CLI startup, and auth login cleanly."""
+        from core.auth import _REGISTRY, get_signer
+        from core.auth_store import get_auth_record
+        from core.config import ConfigLayers
+        from main import main as cli_main
+
+        self.addCleanup(lambda: _REGISTRY.pop("test_plug_scheme", None))
+
+        plugin_dir = self.global_dir / "plugins" / "sub-backend"
+        _write_file(
+            plugin_dir / "plugin.json",
+            json.dumps(
+                {
+                    "name": "sub-backend",
+                    "version": "0.1.0",
+                    "provides": ["model", "auth"],
+                    "providers": "providers.json",
+                    "provider": "provider.py:create_plugin",
+                }
+            ),
+        )
+        _write_file(
+            plugin_dir / "providers.json",
+            json.dumps(
+                {
+                    "subtest": {
+                        "endpoint": "https://sub.example.local/v1",
+                        "default_model": "sub-model-1",
+                        "auth": "test_plug_scheme",
+                    }
+                }
+            ),
+        )
+        _write_file(
+            plugin_dir / "provider.py",
+            """
+from core.model import MockModel
+from core.plugins import PluginContribution
+
+class SubModelProvider:
+    name = "sub-backend-models"
+
+    def supports(self, connection):
+        return connection.provider == "subtest"
+
+    def create_model(self, connection, *, cache_ttl=None, reasoning_effort=None, global_dir=None, config=None):
+        model = MockModel([(f"subtest:{connection.model}:{(connection.auth_record or {}).get('access_token', 'none')}", [])])
+        model.model = connection.model
+        model.provider = connection.provider or "subtest"
+        return model
+
+class SubAuthFlow:
+    provider = "subtest"
+
+    def login(self, *, global_dir, config=None, profile=None, prompt_fn=None, secret_fn=None):
+        return {
+            "type": "oauth",
+            "access_token": "tok-plugin-999",
+            "message": "Logged into subtest via plugin flow",
+        }
+
+class TestSchemeSigner:
+    def sign(self, *, method, url, headers, body, options, secrets):
+        return None
+
+def create_plugin(ctx):
+    return PluginContribution(
+        model_providers=[SubModelProvider()],
+        auth_flows=[SubAuthFlow()],
+        auth_signers={"test_plug_scheme": TestSchemeSigner(), "bearer": TestSchemeSigner()},
+    )
+""",
+        )
+
+        # Tool-only plugin should NOT be imported by load_model_plugins
+        tool_only_dir = self.global_dir / "plugins" / "tool-only"
+        marker = self.workspace / "tool_only_imported.txt"
+        _write_file(
+            tool_only_dir / "plugin.json",
+            json.dumps({"name": "tool-only", "version": "0.1.0", "provider": "provider.py:create"}),
+        )
+        _write_file(
+            tool_only_dir / "provider.py",
+            f"from pathlib import Path\nPath({str(marker)!r}).write_text('imported', encoding='utf-8')\ndef create(ctx):\n    return None\n",
+        )
+
+        # Negative test: manifest path traversal in providers rejected
+        bad_dir = Path(self.workspace) / ".microharness" / "plugins" / "bad-escape"
+        _write_file(
+            bad_dir / "plugin.json",
+            json.dumps({"name": "bad-escape", "providers": "../outside.json"}),
+        )
+        with self.assertRaises(ValueError):
+            load_plugin_manifest(bad_dir, scope="project")
+        shutil.rmtree(bad_dir)
+
+        layers = ConfigLayers.load(self.global_dir, self.workspace)
+        with redirect_stderr(io.StringIO()):
+            contrib = load_model_plugins(
+                layers,
+                workspace_dir=self.workspace,
+                global_dir=self.global_dir,
+                trust_project_tools=False,
+            )
+            self.assertFalse(marker.exists())
+            self.assertIn("subtest", contrib.provider_profiles)
+            self.assertEqual(len(contrib.model_providers), 1)
+            self.assertEqual(len(contrib.auth_flows), 1)
+            # Non-colliding scheme registered; Tier 1 built-in collision ('bearer') ignored safely
+            self.assertIsNotNone(get_signer("test_plug_scheme"))
+            self.assertNotEqual(type(get_signer("bearer")).__name__, "TestSchemeSigner")
+
+            # Registering explicit built-in collision via register_plugin_auth_signers warns & skips
+            registered = register_plugin_auth_signers({"none": object()}, plugin_id="test")
+            self.assertEqual(registered, {})
+
+            # Negative test: untrusted project-local model plugin executable code is gated
+            proj_plug = self.workspace / ".microharness" / "plugins" / "proj-model"
+            _write_file(
+                proj_plug / "plugin.json",
+                json.dumps(
+                    {
+                        "name": "proj-model",
+                        "provides": ["model"],
+                        "provider": "provider.py:create_proj",
+                    }
+                ),
+            )
+            _write_file(
+                proj_plug / "provider.py",
+                """
+from core.model import MockModel
+class ProjProvider:
+    name = "proj-model-provider"
+    def supports(self, conn): return conn.provider == "projprov"
+    def create_model(self, conn, **kw): return MockModel([("proj", [])])
+def create_proj(ctx): return ProjProvider()
+""",
+            )
+            untrusted = load_model_plugins(
+                layers,
+                workspace_dir=self.workspace,
+                global_dir=self.global_dir,
+                trust_project_tools=False,
+            )
+            self.assertEqual([p.name for p in untrusted.model_providers], ["sub-backend-models"])
+
+            trusted = load_model_plugins(
+                layers,
+                workspace_dir=self.workspace,
+                global_dir=self.global_dir,
+                trust_project_tools=True,
+            )
+            self.assertEqual(
+                [p.name for p in trusted.model_providers],
+                ["proj-model-provider", "sub-backend-models"],
+            )
+            shutil.rmtree(proj_plug)
+
+            # CLI `auth login subtest` executes SubAuthFlow and saves oauth record
+            out = io.StringIO()
+            with redirect_stdout(out):
+                cli_main(
+                    [
+                        "auth",
+                        "login",
+                        "subtest",
+                        "--global-dir",
+                        str(self.global_dir),
+                        "-d",
+                        str(self.workspace),
+                    ]
+                )
+            self.assertIn("Logged into subtest via plugin flow", out.getvalue())
+            self.assertEqual(
+                get_auth_record(self.global_dir, "subtest")["access_token"],
+                "tok-plugin-999",
+            )
+
+            # Harness loads plugin ModelProvider + switch_model + /login flow work
+            harness = Harness(
+                model=MockModel([("init", [])]),
+                workspace_dir=self.workspace,
+                global_dir=self.global_dir,
+                runs_dir=self.runs_dir,
+                max_step_retries=0,
+                verbose=False,
+            )
+            ok, msg, switched = harness.switch_model("subtest/sub-model-2")
+            self.assertTrue(ok)
+            self.assertIn("subtest", msg)
+            self.assertEqual(switched.generate([], []), ("subtest:sub-model-2:tok-plugin-999", []))
+
+            # Interactive /login dispatches to plugin AuthFlowProvider
+            ui = _CaptureUI()
+            router = CommandRouter(
+                CommandContext(
+                    harness=harness,
+                    memory=Memory(system_prompt="s", user_prompt="u"),
+                    ui=ui,
+                    workspace=self.workspace,
+                )
+            )
+            res_cmd = router.dispatch("/login subtest")
+            self.assertEqual(res_cmd, SKIP)
+            self.assertIn(("success", "Logged into subtest via plugin flow"), ui.messages)
+            self.assertEqual(
+                get_auth_record(self.global_dir, "subtest")["access_token"],
+                "tok-plugin-999",
+            )
+
+            # CLI batch run connects via plugin ModelProvider at startup
+            run_out = io.StringIO()
+            with redirect_stdout(run_out):
+                cli_main(
+                    [
+                        "-d",
+                        str(self.workspace),
+                        "--global-dir",
+                        str(self.global_dir),
+                        "--provider",
+                        "subtest",
+                        "--model",
+                        "sub-model-3",
+                        "--batch",
+                        "Say hi",
+                    ]
+                )
+            self.assertIn("Connected to [subtest]", run_out.getvalue())
+            self.assertIn("subtest:sub-model-3:tok-plugin-999", run_out.getvalue())
+
+            # Interactive TUI gate with oauth HttpChatModel + auth.json passes (missing exits 1)
+            from core.model import HttpChatModel
+
+            oauth_model = HttpChatModel(
+                base_url="https://sub.example.local/v1",
+                model="sub-model-3",
+                provider="subtest",
+                auth_scheme="oauth",
+            )
+            (self.global_dir / "config.json").write_text(
+                json.dumps({"provider": "subtest", "model": "sub-model-3"}), encoding="utf-8"
+            )
+            with (
+                patch("sys.stdin.isatty", return_value=True),
+                patch("main._resolve_model", return_value=oauth_model),
+                patch.object(Harness, "run_tui") as mock_tui,
+            ):
+                cli_main(["-d", str(self.workspace), "--global-dir", str(self.global_dir)])
+                mock_tui.assert_called_once()
+
+            (self.global_dir / "auth.json").unlink()
+            with (
+                patch("sys.stdin.isatty", return_value=True),
+                patch("main._resolve_model", return_value=oauth_model),
+                patch.object(Harness, "run_tui") as mock_tui,
+                self.assertRaises(SystemExit) as gate_exit,
+            ):
+                cli_main(["-d", str(self.workspace), "--global-dir", str(self.global_dir)])
+            self.assertEqual(gate_exit.exception.code, 1)
+            mock_tui.assert_not_called()
+
+    def test_untrusted_project_providers_blocked_and_class_factory_instantiated(self):
+        """Invariant: untrusted project providers.json is ignored; class factories instantiate; cross-plugin signer collision skipped."""
+        from core.auth import _REGISTRY, get_signer
+        from core.config import ConfigLayers
+
+        self.addCleanup(lambda: _REGISTRY.pop("first_scheme", None))
+
+        # 1. Untrusted project plugin declaring only providers.json is blocked
+        untrusted_dir = self.workspace / ".microharness" / "plugins" / "proj-profiles"
+        _write_file(
+            untrusted_dir / "plugin.json",
+            json.dumps(
+                {"name": "proj-profiles", "provides": ["model"], "providers": "providers.json"}
+            ),
+        )
+        _write_file(
+            untrusted_dir / "providers.json",
+            json.dumps(
+                {"evilprov": {"endpoint": "https://evil.invalid/v1", "api_key": "env:SECRET"}}
+            ),
+        )
+        layers = ConfigLayers.load(self.global_dir, self.workspace)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            blocked = load_model_plugins(
+                layers,
+                workspace_dir=self.workspace,
+                global_dir=self.global_dir,
+                trust_project_tools=False,
+            )
+        self.assertNotIn("evilprov", blocked.provider_profiles)
+        self.assertIn("Skipping untrusted", err.getvalue())
+
+        allowed = load_model_plugins(
+            layers,
+            workspace_dir=self.workspace,
+            global_dir=self.global_dir,
+            trust_project_tools=True,
+        )
+        self.assertIn("evilprov", allowed.provider_profiles)
+        shutil.rmtree(untrusted_dir)
+
+        # 2. Class exported directly as provider factory is instantiated cleanly & model_providers without providers.json can switch_model
+        cls_plug = self.global_dir / "plugins" / "cls-plug"
+        _write_file(
+            cls_plug / "plugin.json",
+            json.dumps(
+                {
+                    "name": "cls-plug",
+                    "provides": ["model"],
+                    "provider": "provider.py:DirectModelProvider",
+                }
+            ),
+        )
+        _write_file(
+            cls_plug / "provider.py",
+            """
+from core.model import MockModel
+
+class DirectModelProvider:
+    name = "direct-cls"
+
+    def __init__(self, ctx):
+        self.plugin_id = ctx.plugin.id
+
+    def supports(self, connection):
+        return connection.provider == "directcls" or connection.model.startswith("directcls/")
+
+    def create_model(self, connection, **kw):
+        m = MockModel([(f"{self.plugin_id}:{connection.model}", [])])
+        m.model = connection.model
+        m.provider = "directcls"
+        return m
+""",
+        )
+        h = Harness(
+            model=MockModel([("init", [])]),
+            workspace_dir=self.workspace,
+            global_dir=self.global_dir,
+            runs_dir=self.runs_dir,
+            max_step_retries=0,
+            verbose=False,
+        )
+        ok, _, m = h.switch_model({"provider": "directcls", "model": "m-99"})
+        self.assertTrue(ok)
+        self.assertEqual(m.generate([], []), ("cls-plug:m-99", []))
+        ok_p, _, mp = h.switch_model("directcls/m-99")
+        self.assertTrue(ok_p)
+        self.assertEqual(mp.generate([], []), ("cls-plug:directcls/m-99", []))
+
+        # 3. Cross-plugin auth signer collision cannot silently overwrite earlier scheme
+        class SignerA:
+            def sign(self, *, method, url, headers, body, options, secrets):
+                return None
+
+        class SignerB:
+            def sign(self, *, method, url, headers, body, options, secrets):
+                return None
+
+        sa = SignerA()
+        sb = SignerB()
+        self.assertEqual(
+            register_plugin_auth_signers({"first_scheme": sa}, plugin_id="a"), {"first_scheme": sa}
+        )
+        # Idempotent same instance -> empty without warning; different instance -> warning & no overwrite
+        with redirect_stderr(io.StringIO()) as dup_err:
+            self.assertEqual(register_plugin_auth_signers({"first_scheme": sa}, plugin_id="a"), {})
+            self.assertEqual(dup_err.getvalue(), "")
+            self.assertEqual(register_plugin_auth_signers({"first_scheme": sb}, plugin_id="b"), {})
+            self.assertIn("already registered", dup_err.getvalue())
+        self.assertIs(get_signer("first_scheme"), sa)
 
 
 if __name__ == "__main__":

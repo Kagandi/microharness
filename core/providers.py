@@ -13,6 +13,7 @@ import copy
 import fnmatch
 import os
 import sys
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -20,15 +21,18 @@ from typing import Any
 from core.auth import get_signer, resolve_auth
 from core.auth_sigv4 import resolve_aws_credentials, resolve_aws_region
 from core.auth_store import (
+    AUTH_TYPE_API_KEY,
     get_auth_credential,
+    get_auth_record,
     get_auth_store_path,
     load_auth_store,
     remove_auth_credential,
     save_auth_credential,
+    save_auth_record,
 )
 from core.config import _coerce_bool, read_jsonc
 from core.defaults import load_defaults
-from core.protocols import Model
+from core.protocols import AuthFlowProvider, Model, ModelProvider
 
 PROVIDER_ALIASES: dict[str, str] = {
     "google_ai_studio": "google-ai-studio",
@@ -121,12 +125,12 @@ def _extract_provider_options(mapping: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def _merge_profiles(
-    registry: dict[str, dict[str, Any]], data: dict[str, Any]
+    registry: dict[str, dict[str, Any]], data: Mapping[str, Any]
 ) -> dict[str, dict[str, Any]]:
-    """Shallow-merges profile dictionaries, letting later layers override earlier keys."""
+    """Shallow-merges profile mappings, letting later layers override earlier keys."""
     for key, profile in data.items():
-        if isinstance(profile, dict):
-            registry[key] = {**registry.get(key, {}), **profile}
+        if isinstance(profile, Mapping):
+            registry[key] = {**registry.get(key, {}), **dict(profile)}
     return registry
 
 
@@ -134,17 +138,27 @@ def load_provider_registry(
     global_dir: Path | None = None,
     project_dir: Path | None = None,
     inline_providers: dict[str, Any] | None = None,
+    plugin_providers: Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Loads and deep-merges providers across built-in, user global, project, and inline sources.
+    """Loads and deep-merges providers across built-in, plugin, user global, project, and inline sources.
 
     Resolution order (later layers override earlier ones):
     1. Built-in: ``core/providers.json``
-    2. User Global: ``~/.microharness/providers.json``
-    3. Project Local: ``<project_dir>/.microharness/providers.json`` (or ``providers.json``)
-    4. Inline Config: ``config.json`` ``providers`` dictionary
+    2. Plugins: ``plugin.json`` ``providers`` / ``PluginContribution.provider_profiles``
+    3. User Global: ``~/.microharness/providers.json``
+    4. Project Local: ``<project_dir>/.microharness/providers.json`` (or ``providers.json``)
+    5. Inline Config: ``config.json`` ``providers`` dictionary
     """
     registry = load_builtin_providers()
     builtin_defaults = {name: dict(profile) for name, profile in registry.items()}
+
+    if isinstance(plugin_providers, Mapping):
+        normalized_plugin = {
+            str(k).strip().lower(): dict(v)
+            for k, v in plugin_providers.items()
+            if str(k).strip() and isinstance(v, Mapping)
+        }
+        _merge_profiles(registry, normalized_plugin)
 
     if global_dir:
         _merge_profiles(registry, read_jsonc(Path(global_dir) / "providers.json"))
@@ -538,6 +552,8 @@ def inspect_provider_auth_statuses(
     registry: dict[str, dict[str, Any]],
     config: dict[str, Any] | None = None,
     global_dir: Path | str | None = None,
+    *,
+    auth_flows: Mapping[str, Any] | Sequence[Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Returns per-provider credential status and source without exposing full secrets."""
     cfg = dict(config or {})
@@ -545,10 +561,24 @@ def inspect_provider_auth_statuses(
     config_key = cfg.get("api_key")
     has_config_key = isinstance(config_key, str) and bool(config_key.strip())
 
+    flow_providers: set[str] = set()
+    if isinstance(auth_flows, Mapping):
+        for k in auth_flows:
+            canon = _canonical_provider_name(str(k))
+            if canon:
+                flow_providers.add(canon)
+    elif isinstance(auth_flows, Sequence) and not isinstance(auth_flows, (str, bytes)):
+        for flow in auth_flows:
+            canon = _canonical_provider_name(getattr(flow, "provider", None))
+            if canon:
+                flow_providers.add(canon)
+
     canonical_profiles: dict[str, dict[str, Any]] = {}
     for name, profile in registry.items():
         canon = _canonical_provider_name(name) or name
         canonical_profiles[canon] = dict(profile)
+    for canon in sorted(flow_providers):
+        canonical_profiles.setdefault(canon, {})
     for name in store:
         canonical_profiles.setdefault(name, {})
 
@@ -566,6 +596,22 @@ def inspect_provider_auth_statuses(
             if global_dir
             else False
         )
+        raw_record = store.get(provider)
+        record_type = (
+            str(raw_record.get("type") or AUTH_TYPE_API_KEY).strip()
+            if isinstance(raw_record, dict) and raw_record
+            else None
+        )
+        has_non_key_record = bool(
+            isinstance(raw_record, dict)
+            and raw_record
+            and record_type
+            and record_type != AUTH_TYPE_API_KEY
+        )
+        has_auth_json = has_stored_key or has_non_key_record
+        auth_json_label = (
+            f"auth.json ({record_type})" if has_non_key_record and record_type else "auth.json"
+        )
         profile_source = _profile_source_label(profile)
 
         try:
@@ -579,14 +625,22 @@ def inspect_provider_auth_statuses(
             effective_source = f"env ({env_var_name})"
             effective_masked = "****"
             configured = True
-            if has_stored_key:
-                other_sources.append("auth.json")
+            if has_auth_json:
+                other_sources.append(auth_json_label)
             if profile_source:
                 other_sources.append(profile_source)
             if has_config_key:
                 other_sources.append("config")
         elif has_stored_key:
             effective_source = "auth.json"
+            effective_masked = "****"
+            configured = True
+            if profile_source:
+                other_sources.append(profile_source)
+            if has_config_key:
+                other_sources.append("config")
+        elif has_non_key_record:
+            effective_source = auth_json_label
             effective_masked = "****"
             configured = True
             if profile_source:
@@ -623,8 +677,10 @@ def inspect_provider_auth_statuses(
                 "configured": configured,
                 "effective_source": effective_source,
                 "effective_masked": effective_masked,
-                "has_auth_json": has_stored_key,
-                "auth_json_masked": "****" if has_stored_key else "",
+                "has_auth_json": has_auth_json,
+                "auth_json_masked": "****" if has_auth_json else "",
+                "auth_record_type": record_type if has_auth_json else None,
+                "has_login_flow": provider in flow_providers,
                 "env_key": env_var_name,
                 "has_profile_key": bool(profile_source),
                 "has_config_key": has_config_key,
@@ -655,13 +711,14 @@ def resolve_auth_provider(
     global_dir: Path | str | None = None,
     *,
     statuses: list[dict[str, Any]] | None = None,
+    auth_flows: Mapping[str, Any] | Sequence[Any] | None = None,
 ) -> tuple[bool, str, str]:
     """Resolves a provider name, alias, or 1-based index into a canonical provider."""
     clean = str(spec or "").strip()
     if not clean:
         return False, "", "Provider name cannot be empty."
     resolved_statuses = (
-        inspect_provider_auth_statuses(registry, config, global_dir)
+        inspect_provider_auth_statuses(registry, config, global_dir, auth_flows=auth_flows)
         if statuses is None
         else statuses
     )
@@ -675,7 +732,8 @@ def resolve_auth_provider(
             f"Invalid provider selection '{clean}' (1-{len(resolved_statuses)}).",
         )
     canonical, profile = resolve_provider(registry, clean)
-    if not canonical or not profile:
+    has_flow = canonical in {s["provider"] for s in resolved_statuses if s.get("has_login_flow")}
+    if not canonical or (not profile and not has_flow):
         known = ", ".join(s["provider"] for s in resolved_statuses) or "none"
         return False, "", f"Unknown provider '{clean}'. Available providers: {known}"
     return True, canonical, ""
@@ -715,6 +773,80 @@ def login_provider_credential(
         canonical,
         f"Saved credentials for '{canonical}' to {dest}{note}",
     )
+
+
+def resolve_auth_flow(
+    provider: str,
+    auth_flows: Sequence[AuthFlowProvider] | None,
+) -> AuthFlowProvider | None:
+    """Returns the first registered :class:`AuthFlowProvider` matching ``provider``."""
+    canonical = _canonical_provider_name(provider)
+    if not canonical or not auth_flows:
+        return None
+    for flow in auth_flows:
+        if isinstance(flow, AuthFlowProvider):
+            flow_provider = _canonical_provider_name(getattr(flow, "provider", None))
+            if flow_provider == canonical:
+                return flow
+    return None
+
+
+def login_provider_with_flow(
+    provider: str,
+    flow: AuthFlowProvider,
+    *,
+    registry: dict[str, dict[str, Any]],
+    config: dict[str, Any] | None = None,
+    global_dir: Path | str | None = None,
+    prompt_fn: Any = None,
+    secret_fn: Any = None,
+) -> tuple[bool, str, str]:
+    """Executes a plugin :class:`AuthFlowProvider` and saves its credential record to ``auth.json``."""
+    ok, canonical, error = resolve_auth_provider(
+        provider, registry, config, global_dir, auth_flows=[flow]
+    )
+    if not ok:
+        return False, "", error
+
+    _, profile = resolve_provider(registry, canonical)
+    try:
+        raw_result = flow.login(
+            global_dir=global_dir,
+            config=config,
+            profile=profile,
+            prompt_fn=prompt_fn,
+            secret_fn=secret_fn,
+        )
+    except (EOFError, KeyboardInterrupt):
+        return False, canonical, "Login cancelled."
+    except Exception as exc:
+        return False, canonical, f"Login failed for '{canonical}': {exc}"
+
+    if not isinstance(raw_result, Mapping):
+        return False, canonical, f"Login flow for '{canonical}' returned invalid result."
+
+    record = dict(raw_result)
+    custom_message = record.pop("message", None)
+    if record.get("saved") is False:
+        msg = str(custom_message or f"Login aborted for '{canonical}'.")
+        return False, canonical, msg
+
+    record.pop("saved", None)
+    if "type" not in record:
+        msg = str(custom_message or f"Login flow for '{canonical}' did not return credentials.")
+        return False, canonical, msg
+
+    try:
+        dest = save_auth_record(global_dir, canonical, record, aliases=PROVIDER_ALIASES)
+    except Exception as exc:
+        return False, canonical, f"Failed to save credentials for '{canonical}': {exc}"
+
+    msg = (
+        str(custom_message).strip()
+        if isinstance(custom_message, str) and custom_message.strip()
+        else f"Saved {record['type']} credentials for '{canonical}' to {dest}"
+    )
+    return True, canonical, msg
 
 
 def logout_provider_credential(
@@ -789,6 +921,7 @@ class Connection:
     auth_scheme: str = "bearer"
     auth_options: dict = field(default_factory=dict)
     auth_error: str | None = None
+    auth_record: dict[str, Any] | None = field(default=None, repr=False)
 
     @property
     def is_offline(self) -> bool:
@@ -827,8 +960,13 @@ class Connection:
             if isinstance(source, str) and source.startswith("env:"):
                 return not bool(os.getenv(source[len("env:") :]))
             return False
+        if self.auth_scheme == "oauth":
+            return not isinstance(self.auth_record, dict) or not bool(self.auth_record)
         if self.auth_scheme != "bearer":
-            return True
+            return not (
+                bool(self.api_key)
+                or (isinstance(self.auth_record, dict) and bool(self.auth_record))
+            )
         return not bool(self.api_key)
 
 
@@ -971,6 +1109,11 @@ def resolve_connection(
     )
 
     resolved_provider = provider_name or profile.get("name")
+    auth_record = (
+        get_auth_record(global_dir, resolved_provider, aliases=PROVIDER_ALIASES)
+        if (global_dir and resolved_provider)
+        else None
+    )
     return Connection(
         model=(
             request.model
@@ -1001,6 +1144,7 @@ def resolve_connection(
         auth_scheme=auth_scheme,
         auth_options=auth_options,
         auth_error=auth_error,
+        auth_record=auth_record,
     )
 
 
@@ -1011,6 +1155,8 @@ def build_model_from_spec(
     cache_ttl: str | None = None,
     reasoning_effort: str | None = None,
     global_dir: Path | str | None = None,
+    *,
+    model_providers: Sequence[ModelProvider] | None = None,
 ) -> Model:
     """Instantiates a :class:`~core.protocols.Model` from a name, alias, or mapping specification."""
     # Imported here because core.model re-exports this module's helpers; a module-level
@@ -1023,6 +1169,16 @@ def build_model_from_spec(
         raise ValueError(f"Expected model spec as str or dict, got {type(spec).__name__}")
 
     connection = resolve_connection(spec, config, registry, global_dir=global_dir)
+    for model_provider in model_providers or ():
+        if isinstance(model_provider, ModelProvider) and model_provider.supports(connection):
+            return model_provider.create_model(
+                connection,
+                cache_ttl=cache_ttl,
+                reasoning_effort=reasoning_effort,
+                global_dir=global_dir,
+                config=config,
+            )
+
     if connection.is_offline:
         message = "Mock response (offline mode)"
         profile = resolve_provider(registry or load_builtin_providers(), connection.provider)[1]

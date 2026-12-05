@@ -21,7 +21,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
-from core.auth_store import get_auth_store_path
+from core.auth import load_auth_plugins
+from core.auth_store import get_auth_record, get_auth_store_path
 from core.config import ConfigLayers, resolve_project_tool_trust
 from core.defaults import get_default
 from core.evaluator import CommandTestEvaluator, Evaluator, FileContentEvaluator
@@ -34,10 +35,12 @@ from core.model import (
     seed_user_providers,
 )
 from core.plugins import (
+    PluginContribution,
     discover_plugins,
     format_plugin_listing,
     install_plugin,
     list_plugin_statuses,
+    load_model_plugins,
     load_plugin_state,
     register_plugin_cli_options,
     remove_plugin,
@@ -50,6 +53,7 @@ from core.presets import (
     format_preset_listing,
     resolve_preset,
 )
+from core.protocols import AuthFlowProvider, ModelProvider
 from core.providers import (
     PROVIDER_ALIASES,
     Connection,
@@ -59,8 +63,10 @@ from core.providers import (
     inspect_provider_auth_statuses,
     load_provider_registry,
     login_provider_credential,
+    login_provider_with_flow,
     logout_provider_credential,
     parse_model_spec,
+    resolve_auth_flow,
     resolve_auth_provider,
     resolve_connection,
     resolve_model_context_tokens,
@@ -536,6 +542,40 @@ def _startup_model_spec(
     return spec
 
 
+def _load_cli_model_plugins(
+    layers: ConfigLayers,
+    *,
+    global_dir: Path,
+    target_dir: Path | None = None,
+    preset: AgentPreset | None = None,
+    trust_project_tools: bool = False,
+    plugin_options: dict[str, Any] | None = None,
+) -> PluginContribution:
+    """Loads Tier 2 auth signers and model/auth plugins allowed by active config layers."""
+    load_auth_plugins(global_dir / "auth")
+    merged = layers.merged
+    raw_enable = merged.get("enable_plugins")
+    enable_plugins = bool(get_default("enable_plugins") if raw_enable is None else raw_enable)
+    raw_ep = merged.get("enable_entrypoint_plugins")
+    enable_ep = bool(get_default("enable_entrypoint_plugins") if raw_ep is None else raw_ep)
+    raw_disabled = merged.get("disabled_plugins")
+    disabled = list(raw_disabled) if isinstance(raw_disabled, list) else []
+    raw_plugins = merged.get("plugins")
+    explicit_plugins = dict(raw_plugins) if isinstance(raw_plugins, dict) else None
+    return load_model_plugins(
+        layers,
+        workspace_dir=target_dir,
+        global_dir=global_dir,
+        preset=preset,
+        trust_project_tools=trust_project_tools,
+        enable_plugins=enable_plugins,
+        enable_entrypoint_plugins=enable_ep,
+        plugin_options=plugin_options,
+        explicit_plugins=explicit_plugins,
+        disabled_plugins=disabled,
+    )
+
+
 def _resolve_model(
     args: argparse.Namespace,
     config: dict[str, Any],
@@ -544,6 +584,7 @@ def _resolve_model(
     global_dir: Path | None = None,
     target_dir: Path | None = None,
     registry: dict[str, dict[str, Any]] | None = None,
+    model_providers: tuple[ModelProvider, ...] | list[ModelProvider] | None = None,
 ) -> Model:
     """Builds the startup model from CLI flags, environment, and the provider registry.
 
@@ -558,8 +599,11 @@ def _resolve_model(
         )
     spec: dict[str, Any] = _startup_model_spec(args, config, registry)
     connection = resolve_connection(spec, config, registry, global_dir=global_dir)
+    plugin_matched = any(
+        isinstance(p, ModelProvider) and p.supports(connection) for p in (model_providers or ())
+    )
 
-    if connection.is_offline:
+    if connection.is_offline and not plugin_matched:
         print("🎓 Running with deterministic MockModel (offline, no endpoint configured).")
         print(
             "Tip: Add MODEL_ENDPOINT to .env, pass --endpoint, or "
@@ -570,8 +614,9 @@ def _resolve_model(
     cache_label = cache_ttl.upper() if cache_ttl and cache_ttl.lower() != "off" else "OFF"
     reasoning_label = f", reasoning: {reasoning_effort.upper()}" if reasoning_effort else ""
     provider_label = f" [{connection.provider}]" if connection.provider else ""
+    endpoint_label = connection.endpoint or "plugin"
     print(
-        f"🔌 Connected to{provider_label}: {connection.endpoint} "
+        f"🔌 Connected to{provider_label}: {endpoint_label} "
         f"(model: {connection.model}, cache: {cache_label}{reasoning_label})"
     )
 
@@ -583,6 +628,7 @@ def _resolve_model(
         cache_ttl=cache_ttl,
         reasoning_effort=reasoning_effort,
         global_dir=global_dir,
+        model_providers=model_providers,
     )
 
 
@@ -637,6 +683,9 @@ class CliContext:
     docker_pids_limit: int | None = None
     preset: AgentPreset | None = None
     stream: bool | None = None
+    model_providers: tuple[ModelProvider, ...] = ()
+    auth_flows: tuple[AuthFlowProvider, ...] = ()
+    plugin_provider_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @property
     def enable_mcp(self) -> bool | None:
@@ -675,6 +724,9 @@ class CliContext:
             trust_project_tools=self.trust_project_tools,
             enable_code_mode=self.enable_code_mode,
             plugin_options=self.plugin_args,
+            model_providers=self.model_providers,
+            auth_flows=self.auth_flows,
+            plugin_provider_profiles=self.plugin_provider_profiles,
             verbose=self.verbose,
             permission_mode=self.permission_mode,
             docker_memory=self.docker_memory,
@@ -744,6 +796,7 @@ def _benchmark_metadata(
         global_dir=context.global_dir,
         project_dir=context.target_dir,
         inline_providers=context.config.get("providers"),
+        plugin_providers=context.plugin_provider_profiles,
     )
     max_context_tokens = resolve_model_context_tokens(context.model_spec, context.config, registry)
     if max_context_tokens is None and isinstance(model, ContextWindowAwareModel):
@@ -990,11 +1043,6 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
 
     cache_ttl = _resolve_cache_ttl(args, config)
     reasoning_effort = _resolve_reasoning_effort(args, config)
-    registry = load_provider_registry(
-        global_dir=global_dir,
-        project_dir=target_dir,
-        inline_providers=config.get("providers"),
-    )
 
     docker_network = _normalize_optional_str(
         getattr(args, "docker_network", None)
@@ -1008,6 +1056,25 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
             val = _normalize_optional_str(val)
         if val is not None:
             plugin_args[opt.config_key or opt.dest] = val
+
+    model_contrib = _load_cli_model_plugins(
+        layers,
+        global_dir=global_dir,
+        target_dir=target_dir,
+        preset=preset,
+        trust_project_tools=trust_project_tools,
+        plugin_options=plugin_args,
+    )
+    plugin_provider_profiles = {k: dict(v) for k, v in model_contrib.provider_profiles.items()}
+    model_providers = tuple(model_contrib.model_providers)
+    auth_flows = tuple(model_contrib.auth_flows)
+
+    registry = load_provider_registry(
+        global_dir=global_dir,
+        project_dir=target_dir,
+        inline_providers=config.get("providers"),
+        plugin_providers=plugin_provider_profiles,
+    )
     include_tool_docs: bool | None = False if getattr(args, "no_tool_docs", None) else None
     include_inspection_tools: bool | None = (
         True if getattr(args, "inspection_tools", None) else None
@@ -1043,6 +1110,7 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
             global_dir=global_dir,
             target_dir=target_dir,
             registry=registry,
+            model_providers=model_providers,
         ),
         cache_ttl=cache_ttl,
         reasoning_effort=reasoning_effort,
@@ -1063,6 +1131,9 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         docker_pids_limit=docker_pids_limit,
         preset=preset,
         stream=getattr(args, "stream", None),
+        model_providers=model_providers,
+        auth_flows=auth_flows,
+        plugin_provider_profiles=plugin_provider_profiles,
     )
 
 
@@ -1172,8 +1243,10 @@ def _auth_login(
     global_dir: Path,
     registry: dict[str, dict[str, Any]],
     config: dict[str, Any],
+    *,
+    auth_flows: tuple[AuthFlowProvider, ...] | list[AuthFlowProvider] | None = None,
 ) -> int:
-    statuses = inspect_provider_auth_statuses(registry, config, global_dir)
+    statuses = inspect_provider_auth_statuses(registry, config, global_dir, auth_flows=auth_flows)
     if not provider_arg:
         print("Available providers:")
         for index, entry in enumerate(statuses, start=1):
@@ -1189,11 +1262,33 @@ def _auth_login(
         provider_arg = chosen
 
     ok, canonical, error = resolve_auth_provider(
-        provider_arg, registry, config, global_dir, statuses=statuses
+        provider_arg,
+        registry,
+        config,
+        global_dir,
+        statuses=statuses,
+        auth_flows=auth_flows,
     )
     if not ok:
         print(f"❌ {error}", file=sys.stderr)
         return 1
+
+    flow = resolve_auth_flow(canonical, auth_flows)
+    if flow is not None:
+        saved, _, message = login_provider_with_flow(
+            canonical,
+            flow,
+            registry=registry,
+            config=config,
+            global_dir=global_dir,
+            prompt_fn=input,
+            secret_fn=getpass.getpass,
+        )
+        if not saved:
+            print(f"❌ {message}", file=sys.stderr)
+            return 1
+        print(f"✅ {message}")
+        return 0
 
     try:
         api_key = getpass.getpass(f"API key for {canonical}: ")
@@ -1219,11 +1314,15 @@ def _auth_list(
     global_dir: Path,
     registry: dict[str, dict[str, Any]],
     config: dict[str, Any],
+    *,
+    auth_flows: tuple[AuthFlowProvider, ...] | list[AuthFlowProvider] | None = None,
 ) -> int:
     auth_path = get_auth_store_path(global_dir)
     exists_label = "exists" if auth_path and auth_path.is_file() else "not created yet"
     print(f"Credential store: {auth_path} ({exists_label})")
-    for entry in inspect_provider_auth_statuses(registry, config, global_dir):
+    for entry in inspect_provider_auth_statuses(
+        registry, config, global_dir, auth_flows=auth_flows
+    ):
         print(format_provider_auth_line(entry))
     return 0
 
@@ -1262,16 +1361,27 @@ def _run_auth_cli(argv: list[str]) -> int:
 
     layers = ConfigLayers.load(global_dir, target_dir)
     config = layers.merged
+    trust_project_tools, _ = resolve_project_tool_trust(
+        getattr(args, "trust_project_tools", None), layers
+    )
+    model_contrib = _load_cli_model_plugins(
+        layers,
+        global_dir=global_dir,
+        target_dir=target_dir,
+        trust_project_tools=trust_project_tools,
+    )
     registry = load_provider_registry(
         global_dir=global_dir,
         project_dir=target_dir,
         inline_providers=config.get("providers"),
+        plugin_providers=model_contrib.provider_profiles,
     )
+    auth_flows = tuple(model_contrib.auth_flows)
 
     if args.auth_command == "login":
-        return _auth_login(args.provider, global_dir, registry, config)
+        return _auth_login(args.provider, global_dir, registry, config, auth_flows=auth_flows)
     if args.auth_command == "list":
-        return _auth_list(global_dir, registry, config)
+        return _auth_list(global_dir, registry, config, auth_flows=auth_flows)
     if args.auth_command == "logout":
         return _auth_logout(args.provider, global_dir, registry, config)
     parser.print_help()
@@ -1710,7 +1820,9 @@ def _run_acp_cli(
 
         def _harness_factory(cwd: Path, mcp_servers: dict[str, dict[str, Any]]) -> Harness:
             session_model: Model = context.model
-            if isinstance(context.model, HttpChatModel) and context.model_spec is not None:
+            if (
+                isinstance(context.model, HttpChatModel) or bool(context.model_providers)
+            ) and context.model_spec is not None:
                 layers = ConfigLayers.load(
                     context.global_dir,
                     cwd,
@@ -1720,10 +1832,27 @@ def _run_acp_cli(
                     inherit_project=context.preset.inherit_project if context.preset else True,
                 )
                 cfg = layers.merged
+                if cwd != context.target_dir:
+                    sess_contrib = _load_cli_model_plugins(
+                        layers,
+                        global_dir=context.global_dir,
+                        target_dir=cwd,
+                        preset=context.preset,
+                        trust_project_tools=context.trust_project_tools,
+                        plugin_options=context.plugin_args,
+                    )
+                    sess_profiles = {k: dict(v) for k, v in sess_contrib.provider_profiles.items()}
+                    sess_model_providers = tuple(sess_contrib.model_providers)
+                    sess_auth_flows = tuple(sess_contrib.auth_flows)
+                else:
+                    sess_profiles = context.plugin_provider_profiles
+                    sess_model_providers = context.model_providers
+                    sess_auth_flows = context.auth_flows
                 registry = load_provider_registry(
                     global_dir=context.global_dir,
                     project_dir=cwd,
                     inline_providers=cfg.get("providers"),
+                    plugin_providers=sess_profiles,
                 )
                 try:
                     session_model = build_model_from_spec(
@@ -1733,11 +1862,19 @@ def _run_acp_cli(
                         cache_ttl=context.cache_ttl,
                         reasoning_effort=context.reasoning_effort,
                         global_dir=context.global_dir,
+                        model_providers=sess_model_providers,
                     )
                 except Exception:
                     session_model = context.model
             elif isinstance(context.model, ResettableModel):
                 context.model.reset()
+                sess_profiles = context.plugin_provider_profiles
+                sess_model_providers = context.model_providers
+                sess_auth_flows = context.auth_flows
+            else:
+                sess_profiles = context.plugin_provider_profiles
+                sess_model_providers = context.model_providers
+                sess_auth_flows = context.auth_flows
 
             harness = Harness(
                 model=session_model,
@@ -1757,6 +1894,9 @@ def _run_acp_cli(
                 trust_project_tools=context.trust_project_tools,
                 enable_code_mode=context.enable_code_mode,
                 plugin_options=context.plugin_args,
+                model_providers=sess_model_providers,
+                auth_flows=sess_auth_flows,
+                plugin_provider_profiles=sess_profiles,
                 mcp_servers=mcp_servers or None,
                 permission_mode=context.permission_mode,
                 docker_memory=context.docker_memory,
@@ -1854,11 +1994,17 @@ def main(argv: list[str] | None = None) -> None:
     conn = (
         Connection(
             endpoint=context.model.endpoint,
+            provider=getattr(context.model, "provider", None),
             api_key=context.model.api_key,
             model=getattr(context.model, "model", "unknown"),
             auth_scheme=getattr(context.model, "auth_scheme", "bearer") or "bearer",
             auth_options=dict(getattr(context.model, "auth_options", None) or {}),
             auth_error=getattr(context.model, "auth_error", None),
+            auth_record=get_auth_record(
+                context.global_dir,
+                getattr(context.model, "provider", None),
+                aliases=PROVIDER_ALIASES,
+            ),
         )
         if isinstance(context.model, HttpChatModel)
         else Connection(model="offline")
@@ -1900,6 +2046,9 @@ def main(argv: list[str] | None = None) -> None:
         trust_project_tools=context.trust_project_tools,
         enable_code_mode=context.enable_code_mode,
         plugin_options=context.plugin_args,
+        model_providers=context.model_providers,
+        auth_flows=context.auth_flows,
+        plugin_provider_profiles=context.plugin_provider_profiles,
         permission_mode=context.permission_mode,
         docker_memory=context.docker_memory,
         docker_cpus=context.docker_cpus,
