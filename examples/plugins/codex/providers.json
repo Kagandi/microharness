@@ -1,0 +1,10 @@
+{
+  "codex": {
+    "endpoint": "https://chatgpt.com/backend-api/codex/responses",
+    "default_model": "gpt-6-luna",
+    "auth": "oauth",
+    "context_tokens": 272000,
+    "supports_streaming": true,
+    "supports_vision": true
+  }
+}
