@@ -10,7 +10,9 @@ completely protocol-agnostic.
 
 from __future__ import annotations
 
+import copy
 import json
+import math
 import sys
 import threading
 import time
@@ -24,6 +26,7 @@ from typing import Any, TextIO
 
 from core import __version__ as _PACKAGE_VERSION
 from core.commands import resolve_slash_input, split_slash_input
+from core.config import normalize_cache_ttl, normalize_reasoning_effort
 from core.defaults import load_defaults
 from core.editing import apply_text_edit, apply_text_edits
 from core.environment import Environment, GuardedEnvironment
@@ -33,9 +36,11 @@ from core.loop import AgentLoop
 from core.memory import Memory
 from core.model import NonRetryableModelError, RateLimitError
 from core.protocols import (
+    CacheAwareModel,
     CancellableModel,
     Model,
     ModelCancelledError,
+    ReasoningAwareModel,
     StreamingModel,
 )
 from core.session import find_recent_sessions, load_session
@@ -63,7 +68,7 @@ from core.types import (
     parse_image_data_uri,
     render_content_text,
 )
-from core.usage import TokenUsage, normalize_usage
+from core.usage import TokenUsage, extract_usage_cost, normalize_usage
 
 _DEFAULTS = load_defaults()
 
@@ -73,6 +78,9 @@ DEFAULT_ACP_MAX_STEPS_PER_TURN: int = int(_DEFAULTS["acp_max_steps_per_turn"])
 DEFAULT_ACP_MAX_SESSIONS: int = int(_DEFAULTS["acp_max_sessions"])
 DEFAULT_ACP_MAX_MESSAGE_BYTES: int = int(_DEFAULTS["acp_max_message_bytes"])
 DEFAULT_ACP_CANCEL_JOIN_TIMEOUT: float = float(_DEFAULTS["acp_cancel_join_timeout"])
+DEFAULT_ACP_TERMINAL_CLEANUP_TIMEOUT: float = float(_DEFAULTS["acp_terminal_cleanup_timeout"])
+DEFAULT_ACP_SUBAGENT_PROGRESS_MAX_LINES: int = int(_DEFAULTS["acp_subagent_progress_max_lines"])
+ACP_USAGE_COST_CURRENCY: str = str(_DEFAULTS["acp_usage_cost_currency"])
 DEFAULT_ACP_SESSION_LIST_LIMIT: int = int(_DEFAULTS["acp_session_list_limit"])
 DEFAULT_ACP_SESSION_SCAN_LIMIT: int = int(_DEFAULTS["acp_session_scan_limit"])
 
@@ -870,6 +878,7 @@ class AcpClientEnvironment(Environment):
         terminal: bool = False,
         cancel_event: threading.Event | None = None,
         cleanup_timeout: float = DEFAULT_ACP_CANCEL_JOIN_TIMEOUT,
+        terminal_cleanup_timeout: float = DEFAULT_ACP_TERMINAL_CLEANUP_TIMEOUT,
         on_terminal_created: Callable[[str], None] | None = None,
     ):
         self._inner = inner
@@ -880,6 +889,7 @@ class AcpClientEnvironment(Environment):
         self._terminal = bool(terminal)
         self._cancel_event = cancel_event
         self._cleanup_timeout = cleanup_timeout
+        self._terminal_cleanup_timeout = terminal_cleanup_timeout
         self._on_terminal_created = on_terminal_created
         self._diff_local = threading.local()
         self.workspace_dir = inner.workspace_dir
@@ -961,10 +971,18 @@ class AcpClientEnvironment(Environment):
             return
         old_text: str | None = None
         if path.is_file():
-            try:
-                old_text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                old_text = None
+            if self._fs_read:
+                try:
+                    old_text = self._read_text_via_client(path)
+                except ModelCancelledError:
+                    raise
+                except Exception:
+                    old_text = None
+            if old_text is None:
+                try:
+                    old_text = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    old_text = None
         try:
             self._write_text_via_client(path, content)
         except JsonRpcError as exc:
@@ -994,7 +1012,7 @@ class AcpClientEnvironment(Environment):
         except JsonRpcError as exc:
             if exc.code == JSONRPC_METHOD_NOT_FOUND:
                 return self._inner.edit_file(rel_path, old_str, new_str, edits=edits)
-            raise FileNotFoundError(f"File not found: {rel_path}")
+            raise FileNotFoundError(f"File not found ({rel_path}): {exc.message}")
         if edits is not None:
             updated, message = apply_text_edits(content, edits, path_label=rel_path)
             edit_count = len(edits)
@@ -1004,6 +1022,10 @@ class AcpClientEnvironment(Environment):
         try:
             self._write_text_via_client(path, updated)
         except JsonRpcError as exc:
+            if exc.code == JSONRPC_METHOD_NOT_FOUND:
+                self._inner.write_file(rel_path, updated)
+                self._diff_local.last = (str(path), content, updated)
+                return edit_count, message
             raise PermissionError(f"Client failed to write '{rel_path}': {exc.message}")
         self._diff_local.last = (str(path), content, updated)
         return edit_count, message
@@ -1017,12 +1039,14 @@ class AcpClientEnvironment(Environment):
         return None
 
     def _kill_terminal(self, terminal_id: str) -> None:
+        if self._transport.closed:
+            return
         try:
             self._transport.send_request(
                 "terminal/kill",
                 {"sessionId": self._session_id, "terminalId": terminal_id},
                 session_id=self._session_id,
-                timeout=self._cleanup_timeout,
+                timeout=self._terminal_cleanup_timeout,
             )
         except Exception:
             pass
@@ -1103,24 +1127,26 @@ class AcpClientEnvironment(Environment):
         except Exception as exc:
             return 1, f"[Terminal execution error: {exc}]"
         finally:
-            if terminal_id is not None:
+            if terminal_id is not None and not self._transport.closed:
                 try:
                     self._transport.send_request(
                         "terminal/release",
                         {"sessionId": self._session_id, "terminalId": terminal_id},
                         session_id=self._session_id,
-                        timeout=self._cleanup_timeout,
+                        timeout=self._terminal_cleanup_timeout,
                     )
                 except Exception:
                     pass
 
     def _read_terminal_output(self, terminal_id: str) -> str:
+        if self._transport.closed:
+            return ""
         try:
             out_res = self._transport.send_request(
                 "terminal/output",
                 {"sessionId": self._session_id, "terminalId": terminal_id},
                 session_id=self._session_id,
-                timeout=self._cleanup_timeout,
+                timeout=self._terminal_cleanup_timeout,
             )
             if isinstance(out_res, Mapping):
                 return str(out_res.get("output", ""))
@@ -1227,6 +1253,7 @@ class AcpSession:
         self.closed = False
         self.title: str | None = None
         self.updated_at: float = time.time()
+        self.active_model_spec: str | None = None
 
         self.always_allow_actions: set[str] = set()
         self.always_reject_actions: set[str] = set()
@@ -1238,6 +1265,15 @@ class AcpSession:
         self._stream_tool_names: dict[int, str] = {}
         self._stream_emitted_text = False
         self._stream_emitted_reasoning = False
+        self._active_subagent_call_id: str | None = None
+        self._subagent_progress_lines: list[str] = []
+        self._tool_exit_codes: dict[str, int] = {}
+        self._prior_models_cost_usd: float = 0.0
+        self._prior_models_has_cost: bool = False
+        self._reported_cost_usd: float = 0.0
+        self._has_reported_cost: bool = False
+        self._cost_offset_usd: float = 0.0
+        self._cost_cleared_until_next_report: bool = False
 
         self._install_hooks()
 
@@ -1369,21 +1405,52 @@ class AcpSession:
         tool_calls = step_trace.model_response.get("tool_calls") or []
         if not tool_calls:
             return
-        lines: list[str] = []
+        new_lines: list[str] = []
         for call in tool_calls:
             if not isinstance(call, Mapping):
                 continue
             summary = _format_action_summary(
                 str(call.get("name", "")), call.get("arguments", {}), color=False
             )
-            lines.append(f"↳ [{agent_name}] {summary}")
-        if lines:
+            new_lines.append(f"↳ [{agent_name}] {summary}")
+        if not new_lines:
+            return
+
+        with self.lock:
+            parent_call_id = self._active_subagent_call_id
+            if parent_call_id is not None:
+                self._subagent_progress_lines.extend(new_lines)
+                if len(self._subagent_progress_lines) > DEFAULT_ACP_SUBAGENT_PROGRESS_MAX_LINES:
+                    overflow = (
+                        len(self._subagent_progress_lines) - DEFAULT_ACP_SUBAGENT_PROGRESS_MAX_LINES
+                    )
+                    del self._subagent_progress_lines[:overflow]
+                progress_text = "\n".join(self._subagent_progress_lines)
+            else:
+                progress_text = ""
+
+        if parent_call_id is not None:
             self.emit_update(
                 {
-                    "sessionUpdate": "agent_thought_chunk",
-                    "content": {"type": "text", "text": "\n".join(lines) + "\n"},
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": parent_call_id,
+                    "status": "in_progress",
+                    "content": [
+                        {
+                            "type": "content",
+                            "content": {"type": "text", "text": progress_text},
+                        }
+                    ],
                 }
             )
+            return
+
+        self.emit_update(
+            {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": "\n".join(new_lines) + "\n"},
+            }
+        )
 
     def emit_update(self, update: dict[str, Any]) -> None:
         """Emits a ``session/update`` JSON-RPC notification for this session."""
@@ -1397,19 +1464,93 @@ class AcpSession:
         except Exception:
             pass
 
+    def emit_session_info_update(self) -> None:
+        """Emits an ACP ``session_info_update`` notification with title and ``updatedAt``."""
+        self.emit_update(
+            {
+                "sessionUpdate": "session_info_update",
+                "title": self.title,
+                "updatedAt": datetime.fromtimestamp(self.updated_at, tz=timezone.utc).isoformat(),
+            }
+        )
+
+    def _current_model_cost(self) -> tuple[bool, float]:
+        c_stats = self.harness.get_cache_stats() if hasattr(self.harness, "get_cache_stats") else {}
+        if isinstance(c_stats, Mapping) and "total_cost_usd" in c_stats:
+            raw_cost = c_stats.get("total_cost_usd")
+            if (
+                isinstance(raw_cost, (int, float))
+                and not isinstance(raw_cost, bool)
+                and math.isfinite(raw_cost)
+                and raw_cost >= 0.0
+            ):
+                return True, float(raw_cost)
+        if self._has_reported_cost:
+            return True, self._reported_cost_usd
+        return False, 0.0
+
+    def _raw_session_cost(self) -> tuple[bool, float]:
+        has_cur, cur_cost = self._current_model_cost()
+        if not (self._prior_models_has_cost or has_cur):
+            return False, 0.0
+        total = (self._prior_models_cost_usd if self._prior_models_has_cost else 0.0) + cur_cost
+        return True, total
+
+    def _session_cost_usd(self) -> float | None:
+        has_cost, raw_total = self._raw_session_cost()
+        if not has_cost:
+            return None
+        net = max(0.0, raw_total - self._cost_offset_usd)
+        if self._cost_cleared_until_next_report and net <= 0.0:
+            return None
+        return round(net, 8)
+
+    def _record_step_cost(
+        self,
+        model: Model,
+        step_usage: Any,
+        *,
+        subagent_tool: Any = None,
+        sub_cost_before: float = 0.0,
+    ) -> None:
+        reported = False
+        if not isinstance(model, CacheAwareModel):
+            cost = extract_usage_cost(step_usage if isinstance(step_usage, Mapping) else None)
+            if cost is None:
+                cost = extract_usage_cost(getattr(model, "last_usage", None))
+            if cost is not None:
+                self._has_reported_cost = True
+                self._reported_cost_usd += cost
+                reported = True
+            if subagent_tool is not None and getattr(subagent_tool, "has_reported_cost", False):
+                sub_after = float(getattr(subagent_tool, "total_cost_usd", 0.0) or 0.0)
+                sub_delta = max(0.0, sub_after - sub_cost_before)
+                if sub_delta > 0.0 or not self._has_reported_cost:
+                    self._has_reported_cost = True
+                    self._reported_cost_usd += sub_delta
+                    reported = True
+        else:
+            has_cur, cur_cost = self._current_model_cost()
+            if has_cur and (cur_cost > self._cost_offset_usd or step_usage):
+                reported = True
+        if reported:
+            self._cost_cleared_until_next_report = False
+
     def emit_usage_update(self) -> None:
         """Emits an ACP ``usage_update`` notification with context occupancy and limit."""
         used = max(0, int(self.memory.estimated_tokens() or 0))
         size = max(0, int(self.memory.max_context_tokens or 0))
         if size <= 0:
             return
-        self.emit_update(
-            {
-                "sessionUpdate": "usage_update",
-                "used": used,
-                "size": size,
-            }
-        )
+        payload: dict[str, Any] = {
+            "sessionUpdate": "usage_update",
+            "used": used,
+            "size": size,
+        }
+        cost_usd = self._session_cost_usd()
+        if cost_usd is not None:
+            payload["cost"] = {"amount": cost_usd, "currency": ACP_USAGE_COST_CURRENCY}
+        self.emit_update(payload)
 
     def _on_pre_tool(self, ctx: HookContext) -> HookDecision | None:
         call = ctx.tool_call
@@ -1447,6 +1588,9 @@ class AcpSession:
             with self.lock:
                 already_announced = call_id in self._step_announced_tools
                 self._step_announced_tools.add(call_id)
+                if ctx.tool_name == "subagent":
+                    self._active_subagent_call_id = call_id
+                    self._subagent_progress_lines.clear()
 
         payload: dict[str, Any] = {
             "sessionUpdate": "tool_call_update" if already_announced else "tool_call",
@@ -1472,11 +1616,19 @@ class AcpSession:
         else:
             call_id = f"call_{uuid.uuid4().hex[:8]}"
 
+        exit_code = int(ctx.exit_code or 0)
         if active is None or not active.is_child:
             with self.lock:
                 self._step_completed_tools.add(call_id)
+                self._tool_exit_codes[call_id] = exit_code
+                if (
+                    active is not None
+                    and active.tool_name == "subagent"
+                    and self._active_subagent_call_id == call_id
+                ):
+                    self._active_subagent_call_id = None
+                    self._subagent_progress_lines.clear()
 
-        exit_code = int(ctx.exit_code or 0)
         status = "completed" if exit_code == 0 else "failed"
         output = ctx.output or ""
         update: dict[str, Any] = {
@@ -1814,10 +1966,19 @@ class AcpSession:
         if not has_args and key in ("new", "reset"):
             self.memory.reset()
             self.title = None
-            return self._emit_local_reply(
+            self.updated_at = time.time()
+            with self.lock:
+                self._tool_exit_codes.clear()
+            has_cost, raw_total = self._raw_session_cost()
+            if has_cost:
+                self._cost_offset_usd = raw_total
+                self._cost_cleared_until_next_report = True
+            res = self._emit_local_reply(
                 prompt_content,
                 "Started a fresh conversation context (workspace files preserved).",
             )
+            self.emit_session_info_update()
+            return res
 
         if key in ("skill", "skills"):
             outcome = resolve_skill_command(stripped, self._discover_skills())
@@ -1869,8 +2030,10 @@ class AcpSession:
                 )
                 return {"stopReason": "refusal"}
 
+        title_assigned = False
         if self.title is None and raw_label.strip():
             self.title = raw_label.strip()[:60]
+            title_assigned = True
         if self.harness.checkpoint_manager is not None:
             label_text = extract_text(effective_prompt) or render_content_text(effective_prompt)
             self.harness.checkpoint_manager.create(
@@ -1912,6 +2075,11 @@ class AcpSession:
                 self._stream_tool_names.clear()
                 self._stream_emitted_text = False
                 self._stream_emitted_reasoning = False
+                sub_cost_before = (
+                    float(getattr(subagent_tool, "total_cost_usd", 0.0) or 0.0)
+                    if subagent_tool is not None
+                    else 0.0
+                )
 
                 self.loop.on_stream = self._on_stream_event if use_stream else None
                 try:
@@ -1919,6 +2087,12 @@ class AcpSession:
                 except ModelCancelledError:
                     self._flush_unclosed_step_tools()
                     self.memory.drop_incomplete_tool_turn()
+                    self._record_step_cost(
+                        model,
+                        None,
+                        subagent_tool=subagent_tool,
+                        sub_cost_before=sub_cost_before,
+                    )
                     self.emit_usage_update()
                     return self._build_prompt_response(
                         "cancelled", turn_usage, subagent_tool, sub_start
@@ -1931,7 +2105,17 @@ class AcpSession:
                 self.step_index += 1
                 self._emit_non_streamed_step_text(step_trace)
                 turn_usage = turn_usage + normalize_usage(getattr(step_trace, "usage", None))
+                self._record_step_cost(
+                    model,
+                    getattr(step_trace, "usage", None),
+                    subagent_tool=subagent_tool,
+                    sub_cost_before=sub_cost_before,
+                )
                 self.emit_usage_update()
+                if title_assigned:
+                    self.updated_at = time.time()
+                    self.emit_session_info_update()
+                    title_assigned = False
 
                 post_outcome = getattr(self.loop, "last_post_step_outcome", None)
                 if isinstance(post_outcome, HookOutcome) and post_outcome.messages:
@@ -1976,6 +2160,9 @@ class AcpSession:
             raise JsonRpcError(ACP_SERVER_ERROR, f"Prompt execution failed: {exc}") from exc
         finally:
             self._tool_stack().clear()
+            with self.lock:
+                self._active_subagent_call_id = None
+                self._subagent_progress_lines.clear()
             if isinstance(model, CancellableModel):
                 model.set_cancel_probe(None)
             self.loop.on_stream = prev_on_stream
@@ -1996,6 +2183,56 @@ class AcpSession:
             self.memory.drop_incomplete_tool_turn()
             self.emit_usage_update()
         return self._build_prompt_response(stop_reason, turn_usage, subagent_tool, sub_start)
+
+    def _model_capability_profile(self) -> tuple[bool, str | None, bool, str | None]:
+        """Returns ``(supports_reasoning, reasoning_format, supports_cache, cache_strategy)``."""
+        model = getattr(self.harness, "model", None)
+        supports_reasoning = isinstance(model, ReasoningAwareModel)
+        supports_cache = isinstance(model, CacheAwareModel)
+
+        raw_rf = getattr(model, "reasoning_format", None)
+        reasoning_format = (
+            raw_rf.strip().lower() if isinstance(raw_rf, str) and raw_rf.strip() else None
+        )
+        raw_cs = getattr(model, "cache_strategy", None)
+        cache_strategy = (
+            raw_cs.strip().lower() if isinstance(raw_cs, str) and raw_cs.strip() else None
+        )
+
+        if reasoning_format is None or cache_strategy is None:
+            provider_raw = getattr(model, "provider", None)
+            registry = getattr(self.harness, "provider_registry", None)
+            if isinstance(provider_raw, str) and isinstance(registry, Mapping):
+                profile = registry.get(provider_raw.strip().lower())
+                if isinstance(profile, Mapping):
+                    if reasoning_format is None:
+                        prof_rf = profile.get("reasoning_format")
+                        if isinstance(prof_rf, str) and prof_rf.strip():
+                            reasoning_format = prof_rf.strip().lower()
+                    if cache_strategy is None:
+                        prof_cs = profile.get("cache_strategy")
+                        if isinstance(prof_cs, str) and prof_cs.strip():
+                            cache_strategy = prof_cs.strip().lower()
+
+        return supports_reasoning, reasoning_format, supports_cache, cache_strategy
+
+    def _allowed_thought_values(
+        self, supports_reasoning: bool, reasoning_format: str | None
+    ) -> tuple[str, ...] | None:
+        if not supports_reasoning or reasoning_format == "none":
+            return None
+        if reasoning_format in ("standard", "explicit_none"):
+            return ("off", "low", "medium", "high")
+        return tuple(opt["value"] for opt in _THOUGHT_LEVEL_OPTIONS)
+
+    def _allowed_cache_values(
+        self, supports_cache: bool, cache_strategy: str | None
+    ) -> tuple[str, ...] | None:
+        if not supports_cache or cache_strategy == "none":
+            return None
+        if cache_strategy in ("gateway_auto", "openai_breakpoint", "implicit"):
+            return ("5m", "off")
+        return tuple(opt["value"] for opt in _CACHE_TTL_OPTIONS)
 
     def build_session_state(self) -> dict[str, Any]:
         """Builds ACP ``models``, ``modes``, and ``configOptions`` payloads for this session."""
@@ -2040,17 +2277,31 @@ class AcpSession:
             ]
             current_model_id = "default"
 
+        supports_reasoning, reasoning_format, supports_cache, cache_strategy = (
+            self._model_capability_profile()
+        )
+        allowed_thoughts = self._allowed_thought_values(supports_reasoning, reasoning_format)
+        allowed_cache = self._allowed_cache_values(supports_cache, cache_strategy)
+
         raw_effort = self.harness.get_reasoning_effort()
         current_effort = raw_effort if isinstance(raw_effort, str) and raw_effort else "off"
-        effort_options = [dict(opt) for opt in _THOUGHT_LEVEL_OPTIONS]
-        if all(opt["value"] != current_effort for opt in effort_options):
-            effort_options.append(
-                {
-                    "value": current_effort,
-                    "name": f"{current_effort} tokens",
-                    "description": "Custom reasoning token budget",
-                }
-            )
+        effort_options: list[dict[str, str]] = []
+        if allowed_thoughts is not None:
+            allowed_thought_set = set(allowed_thoughts)
+            effort_options = [
+                dict(opt) for opt in _THOUGHT_LEVEL_OPTIONS if opt["value"] in allowed_thought_set
+            ]
+            if all(opt["value"] != current_effort for opt in effort_options):
+                if current_effort.isdigit():
+                    effort_options.append(
+                        {
+                            "value": current_effort,
+                            "name": f"{current_effort} tokens",
+                            "description": "Custom reasoning token budget",
+                        }
+                    )
+                else:
+                    current_effort = "high" if "high" in allowed_thought_set else "off"
 
         current_mode = self.harness.get_permission_mode()
         mode_options = [dict(opt) for opt in _PERMISSION_MODE_OPTIONS]
@@ -2066,17 +2317,25 @@ class AcpSession:
         current_cache_ttl = (
             raw_cache_ttl if isinstance(raw_cache_ttl, str) and raw_cache_ttl else "off"
         )
-        cache_options = [dict(opt) for opt in _CACHE_TTL_OPTIONS]
-        if all(opt["value"] != current_cache_ttl for opt in cache_options):
-            cache_options.append(
-                {
-                    "value": current_cache_ttl,
-                    "name": current_cache_ttl,
-                    "description": "Custom prompt cache TTL",
-                }
-            )
+        cache_options: list[dict[str, str]] = []
+        if allowed_cache is not None:
+            allowed_cache_set = set(allowed_cache)
+            cache_options = [
+                dict(opt) for opt in _CACHE_TTL_OPTIONS if opt["value"] in allowed_cache_set
+            ]
+            if all(opt["value"] != current_cache_ttl for opt in cache_options):
+                if current_cache_ttl not in ("5m", "1h", "off"):
+                    cache_options.append(
+                        {
+                            "value": current_cache_ttl,
+                            "name": current_cache_ttl,
+                            "description": "Custom prompt cache TTL",
+                        }
+                    )
+                else:
+                    current_cache_ttl = "5m" if "5m" in allowed_cache_set else "off"
 
-        config_options = [
+        config_options: list[dict[str, Any]] = [
             {
                 "id": "model",
                 "name": "Model",
@@ -2092,16 +2351,21 @@ class AcpSession:
                     }
                     for m in model_entries
                 ],
-            },
-            {
-                "id": "thought_level",
-                "name": "Effort",
-                "description": "Reasoning / thinking effort level",
-                "category": "thought_level",
-                "type": "select",
-                "currentValue": current_effort,
-                "options": effort_options,
-            },
+            }
+        ]
+        if allowed_thoughts is not None:
+            config_options.append(
+                {
+                    "id": "thought_level",
+                    "name": "Effort",
+                    "description": "Reasoning / thinking effort level",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": current_effort,
+                    "options": effort_options,
+                }
+            )
+        config_options.append(
             {
                 "id": "mode",
                 "name": "Permission Mode",
@@ -2110,17 +2374,20 @@ class AcpSession:
                 "type": "select",
                 "currentValue": current_mode,
                 "options": mode_options,
-            },
-            {
-                "id": "cache_ttl",
-                "name": "Prompt Cache",
-                "description": "Prompt caching TTL duration",
-                "category": "cache_ttl",
-                "type": "select",
-                "currentValue": current_cache_ttl,
-                "options": cache_options,
-            },
-        ]
+            }
+        )
+        if allowed_cache is not None:
+            config_options.append(
+                {
+                    "id": "cache_ttl",
+                    "name": "Prompt Cache",
+                    "description": "Prompt caching TTL duration",
+                    "category": "cache_ttl",
+                    "type": "select",
+                    "currentValue": current_cache_ttl,
+                    "options": cache_options,
+                }
+            )
 
         return {
             "models": {
@@ -2144,10 +2411,64 @@ class AcpSession:
     def apply_config_option(self, config_id: str, value: str) -> list[dict[str, Any]]:
         """Updates a session config option (model, thought_level, or mode) and notifies client."""
         if config_id == "model":
+            has_cost, cur_cost = self._current_model_cost()
             ok, msg, _ = self.harness.switch_model(value)
             if not ok:
                 raise JsonRpcError(JSONRPC_INVALID_PARAMS, msg)
+            self.active_model_spec = value
+            if has_cost:
+                self._prior_models_cost_usd += cur_cost
+                self._prior_models_has_cost = True
+                self._reported_cost_usd = 0.0
+                self._has_reported_cost = False
+            supports_reasoning, reasoning_format, supports_cache, cache_strategy = (
+                self._model_capability_profile()
+            )
+            allowed_thoughts = self._allowed_thought_values(supports_reasoning, reasoning_format)
+            cur_effort = self.harness.get_reasoning_effort()
+            if (
+                allowed_thoughts is not None
+                and isinstance(cur_effort, str)
+                and cur_effort
+                and cur_effort not in allowed_thoughts
+                and not cur_effort.isdigit()
+            ):
+                clamped_effort = "high" if "high" in allowed_thoughts else "off"
+                self.harness.set_reasoning_effort(clamped_effort)
+            allowed_cache = self._allowed_cache_values(supports_cache, cache_strategy)
+            cur_cache_stats = (
+                self.harness.get_cache_stats() if hasattr(self.harness, "get_cache_stats") else {}
+            )
+            cur_ttl = (
+                cur_cache_stats.get("cache_ttl")
+                if isinstance(cur_cache_stats, Mapping)
+                else getattr(self.harness, "cache_ttl", None)
+            )
+            if (
+                allowed_cache is not None
+                and isinstance(cur_ttl, str)
+                and cur_ttl not in allowed_cache
+            ):
+                clamped_ttl = "5m" if "5m" in allowed_cache else "off"
+                self.harness.set_cache_ttl(clamped_ttl)
         elif config_id in ("thought_level", "reasoning", "effort"):
+            supports_reasoning, reasoning_format, _, _ = self._model_capability_profile()
+            allowed_thoughts = self._allowed_thought_values(supports_reasoning, reasoning_format)
+            if allowed_thoughts is None:
+                raise JsonRpcError(
+                    JSONRPC_INVALID_PARAMS,
+                    "Active model does not support configurable 'thought_level'.",
+                )
+            try:
+                normalized_effort = normalize_reasoning_effort(value)
+            except ValueError as exc:
+                raise JsonRpcError(JSONRPC_INVALID_PARAMS, str(exc)) from exc
+            canonical_effort = normalized_effort if normalized_effort is not None else "off"
+            if canonical_effort not in allowed_thoughts and not canonical_effort.isdigit():
+                raise JsonRpcError(
+                    JSONRPC_INVALID_PARAMS,
+                    f"Unsupported thought_level '{value}' for active model; allowed: {', '.join(allowed_thoughts)}.",
+                )
             try:
                 self.harness.set_reasoning_effort(value)
             except ValueError as exc:
@@ -2164,6 +2485,23 @@ class AcpSession:
                 }
             )
         elif config_id in ("cache_ttl", "cache"):
+            _, _, supports_cache, cache_strategy = self._model_capability_profile()
+            allowed_cache = self._allowed_cache_values(supports_cache, cache_strategy)
+            if allowed_cache is None:
+                raise JsonRpcError(
+                    JSONRPC_INVALID_PARAMS,
+                    "Active model does not support configurable 'cache_ttl'.",
+                )
+            try:
+                normalized_ttl = normalize_cache_ttl(value)
+            except ValueError as exc:
+                raise JsonRpcError(JSONRPC_INVALID_PARAMS, str(exc)) from exc
+            canonical_ttl = normalized_ttl if normalized_ttl is not None else "off"
+            if canonical_ttl not in allowed_cache:
+                raise JsonRpcError(
+                    JSONRPC_INVALID_PARAMS,
+                    f"Unsupported cache_ttl '{value}' for active model; allowed: {', '.join(allowed_cache)}.",
+                )
             try:
                 self.harness.set_cache_ttl(value)
             except ValueError as exc:
@@ -2185,8 +2523,19 @@ class AcpSession:
             self.emit_usage_update()
         return config_options
 
-    def replay_history(self, messages: Sequence[Message]) -> None:
+    def replay_history(
+        self,
+        messages: Sequence[Message],
+        *,
+        tool_exit_codes: Mapping[str, int] | None = None,
+    ) -> None:
         """Replays persisted messages to the ACP client during ``session/load``."""
+        with self.lock:
+            merged_exit_codes: dict[str, int] = dict(self._tool_exit_codes)
+        if tool_exit_codes:
+            for k, v in tool_exit_codes.items():
+                if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool):
+                    merged_exit_codes[k] = v
         tool_results_by_id: dict[str, Message] = {
             m.tool_call_id: m for m in messages if m.role == "tool" and m.tool_call_id
         }
@@ -2221,7 +2570,13 @@ class AcpSession:
                 for call in msg.tool_calls or []:
                     args = call.arguments if isinstance(call.arguments, dict) else {}
                     t_msg = tool_results_by_id.get(call.id)
-                    status = "completed" if t_msg is not None else "failed"
+                    exit_code = merged_exit_codes.get(call.id)
+                    if t_msg is None:
+                        status = "failed"
+                    elif exit_code is not None and exit_code != 0:
+                        status = "failed"
+                    else:
+                        status = "completed"
                     update: dict[str, Any] = {
                         "sessionUpdate": "tool_call",
                         "toolCallId": call.id,
@@ -2235,7 +2590,10 @@ class AcpSession:
                         update["locations"] = locations
                     if t_msg is not None:
                         t_text = render_content_text(t_msg.content)
-                        update["rawOutput"] = {"output": t_text}
+                        raw_out: dict[str, Any] = {"output": t_text}
+                        if exit_code is not None:
+                            raw_out["exitCode"] = exit_code
+                        update["rawOutput"] = raw_out
                         if t_text:
                             update["content"] = [
                                 {
@@ -2433,7 +2791,7 @@ class AcpServer:
             "protocolVersion": ACP_PROTOCOL_VERSION,
             "agentCapabilities": {
                 "loadSession": True,
-                "sessionCapabilities": {"close": {}, "list": {}},
+                "sessionCapabilities": {"close": {}, "fork": {}, "list": {}},
                 "promptCapabilities": {
                     "image": True,
                     "audio": False,
@@ -2474,6 +2832,46 @@ class AcpServer:
             self._sessions[session_id] = session
         return {"sessionId": session_id, **session.build_session_state()}
 
+    def _resolve_persisted_session_meta(
+        self,
+        messages: Sequence[Message],
+        meta: Mapping[str, Any],
+        explicit_cwd: Path | None,
+    ) -> tuple[Path, str, dict[str, int] | None]:
+        """Extracts resolved workspace ``cwd``, title, and recorded tool exit codes."""
+        target_cwd = explicit_cwd
+        if target_cwd is None:
+            meta_ws = meta.get("workspace")
+            if isinstance(meta_ws, str) and meta_ws.strip() and Path(meta_ws).is_dir():
+                target_cwd = Path(meta_ws).resolve()
+            else:
+                target_cwd = self._default_cwd
+
+        task_meta = meta.get("task")
+        loaded_title = (
+            str(task_meta.get("instruction") or "").strip()
+            if isinstance(task_meta, Mapping)
+            else ""
+        )
+        if not loaded_title:
+            for msg in messages:
+                if msg.role == "user":
+                    loaded_title = (extract_text(msg.content) or "").strip()
+                    if loaded_title:
+                        break
+
+        raw_exit_codes = meta.get("tool_exit_codes")
+        tool_exit_codes = (
+            {
+                k: v
+                for k, v in raw_exit_codes.items()
+                if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
+            }
+            if isinstance(raw_exit_codes, Mapping)
+            else None
+        )
+        return target_cwd, loaded_title, tool_exit_codes
+
     def handle_session_load(self, params: Mapping[str, Any]) -> dict[str, Any]:
         raw_sid = params.get("sessionId")
         if not isinstance(raw_sid, str) or not raw_sid.strip():
@@ -2503,20 +2901,21 @@ class AcpServer:
         probe_cwd = explicit_cwd or self._default_cwd
         runs_dir = self._resolve_runs_dir(probe_cwd)
 
-        messages, meta = load_session(runs_dir, explicit_cwd, session_id)
+        messages, meta = load_session(
+            runs_dir,
+            explicit_cwd,
+            session_id,
+            search_limit=DEFAULT_ACP_SESSION_SCAN_LIMIT,
+        )
         if not messages or meta.get("error"):
             raise JsonRpcError(
                 ACP_SESSION_NOT_FOUND,
                 str(meta.get("error") or f"Session '{session_id}' not found."),
             )
 
-        target_cwd = explicit_cwd
-        if target_cwd is None:
-            meta_ws = meta.get("workspace")
-            if isinstance(meta_ws, str) and meta_ws.strip() and Path(meta_ws).is_dir():
-                target_cwd = Path(meta_ws).resolve()
-            else:
-                target_cwd = self._default_cwd
+        target_cwd, loaded_title, tool_exit_codes = self._resolve_persisted_session_meta(
+            messages, meta, explicit_cwd
+        )
 
         with self._sessions_lock:
             if len(self._sessions) >= self._max_sessions:
@@ -2535,25 +2934,227 @@ class AcpServer:
             messages, refresh_system_prompt=session.memory.system_prompt
         )
         session.step_index = int(meta.get("total_steps") or 0) + 1
-        task_meta = meta.get("task")
-        loaded_title = (
-            str(task_meta.get("instruction") or "").strip()
-            if isinstance(task_meta, Mapping)
-            else ""
-        )
-        if not loaded_title:
-            for msg in messages:
-                if msg.role == "user":
-                    loaded_title = (extract_text(msg.content) or "").strip()
-                    if loaded_title:
-                        break
         if loaded_title:
             session.title = loaded_title[:60]
+        if tool_exit_codes:
+            with session.lock:
+                session._tool_exit_codes.update(tool_exit_codes)
         with self._sessions_lock:
             self._sessions[session_id] = session
 
-        session.replay_history(messages)
+        session.replay_history(messages, tool_exit_codes=tool_exit_codes)
         return session.build_session_state()
+
+    @staticmethod
+    def _forked_title(base_title: str | None) -> str | None:
+        if not base_title:
+            return None
+        clean = base_title.strip()
+        if not clean:
+            return None
+        if clean.endswith(" (fork)"):
+            return clean[:60]
+        suffix = " (fork)"
+        return f"{clean[: max(0, 60 - len(suffix))]}{suffix}"
+
+    def _ensure_session_capacity(self) -> None:
+        with self._sessions_lock:
+            if len(self._sessions) >= self._max_sessions:
+                raise JsonRpcError(
+                    ACP_SERVER_ERROR,
+                    f"Maximum active ACP sessions ({self._max_sessions}) reached.",
+                )
+
+    def _fork_active_session(
+        self,
+        existing: AcpSession,
+        *,
+        source_session_id: str,
+        explicit_cwd: Path | None,
+        mcp_servers: dict[str, dict[str, Any]],
+        checkpoint_id: int | None,
+    ) -> tuple[str, AcpSession]:
+        with existing.lock:
+            if existing.closed:
+                raise JsonRpcError(
+                    ACP_SESSION_NOT_FOUND, f"Session '{source_session_id}' is closed."
+                )
+            if existing.turn_active:
+                raise JsonRpcError(
+                    JSONRPC_INVALID_REQUEST,
+                    f"Session '{source_session_id}' has an active prompt turn.",
+                )
+            messages = [copy.deepcopy(m) for m in existing.memory.get_messages()]
+            modified_files = set(existing.memory.modified_files)
+            calibrated_prompt = existing.memory._calibrated_prompt_tokens
+            calibrated_raw = existing.memory._calibrated_raw_tokens
+            if checkpoint_id is not None:
+                cp_mgr = getattr(existing.harness, "checkpoint_manager", None)
+                cp = cp_mgr.get_checkpoint(checkpoint_id) if cp_mgr is not None else None
+                if cp is None:
+                    raise JsonRpcError(
+                        JSONRPC_INVALID_PARAMS,
+                        f"Checkpoint '{checkpoint_id}' not found on session '{source_session_id}'.",
+                    )
+                if cp.memory_len is not None:
+                    messages = messages[: cp.memory_len]
+                modified_files = set(cp.modified_files)
+                calibrated_prompt = None
+                calibrated_raw = None
+            target_cwd = explicit_cwd or existing.cwd
+            source_title = existing.title
+            if not source_title:
+                derived = self._session_title_from_memory(existing)
+                source_title = None if derived == "New session" else derived
+            source_step_index = existing.step_index
+            source_model_spec = existing.active_model_spec
+            source_effort = existing.harness.get_reasoning_effort()
+            source_mode = existing.harness.get_permission_mode()
+            source_cache_stats = (
+                existing.harness.get_cache_stats()
+                if hasattr(existing.harness, "get_cache_stats")
+                else {}
+            )
+            source_cache_ttl = (
+                source_cache_stats.get("cache_ttl")
+                if isinstance(source_cache_stats, Mapping)
+                else getattr(existing.harness, "cache_ttl", None)
+            )
+            always_allow = set(existing.always_allow_actions)
+            always_reject = set(existing.always_reject_actions)
+            tool_exit_codes = dict(existing._tool_exit_codes)
+
+        self._ensure_session_capacity()
+        new_session_id = f"sess_{uuid.uuid4().hex[:12]}"
+        forked = self._create_session_runtime(
+            session_id=new_session_id,
+            cwd=target_cwd,
+            mcp_servers=mcp_servers,
+            task_id=f"acp_fork_{new_session_id}",
+        )
+        if source_model_spec:
+            ok_sw, _, _ = forked.harness.switch_model(source_model_spec)
+            if ok_sw:
+                forked.active_model_spec = source_model_spec
+        if source_effort is not None:
+            try:
+                forked.harness.set_reasoning_effort(source_effort)
+            except ValueError:
+                pass
+        try:
+            forked.harness.set_permission_mode(source_mode)
+        except ValueError:
+            pass
+        if source_cache_ttl is not None:
+            try:
+                forked.harness.set_cache_ttl(source_cache_ttl)
+            except ValueError:
+                pass
+        forked.memory.restore_messages(messages, refresh_system_prompt=forked.memory.system_prompt)
+        forked.memory.modified_files = modified_files
+        forked.memory._calibrated_prompt_tokens = calibrated_prompt
+        forked.memory._calibrated_raw_tokens = calibrated_raw
+        forked.step_index = source_step_index
+        forked.title = self._forked_title(source_title)
+        forked.always_allow_actions = always_allow
+        forked.always_reject_actions = always_reject
+        forked._tool_exit_codes = tool_exit_codes
+        return new_session_id, forked
+
+    def _fork_persisted_session(
+        self,
+        *,
+        source_session_id: str,
+        explicit_cwd: Path | None,
+        mcp_servers: dict[str, dict[str, Any]],
+    ) -> tuple[str, AcpSession]:
+        probe_cwd = explicit_cwd or self._default_cwd
+        runs_dir = self._resolve_runs_dir(probe_cwd)
+        messages, meta = load_session(
+            runs_dir,
+            explicit_cwd,
+            source_session_id,
+            search_limit=DEFAULT_ACP_SESSION_SCAN_LIMIT,
+        )
+        if not messages or meta.get("error"):
+            raise JsonRpcError(
+                ACP_SESSION_NOT_FOUND,
+                str(meta.get("error") or f"Session '{source_session_id}' not found."),
+            )
+        target_cwd, loaded_title, tool_exit_codes = self._resolve_persisted_session_meta(
+            messages, meta, explicit_cwd
+        )
+        self._ensure_session_capacity()
+        new_session_id = f"sess_{uuid.uuid4().hex[:12]}"
+        forked = self._create_session_runtime(
+            session_id=new_session_id,
+            cwd=target_cwd,
+            mcp_servers=mcp_servers,
+            task_id=f"acp_fork_{new_session_id}",
+        )
+        forked.memory.restore_messages(messages, refresh_system_prompt=forked.memory.system_prompt)
+        forked.step_index = int(meta.get("total_steps") or 0) + 1
+        forked.title = self._forked_title(loaded_title)
+        if tool_exit_codes:
+            forked._tool_exit_codes.update(tool_exit_codes)
+        return new_session_id, forked
+
+    def handle_session_fork(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        raw_sid = params.get("sessionId")
+        if not isinstance(raw_sid, str) or not raw_sid.strip():
+            raise JsonRpcError(
+                JSONRPC_INVALID_PARAMS,
+                "Invalid 'sessionId': expected a non-empty string.",
+            )
+        source_session_id = raw_sid.strip()
+        mcp_servers = sanitize_acp_mcp_servers(params.get("mcpServers"))
+
+        raw_cwd = params.get("cwd")
+        explicit_cwd = _validate_session_cwd(raw_cwd) if raw_cwd is not None else None
+
+        raw_cp = params.get("checkpointId")
+        checkpoint_id: int | None = None
+        if raw_cp is not None:
+            if isinstance(raw_cp, bool) or not isinstance(raw_cp, int) or raw_cp < 1:
+                raise JsonRpcError(
+                    JSONRPC_INVALID_PARAMS,
+                    "Invalid 'checkpointId': expected a positive integer.",
+                )
+            checkpoint_id = raw_cp
+
+        with self._sessions_lock:
+            existing = self._sessions.get(source_session_id)
+
+        if existing is not None:
+            new_session_id, forked = self._fork_active_session(
+                existing,
+                source_session_id=source_session_id,
+                explicit_cwd=explicit_cwd,
+                mcp_servers=mcp_servers,
+                checkpoint_id=checkpoint_id,
+            )
+        else:
+            if checkpoint_id is not None:
+                raise JsonRpcError(
+                    JSONRPC_INVALID_PARAMS,
+                    "Invalid 'checkpointId': checkpoint forking is only supported on active sessions.",
+                )
+            new_session_id, forked = self._fork_persisted_session(
+                source_session_id=source_session_id,
+                explicit_cwd=explicit_cwd,
+                mcp_servers=mcp_servers,
+            )
+
+        with self._sessions_lock:
+            if len(self._sessions) >= self._max_sessions:
+                forked.close()
+                raise JsonRpcError(
+                    ACP_SERVER_ERROR,
+                    f"Maximum active ACP sessions ({self._max_sessions}) reached.",
+                )
+            self._sessions[new_session_id] = forked
+
+        return {"sessionId": new_session_id, **forked.build_session_state()}
 
     def _resolve_runs_dir(self, probe_cwd: Path | None = None) -> Path:
         if self._runs_dir is not None:
@@ -2921,6 +3522,15 @@ class AcpServer:
                 if loaded_session is not None:
                     loaded_session.emit_available_commands()
                     loaded_session.emit_usage_update()
+            elif method == "session/fork":
+                res = self.handle_session_fork(params)
+                self.transport.send_response(req_id, res)
+                with self._sessions_lock:
+                    forked_session = self._sessions.get(res["sessionId"])
+                if forked_session is not None:
+                    forked_session.emit_available_commands()
+                    forked_session.emit_usage_update()
+                    forked_session.emit_session_info_update()
             elif method == "session/list":
                 self.transport.send_response(req_id, self.handle_session_list(params))
             elif method == "session/set_config_option":

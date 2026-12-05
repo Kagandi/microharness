@@ -1279,6 +1279,49 @@ class TestSubagentInteractiveAndTUI(unittest.TestCase):
             self.assertIn("max_steps_exceeded in 2 step(s)", out_fail)
             self.assertIn("fallback_line", out_fail)
 
+    def test_subagent_cost_rollup_avoids_double_counting_copied_endpoint_model(self):
+        """Invariant: EndpointAwareModel copy resets prior cost before accumulating child cost onto parent."""
+        from core.usage import UsageTelemetry
+
+        class _CostAwareEndpointModel(UsageTelemetry):
+            endpoint = "https://openrouter.ai/api/v1"
+            model = "parent-model"
+
+            def __init__(self):
+                self._init_cache_telemetry()
+                self.calls = 0
+
+            def generate(self, messages, tools):
+                self.calls += 1
+                self._update_usage({"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.002})
+                return "child done", []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "ws"
+            logs = root / "logs"
+            ws.mkdir()
+            logs.mkdir()
+            env = Environment(workspace_dir=ws, logs_dir=logs)
+            registry = ToolRegistry(env=env)
+            registry.register(ReadFileTool(env))
+            subagents = discover_subagents(ws, None)
+
+            parent_model = _CostAwareEndpointModel()
+            parent_model._update_usage(
+                {"prompt_tokens": 100, "completion_tokens": 20, "cost": 0.01}
+            )
+            tool = SubagentTool(
+                env=env,
+                parent_registry=registry,
+                subagents=subagents,
+                model_getter=lambda: parent_model,
+            )
+            code, _ = tool.execute(agent="explore", task="Inspect")
+            self.assertEqual(code, 0)
+            self.assertAlmostEqual(tool.total_cost_usd, 0.002, places=8)
+            self.assertAlmostEqual(parent_model.total_cost_usd, 0.012, places=8)
+
 
 if __name__ == "__main__":
     unittest.main()

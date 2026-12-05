@@ -447,7 +447,7 @@ class TestAcpServerIntegration(unittest.TestCase):
                         "protocolVersion": ACP_PROTOCOL_VERSION,
                         "agentCapabilities": {
                             "loadSession": True,
-                            "sessionCapabilities": {"close": {}, "list": {}},
+                            "sessionCapabilities": {"close": {}, "fork": {}, "list": {}},
                             "promptCapabilities": {
                                 "image": True,
                                 "audio": False,
@@ -2992,7 +2992,7 @@ for line in sys.stdin:
             err4 = client.recv()
             self.assertEqual(err4["error"]["code"], JSONRPC_INVALID_PARAMS)
 
-            # Subagent step progress emits agent_thought_chunk updates
+            # Subagent step progress emits tool_call_update on parent subagent toolCallId
             client.send(
                 {
                     "jsonrpc": "2.0",
@@ -3006,15 +3006,27 @@ for line in sys.stdin:
             )
             resp5, notifs5 = client.recv_until_id(5)
             self.assertEqual(resp5["result"]["stopReason"], "end_turn")
+            parent_progress_updates = [
+                n["params"]["update"]
+                for n in notifs5
+                if n["params"]["update"].get("sessionUpdate") == "tool_call_update"
+                and n["params"]["update"].get("toolCallId") == "s1"
+                and n["params"]["update"].get("status") == "in_progress"
+            ]
+            self.assertTrue(
+                any(
+                    "↳ [explore]" in block.get("content", {}).get("text", "")
+                    for upd in parent_progress_updates
+                    for block in upd.get("content", [])
+                ),
+                msg=f"Expected parent subagent progress update, got {parent_progress_updates!r}",
+            )
             thought_texts = [
                 n["params"]["update"]["content"]["text"]
                 for n in notifs5
                 if n["params"]["update"].get("sessionUpdate") == "agent_thought_chunk"
             ]
-            self.assertTrue(
-                any("↳ [explore]" in text for text in thought_texts),
-                msg=f"Expected subagent progress thought chunk, got {thought_texts!r}",
-            )
+            self.assertFalse(any("↳ [explore]" in text for text in thought_texts))
             # Child tool call sharing ID "s1" is scoped ("s1:s1") and does not clobber parent "s1"
             tool_starts = [
                 n["params"]["update"]
@@ -3030,6 +3042,984 @@ for line in sys.stdin:
             self.assertEqual([t["toolCallId"] for t in tool_starts], ["s1", "s1:s1"])
             self.assertEqual([t["toolCallId"] for t in tool_ends], ["s1:s1", "s1"])
             self.assertEqual(client.server._sessions[sid]._tool_stack(), [])
+        finally:
+            client.close()
+
+    def test_usage_update_surfaces_gateway_cost_across_model_switch_and_reset(self):
+        class _CostReportingModel(MockModel):
+            def __init__(self, script, step_costs):
+                super().__init__(script=script, cache_ttl="5m")
+                self._step_costs = list(step_costs)
+
+            def generate(self, messages, tools):
+                cost = self._step_costs.pop(0) if self._step_costs else None
+                usage: dict[str, Any] = {"prompt_tokens": 1000, "completion_tokens": 100}
+                if cost is not None:
+                    usage["cost"] = cost
+                self._update_usage(usage)
+                return super().generate(messages, tools)
+
+        model_a = _CostReportingModel(
+            script=[("First answer", []), ("Second answer", [])],
+            step_costs=[0.0015, 0.0025],
+        )
+        model_b = _CostReportingModel(
+            script=[("Switched answer", [])],
+            step_costs=[0.003],
+        )
+
+        def _factory(cwd: Path, mcp_servers: dict[str, dict[str, Any]]) -> Harness:
+            h = Harness(
+                model=model_a,
+                workspace_dir=cwd,
+                runs_dir=self.runs_dir,
+                max_context_tokens=100000,
+                include_tool_docs=False,
+                checkpoints=False,
+                verbose=False,
+            )
+            h.merged_config["models"] = {"alpha": "mock-a", "beta": "mock-b"}
+
+            def _switch(spec):
+                if spec == "beta":
+                    h.model = model_b
+                    if h.active_loop is not None:
+                        h.active_loop.model = model_b
+                    return True, "Switched to beta", model_b
+                return False, f"Unknown model {spec}", h.model
+
+            h.switch_model = _switch  # type: ignore[method-assign]
+            return h
+
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=_factory,
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+            client.recv()  # available_commands_update
+            initial_usage = client.recv()["params"]["update"]
+            self.assertNotIn("cost", initial_usage)
+
+            # Turn 1: cost = 0.0015
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Hi"}]},
+                }
+            )
+            _, notifs3 = client.recv_until_id(3)
+            u3 = [
+                n["params"]["update"]
+                for n in notifs3
+                if n["params"]["update"].get("sessionUpdate") == "usage_update"
+            ]
+            self.assertEqual(u3[-1]["cost"], {"amount": 0.0015, "currency": "USD"})
+
+            # Switch model mid-session; cost preserves prior 0.0015 before Turn 2 adds 0.003
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/set_config_option",
+                    "params": {"sessionId": sid, "configId": "model", "value": "beta"},
+                }
+            )
+            _, notifs4 = client.recv_until_id(4)
+            u4 = [
+                n["params"]["update"]
+                for n in notifs4
+                if n["params"]["update"].get("sessionUpdate") == "usage_update"
+            ]
+            self.assertEqual(u4[-1]["cost"], {"amount": 0.0015, "currency": "USD"})
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Again"}]},
+                }
+            )
+            _, notifs5 = client.recv_until_id(5)
+            u5 = [
+                n["params"]["update"]
+                for n in notifs5
+                if n["params"]["update"].get("sessionUpdate") == "usage_update"
+            ]
+            self.assertEqual(u5[-1]["cost"], {"amount": 0.0045, "currency": "USD"})
+
+            # /new clears accumulated cost until next reported step
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "/new"}]},
+                }
+            )
+            _, notifs6 = client.recv_until_id(6)
+            u6 = [
+                n["params"]["update"]
+                for n in notifs6
+                if n["params"]["update"].get("sessionUpdate") == "usage_update"
+            ]
+            self.assertNotIn("cost", u6[-1])
+        finally:
+            client.close()
+
+    def test_parallel_subagent_progress_routes_to_parent_tool_call(self):
+        (self.ws / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+        class _ParallelSubagentModel(MockModel):
+            def __init__(self):
+                super().__init__(script=[])
+                self._lock = threading.Lock()
+                self._parent_done = False
+
+            def generate(self, messages, tools):
+                tool_names = {t["function"]["name"] for t in tools}
+                if "subagent" in tool_names:
+                    with self._lock:
+                        if not self._parent_done:
+                            self._parent_done = True
+                            return (
+                                "Launching parallel subagents",
+                                [
+                                    ToolCall(
+                                        id="p1",
+                                        name="subagent",
+                                        arguments={
+                                            "tasks": [
+                                                {"agent": "explore", "task": "Task A"},
+                                                {"agent": "reviewer", "task": "Task B"},
+                                            ]
+                                        },
+                                    )
+                                ],
+                            )
+                    return "Parallel complete.", []
+                # Child subagents run glob once, then return summary
+                if len(messages) == 2:
+                    return (
+                        "Inspecting",
+                        [ToolCall(id="child_glob", name="glob", arguments={"pattern": "*.py"})],
+                    )
+                return "Child finished.", []
+
+        model = _ParallelSubagentModel()
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: model, checkpoints=False),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+            client.recv()
+            client.recv()
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "Run parallel"}],
+                    },
+                }
+            )
+            resp, notifs = client.recv_until_id(3)
+            self.assertEqual(resp["result"]["stopReason"], "end_turn")
+            parent_updates = [
+                n["params"]["update"]
+                for n in notifs
+                if n["params"]["update"].get("sessionUpdate") == "tool_call_update"
+                and n["params"]["update"].get("toolCallId") == "p1"
+                and n["params"]["update"].get("status") == "in_progress"
+            ]
+            combined = "\n".join(
+                block.get("content", {}).get("text", "")
+                for upd in parent_updates
+                for block in upd.get("content", [])
+            )
+            self.assertIn("↳ [explore]", combined)
+            self.assertIn("↳ [reviewer]", combined)
+            thought_texts = [
+                n["params"]["update"]["content"]["text"]
+                for n in notifs
+                if n["params"]["update"].get("sessionUpdate") == "agent_thought_chunk"
+            ]
+            self.assertFalse(any("↳ [" in t for t in thought_texts))
+        finally:
+            client.close()
+
+    def test_acp_client_env_unsaved_write_diff_and_edit_write_fallback(self):
+        from core.acp import AcpClientEnvironment, JsonRpcTransport
+        from core.environment import Environment
+
+        (self.ws / "existing.py").write_text("disk = 1\n", encoding="utf-8")
+
+        c2s_r_fd, c2s_w_fd = os.pipe()
+        s2c_r_fd, s2c_w_fd = os.pipe()
+        c2s_r = os.fdopen(c2s_r_fd, "r", encoding="utf-8", buffering=1)
+        c2s_w = os.fdopen(c2s_w_fd, "w", encoding="utf-8", buffering=1)
+        s2c_r = os.fdopen(s2c_r_fd, "r", encoding="utf-8", buffering=1)
+        s2c_w = os.fdopen(s2c_w_fd, "w", encoding="utf-8", buffering=1)
+        transport = JsonRpcTransport(c2s_r, s2c_w, io.StringIO())
+        acp_env = AcpClientEnvironment(
+            Environment(workspace_dir=self.ws),
+            transport=transport,
+            session_id="sess_edge",
+            fs_read=True,
+            fs_write=True,
+            terminal=True,
+        )
+
+        def _client_loop():
+            while True:
+                line = s2c_r.readline()
+                if not line:
+                    break
+                req = json.loads(line)
+                if req["method"] == "fs/read_text_file":
+                    c2s_w.write(
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": {"content": "unsaved = 1\n"},
+                            }
+                        )
+                        + "\n"
+                    )
+                    c2s_w.flush()
+                elif req["method"] == "fs/write_text_file":
+                    if req["params"]["path"].endswith("existing.py"):
+                        c2s_w.write(
+                            json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {}}) + "\n"
+                        )
+                    else:
+                        c2s_w.write(
+                            json.dumps(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": req["id"],
+                                    "error": {"code": JSONRPC_METHOD_NOT_FOUND, "message": "nope"},
+                                }
+                            )
+                            + "\n"
+                        )
+                    c2s_w.flush()
+
+        def _reader_loop():
+            while True:
+                line = transport.read_next_line()
+                if line is None:
+                    break
+                transport.handle_incoming_response(json.loads(line))
+
+        t_client = threading.Thread(target=_client_loop, daemon=True)
+        t_reader = threading.Thread(target=_reader_loop, daemon=True)
+        t_client.start()
+        t_reader.start()
+        try:
+            # write_file on an existing file reads unsaved buffer oldText via fs/read_text_file
+            acp_env.write_file("existing.py", "unsaved = 2\n")
+            abs_existing = str((self.ws / "existing.py").resolve())
+            self.assertEqual(
+                acp_env.pop_last_diff(abs_existing), ("unsaved = 1\n", "unsaved = 2\n")
+            )
+
+            # edit_file falls back to inner.write_file if fs/write_text_file returns -32601
+            (self.ws / "fallback.py").write_text("disk = 1\n", encoding="utf-8")
+            count, _ = acp_env.edit_file("fallback.py", "unsaved = 1\n", "unsaved = 9\n")
+            self.assertEqual(count, 1)
+            self.assertEqual((self.ws / "fallback.py").read_text(encoding="utf-8"), "unsaved = 9\n")
+        finally:
+            transport.close()
+            for f in (c2s_w, s2c_w, c2s_r, s2c_r):
+                try:
+                    f.close()
+                except Exception:
+                    pass
+            t_client.join(timeout=1.0)
+            t_reader.join(timeout=1.0)
+
+    def test_session_load_replays_failed_tool_exit_codes(self):
+        run_id = "run_failed_tool_replay"
+        run_dir = self.runs_dir / run_id
+        run_dir.mkdir(parents=True)
+        trace_payload = {
+            "task": {"id": run_id, "instruction": "Check test"},
+            "workspace": str(self.ws),
+            "total_steps": 1,
+            "finish_reason": "completed",
+            "steps": [
+                {
+                    "step_index": 1,
+                    "prompt_messages": [{"role": "user", "content": "Check test"}],
+                    "model_response": {
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "tc_fail", "name": "bash", "arguments": {"command": "exit 2"}},
+                            {"id": "tc_ok", "name": "bash", "arguments": {"command": "echo ok"}},
+                        ],
+                    },
+                    "tool_results": [
+                        {"call_id": "tc_fail", "output": "boom", "exit_code": 2},
+                        {"call_id": "tc_ok", "output": "ok\n", "exit_code": 0},
+                    ],
+                }
+            ],
+            "messages": [
+                {"role": "user", "content": "Check test"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "tc_fail",
+                            "type": "function",
+                            "function": {"name": "bash", "arguments": '{"command": "exit 2"}'},
+                        },
+                        {
+                            "id": "tc_ok",
+                            "type": "function",
+                            "function": {"name": "bash", "arguments": '{"command": "echo ok"}'},
+                        },
+                    ],
+                },
+                {"role": "tool", "content": "boom", "tool_call_id": "tc_fail"},
+                {"role": "tool", "content": "ok\n", "tool_call_id": "tc_ok"},
+            ],
+        }
+        (run_dir / "trace.json").write_text(json.dumps(trace_payload), encoding="utf-8")
+
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: MockModel(script=[])),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/load",
+                    "params": {"sessionId": run_id, "cwd": str(self.ws)},
+                }
+            )
+            resp, notifs = client.recv_until_id(2)
+            self.assertIn("models", resp["result"])
+            client.recv()
+            client.recv()
+
+            replayed_tools = {
+                n["params"]["update"]["toolCallId"]: n["params"]["update"]
+                for n in notifs
+                if n["params"]["update"].get("sessionUpdate") == "tool_call"
+            }
+            self.assertEqual(replayed_tools["tc_fail"]["status"], "failed")
+            self.assertEqual(
+                replayed_tools["tc_fail"]["rawOutput"],
+                {"output": "boom", "exitCode": 2},
+            )
+            self.assertEqual(replayed_tools["tc_ok"]["status"], "completed")
+            self.assertEqual(
+                replayed_tools["tc_ok"]["rawOutput"],
+                {"output": "ok\n", "exitCode": 0},
+            )
+        finally:
+            client.close()
+
+    def test_background_shell_with_acp_permission_and_close_cleanup(self):
+        model = MockModel(
+            script=[
+                (
+                    "Start bg server",
+                    [
+                        ToolCall(
+                            id="bg1",
+                            name="bg_start",
+                            arguments={
+                                "command": f"{sys.executable} -c 'import time; time.sleep(60)'",
+                                "name": "sleeper",
+                                "wait_seconds": 0.1,
+                            },
+                        )
+                    ],
+                ),
+                ("Started.", []),
+            ]
+        )
+
+        def _ask_factory(cwd: Path, mcp_servers: dict[str, dict[str, Any]]) -> Harness:
+            return Harness(
+                model=model,
+                workspace_dir=cwd,
+                runs_dir=self.runs_dir,
+                permission_mode="ask",
+                include_tool_docs=False,
+                checkpoints=False,
+                verbose=False,
+            )
+
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=_ask_factory,
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": 1,
+                        "clientCapabilities": {
+                            "fs": {"readTextFile": True, "writeTextFile": True},
+                            "terminal": True,
+                        },
+                    },
+                }
+            )
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+            client.recv()
+            client.recv()
+
+            bg_provider = next(
+                p
+                for p in client.server._sessions[sid].harness._active_tool_providers
+                if getattr(p, "name", "") == "background_shell"
+            )
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "Launch bg"}],
+                    },
+                }
+            )
+            perm_seen = False
+            while True:
+                msg = client.recv()
+                if msg.get("id") == 3 and "method" not in msg:
+                    self.assertEqual(msg["result"]["stopReason"], "end_turn")
+                    break
+                if msg.get("method") == "session/request_permission":
+                    perm_seen = True
+                    client.send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {
+                                "outcome": {"outcome": "selected", "optionId": "allow_once"}
+                            },
+                        }
+                    )
+            self.assertTrue(perm_seen)
+            handles = list(bg_provider._handles.values())
+            self.assertEqual(len(handles), 1)
+            self.assertTrue(handles[0].is_running())
+
+            # Closing ACP session tears down background_shell processes deterministically
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/close",
+                    "params": {"sessionId": sid},
+                }
+            )
+            close_resp = client.recv()
+            self.assertEqual(close_resp["result"], {})
+            self.assertFalse(handles[0].is_running())
+        finally:
+            client.close()
+
+    def test_session_fork_active_checkpoint_persisted_and_session_info_update(self):
+        seen_prompts_per_turn: list[list[str]] = []
+
+        class _RecordingModel(MockModel):
+            def generate(self, messages, tools):
+                seen_prompts_per_turn.append([str(m.content) for m in messages if m.role == "user"])
+                return super().generate(messages, tools)
+
+        model = _RecordingModel(
+            script=[
+                ("Turn 1 answer", []),
+                ("Turn 2 answer", []),
+                ("Forked full answer", []),
+                ("Forked cp1 answer", []),
+                ("Forked persisted answer", []),
+            ]
+        )
+
+        model.model = "mock-a"
+
+        def _fork_factory(cwd: Path, mcp_servers: dict[str, dict[str, Any]]) -> Harness:
+            h = Harness(
+                model=model,
+                workspace_dir=cwd,
+                runs_dir=self.runs_dir,
+                include_tool_docs=False,
+                checkpoints=True,
+                verbose=False,
+            )
+            h.merged_config["models"] = {"alpha": "mock-a", "beta": "mock-b"}
+
+            def _switch(spec):
+                if spec == "alpha":
+                    h.model.model = "mock-a"
+                    return True, "Switched to alpha", h.model
+                if spec == "beta":
+                    h.model.model = "mock-b"
+                    return True, "Switched to beta", h.model
+                return False, f"Unknown {spec}", h.model
+
+            h.switch_model = _switch  # type: ignore[method-assign]
+            return h
+
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=_fork_factory,
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            init_resp = client.recv()["result"]
+            self.assertEqual(
+                init_resp["agentCapabilities"]["sessionCapabilities"],
+                {"close": {}, "fork": {}, "list": {}},
+            )
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+            client.recv()
+            client.recv()
+
+            # Configure parent session before forking
+            for req_id, cid, val in [
+                (3, "model", "beta"),
+                (4, "thought_level", "high"),
+                (5, "mode", "ask"),
+                (6, "cache_ttl", "1h"),
+            ]:
+                client.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "session/set_config_option",
+                        "params": {"sessionId": sid, "configId": cid, "value": val},
+                    }
+                )
+                client.recv_until_id(req_id)
+
+            # Turn 1 sets title and emits session_info_update
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "Plan alpha"}],
+                    },
+                }
+            )
+            _, notifs7 = client.recv_until_id(7)
+            info7 = [
+                n["params"]["update"]
+                for n in notifs7
+                if n["params"]["update"].get("sessionUpdate") == "session_info_update"
+            ]
+            self.assertEqual(len(info7), 1)
+            self.assertEqual(info7[0]["title"], "Plan alpha")
+            self.assertIn("updatedAt", info7[0])
+
+            # Turn 2 adds second prompt + checkpoint #2; title stays "Plan alpha"
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "Refine beta"}],
+                    },
+                }
+            )
+            _, notifs8 = client.recv_until_id(8)
+            self.assertFalse(
+                any(
+                    n["params"]["update"].get("sessionUpdate") == "session_info_update"
+                    for n in notifs8
+                )
+            )
+
+            # Fork active session (full memory + propagated config)
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "session/fork",
+                    "params": {"sessionId": sid},
+                }
+            )
+            fork_resp = client.recv()["result"]
+            fork_sid = fork_resp["sessionId"]
+            self.assertNotEqual(fork_sid, sid)
+            fork_cfg = {opt["id"]: opt["currentValue"] for opt in fork_resp["configOptions"]}
+            self.assertEqual(fork_cfg["model"], "beta")
+            self.assertEqual(fork_cfg["thought_level"], "high")
+            self.assertEqual(fork_cfg["mode"], "ask")
+            self.assertEqual(fork_cfg["cache_ttl"], "1h")
+            self.assertEqual(
+                client.recv()["params"]["update"]["sessionUpdate"], "available_commands_update"
+            )
+            self.assertEqual(client.recv()["params"]["update"]["sessionUpdate"], "usage_update")
+            fork_info = client.recv()["params"]["update"]
+            self.assertEqual(fork_info["sessionUpdate"], "session_info_update")
+            self.assertEqual(fork_info["title"], "Plan alpha (fork)")
+
+            # Prompting full fork includes both prior turns without mutating parent
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": fork_sid,
+                        "prompt": [{"type": "text", "text": "Fork step"}],
+                    },
+                }
+            )
+            client.recv_until_id(10)
+            self.assertEqual(seen_prompts_per_turn[-1], ["Plan alpha", "Refine beta", "Fork step"])
+            self.assertEqual(
+                [
+                    str(m.content)
+                    for m in client.server._sessions[sid].memory.get_messages()
+                    if m.role == "user"
+                ],
+                ["Plan alpha", "Refine beta"],
+            )
+
+            # Fork active session at checkpointId=1 slices memory before Turn 1
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "session/fork",
+                    "params": {"sessionId": sid, "checkpointId": 1},
+                }
+            )
+            cp_fork_sid = client.recv()["result"]["sessionId"]
+            client.recv()
+            client.recv()
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": cp_fork_sid,
+                        "prompt": [{"type": "text", "text": "Branch at 1"}],
+                    },
+                }
+            )
+            client.recv_until_id(12)
+            self.assertEqual(seen_prompts_per_turn[-1], ["Branch at 1"])
+
+            # /new emits session_info_update with title=None
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 13,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "/new"}]},
+                }
+            )
+            _, notifs13 = client.recv_until_id(13)
+            reset_info = [
+                n["params"]["update"]
+                for n in notifs13
+                if n["params"]["update"].get("sessionUpdate") == "session_info_update"
+            ]
+            self.assertEqual(len(reset_info), 1)
+            self.assertIsNone(reset_info[0]["title"])
+
+            # Persisted session fork from trace.json
+            persisted_dir = self.runs_dir / "persisted_src"
+            persisted_dir.mkdir(parents=True)
+            (persisted_dir / "trace.json").write_text(
+                json.dumps(
+                    {
+                        "task": {"id": "persisted_src", "instruction": "Saved task"},
+                        "workspace": str(self.ws),
+                        "total_steps": 1,
+                        "messages": [
+                            {"role": "user", "content": "Saved task"},
+                            {"role": "assistant", "content": "Saved reply"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 14,
+                    "method": "session/fork",
+                    "params": {"sessionId": "persisted_src"},
+                }
+            )
+            pf_sid = client.recv()["result"]["sessionId"]
+            client.recv()
+            client.recv()
+            pf_info = client.recv()["params"]["update"]
+            self.assertEqual(pf_info["title"], "Saved task (fork)")
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 15,
+                    "method": "session/prompt",
+                    "params": {"sessionId": pf_sid, "prompt": [{"type": "text", "text": "Next"}]},
+                }
+            )
+            client.recv_until_id(15)
+            self.assertEqual(seen_prompts_per_turn[-1], ["Saved task", "Next"])
+
+            # Negative cases for session/fork
+            for req_id, params, expected_code in [
+                (16, {"sessionId": ""}, JSONRPC_INVALID_PARAMS),
+                (17, {"sessionId": sid, "checkpointId": True}, JSONRPC_INVALID_PARAMS),
+                (18, {"sessionId": sid, "checkpointId": 999}, JSONRPC_INVALID_PARAMS),
+                (19, {"sessionId": "persisted_src", "checkpointId": 1}, JSONRPC_INVALID_PARAMS),
+                (20, {"sessionId": "missing_session"}, ACP_SESSION_NOT_FOUND),
+            ]:
+                client.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "session/fork",
+                        "params": params,
+                    }
+                )
+                self.assertEqual(client.recv()["error"]["code"], expected_code)
+        finally:
+            client.close()
+
+    def test_model_aware_config_options_adapt_on_model_switch(self):
+        class _CapabilityModel(MockModel):
+            def __init__(self, name: str, *, reasoning_format: str, cache_strategy: str):
+                super().__init__(script=[], cache_ttl="1h", reasoning_effort="xhigh")
+                self.model = name
+                self.provider = name
+                self.reasoning_format = reasoning_format
+                self.cache_strategy = cache_strategy
+
+        openrouter_m = _CapabilityModel(
+            "or-sonnet", reasoning_format="openrouter", cache_strategy="anthropic_block"
+        )
+        openai_m = _CapabilityModel(
+            "openai-4o", reasoning_format="standard", cache_strategy="implicit"
+        )
+        ollama_m = _CapabilityModel("ollama-local", reasoning_format="none", cache_strategy="none")
+
+        def _cap_factory(cwd: Path, mcp_servers: dict[str, dict[str, Any]]) -> Harness:
+            h = Harness(
+                model=openrouter_m,
+                workspace_dir=cwd,
+                runs_dir=self.runs_dir,
+                cache_ttl="1h",
+                reasoning_effort="xhigh",
+                include_tool_docs=False,
+                checkpoints=False,
+                verbose=False,
+            )
+            h.merged_config["models"] = {
+                "or-sonnet": "or-sonnet",
+                "openai-4o": "openai-4o",
+                "ollama-local": "ollama-local",
+            }
+            mapping = {
+                "or-sonnet": openrouter_m,
+                "openai-4o": openai_m,
+                "ollama-local": ollama_m,
+            }
+
+            def _switch(spec):
+                target = mapping.get(spec)
+                if target is None:
+                    return False, f"Unknown {spec}", h.model
+                target.set_reasoning_effort(h.reasoning_effort)
+                target.set_cache_ttl(h.cache_ttl)
+                h.model = target
+                if h.active_loop is not None:
+                    h.active_loop.model = target
+                return True, f"Switched to {spec}", target
+
+            h.switch_model = _switch  # type: ignore[method-assign]
+            return h
+
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=_cap_factory,
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            new_res = client.recv()["result"]
+            sid = new_res["sessionId"]
+            client.recv()
+            client.recv()
+
+            cfg0 = {opt["id"]: opt for opt in new_res["configOptions"]}
+            self.assertEqual(
+                [o["value"] for o in cfg0["thought_level"]["options"]],
+                ["off", "low", "medium", "high", "xhigh", "max"],
+            )
+            self.assertEqual(cfg0["thought_level"]["currentValue"], "xhigh")
+            self.assertEqual(
+                [o["value"] for o in cfg0["cache_ttl"]["options"]],
+                ["5m", "1h", "off"],
+            )
+            self.assertEqual(cfg0["cache_ttl"]["currentValue"], "1h")
+
+            # Switching to standard/implicit clamps xhigh->high & 1h->5m and narrows options
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/set_config_option",
+                    "params": {"sessionId": sid, "configId": "model", "value": "openai-4o"},
+                }
+            )
+            resp3, _ = client.recv_until_id(3)
+            cfg3 = {opt["id"]: opt for opt in resp3["result"]["configOptions"]}
+            self.assertEqual(
+                [o["value"] for o in cfg3["thought_level"]["options"]],
+                ["off", "low", "medium", "high"],
+            )
+            self.assertEqual(cfg3["thought_level"]["currentValue"], "high")
+            self.assertEqual(
+                [o["value"] for o in cfg3["cache_ttl"]["options"]],
+                ["5m", "off"],
+            )
+            self.assertEqual(cfg3["cache_ttl"]["currentValue"], "5m")
+
+            # Negative cases on standard/implicit model: xhigh and 1h are rejected
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/set_config_option",
+                    "params": {"sessionId": sid, "configId": "thought_level", "value": "xhigh"},
+                }
+            )
+            self.assertEqual(client.recv()["error"]["code"], JSONRPC_INVALID_PARAMS)
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "session/set_config_option",
+                    "params": {"sessionId": sid, "configId": "cache_ttl", "value": "1h"},
+                }
+            )
+            self.assertEqual(client.recv()["error"]["code"], JSONRPC_INVALID_PARAMS)
+
+            # Switching to reasoning_format='none' + cache_strategy='none' omits both options
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "session/set_config_option",
+                    "params": {"sessionId": sid, "configId": "model", "value": "ollama-local"},
+                }
+            )
+            resp6, _ = client.recv_until_id(6)
+            cfg6 = {opt["id"]: opt for opt in resp6["result"]["configOptions"]}
+            self.assertNotIn("thought_level", cfg6)
+            self.assertNotIn("cache_ttl", cfg6)
+            self.assertIn("model", cfg6)
+            self.assertIn("mode", cfg6)
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "session/set_config_option",
+                    "params": {"sessionId": sid, "configId": "thought_level", "value": "low"},
+                }
+            )
+            self.assertEqual(client.recv()["error"]["code"], JSONRPC_INVALID_PARAMS)
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "session/set_config_option",
+                    "params": {"sessionId": sid, "configId": "cache_ttl", "value": "5m"},
+                }
+            )
+            self.assertEqual(client.recv()["error"]["code"], JSONRPC_INVALID_PARAMS)
         finally:
             client.close()
 

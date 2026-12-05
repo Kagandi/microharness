@@ -114,6 +114,13 @@ class CheckpointManager:
     def latest(self) -> Checkpoint | None:
         return self._stack[-1] if self._stack else None
 
+    def get_checkpoint(self, checkpoint_id: int) -> Checkpoint | None:
+        """Returns a recorded checkpoint by its numeric ``id``, or ``None``."""
+        for cp in self._stack:
+            if cp.id == checkpoint_id:
+                return cp
+        return None
+
     def _storage_root(self) -> Path:
         if self._explicit_storage_dir is not None:
             self._explicit_storage_dir.mkdir(parents=True, exist_ok=True)

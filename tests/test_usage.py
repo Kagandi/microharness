@@ -1,6 +1,13 @@
 import unittest
 
-from core.usage import TokenUsage, UsageTelemetry, normalize_usage, sum_usage, summarize_run_usage
+from core.usage import (
+    TokenUsage,
+    UsageTelemetry,
+    extract_usage_cost,
+    normalize_usage,
+    sum_usage,
+    summarize_run_usage,
+)
 
 
 class TestNormalizeUsage(unittest.TestCase):
@@ -149,6 +156,44 @@ class TestUsageTelemetry(unittest.TestCase):
         model._update_usage({"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 30}})
         model._update_usage({"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 30}})
         self.assertEqual(model.get_cache_stats()["cache_hit_rate_pct"], 30.0)
+        self.assertNotIn("total_cost_usd", model.get_cache_stats())
+
+    def test_extract_usage_cost_and_telemetry_accumulation(self):
+        """Invariant: extract_usage_cost parses valid USD costs and rejects malformed/non-USD inputs."""
+        self.assertEqual(extract_usage_cost({"cost": 0.0125}), 0.0125)
+        self.assertEqual(extract_usage_cost({"total_cost": "0.5"}), 0.5)
+        self.assertEqual(extract_usage_cost({"cost_usd": 0}), 0.0)
+        self.assertEqual(
+            extract_usage_cost({"cost": {"amount": 0.25, "currency": "usd"}}),
+            0.25,
+        )
+        # Negative cases
+        self.assertIsNone(extract_usage_cost(None))
+        self.assertIsNone(extract_usage_cost({}))
+        self.assertIsNone(extract_usage_cost({"cost": True}))
+        self.assertIsNone(extract_usage_cost({"cost": -0.01}))
+        self.assertIsNone(extract_usage_cost({"cost": float("nan")}))
+        self.assertIsNone(extract_usage_cost({"cost": float("inf")}))
+        self.assertIsNone(extract_usage_cost({"cost": {"amount": 1.0, "currency": "EUR"}}))
+        self.assertIsNone(extract_usage_cost({"cost": "not-a-number"}))
+
+        model = TelemetryModel()
+        model._update_usage({"prompt_tokens": 10, "cost": 0.0015})
+        model._update_usage({"prompt_tokens": 20, "cost": 0.0025})
+        stats = model.get_cache_stats()
+        self.assertEqual(stats["total_cost_usd"], 0.004)
+        self.assertEqual(
+            model.get_last_step_usage(),
+            {
+                "prompt_tokens": 20,
+                "completion_tokens": 0,
+                "cached_tokens": 0,
+                "cache_hit_rate_pct": 0.0,
+            },
+        )
+        model.reset()
+        self.assertNotIn("total_cost_usd", model.get_cache_stats())
+        self.assertEqual(model.total_cost_usd, 0.0)
 
 
 if __name__ == "__main__":
