@@ -217,6 +217,58 @@ class TestTracer(unittest.TestCase):
         self.assertIn("- **Tokens**: 1,200 in (600 cached - 50.0% hit rate), 80 out", md_text)
         self.assertIn("### Step 1 (1.25s · 1,200 in [600 cached - 50.0%], 80 out)", md_text)
 
+    def test_tracer_derives_cache_hit_rate_when_omitted_and_rejects_empty_usage(self):
+        """Tracer computes cache hit % from token counts when plugin/model omits cache_hit_rate_pct."""
+        import io
+        import sys
+
+        from core.tracer import _token_suffix
+        from core.types import StepTrace
+
+        # Negative/boundary cases
+        self.assertEqual(_token_suffix({}), "")
+        self.assertEqual(_token_suffix({"prompt_tokens": 0, "completion_tokens": 0}), "")
+        self.assertEqual(
+            _token_suffix({"prompt_tokens": 0, "completion_tokens": 25, "cached_tokens": 100}),
+            " · 0 in (100 cached - 0.0%), 25 out",
+        )
+
+        # Positive case: usage omits cache_hit_rate_pct and uses raw prompt/cached keys
+        temp_dir = Path(tempfile.mkdtemp(prefix="test_tracer_derived_rate_"))
+        task = Task(id="derived_rate_task", instruction="Test derived cache rate")
+        tracer = Tracer(task=task, output_dir=temp_dir, verbose=True)
+
+        step = StepTrace(
+            step_index=1,
+            prompt_messages=[],
+            model_response={"content": "Done", "tool_calls": []},
+            tool_results=[],
+            duration_s=0.5,
+            usage={
+                "input_tokens": 2910,
+                "output_tokens": 98,
+                "cached_tokens": 2688,
+            },
+        )
+
+        captured_stdout = io.StringIO()
+        orig_stdout = sys.stdout
+        try:
+            sys.stdout = captured_stdout
+            tracer.record_step(step)
+        finally:
+            sys.stdout = orig_stdout
+
+        self.assertIn("2,910 in (2,688 cached - 92.4%), 98 out", captured_stdout.getvalue())
+
+        _, md_path = tracer.finalize(
+            finish_reason="completed",
+            telemetry={"prompt_tokens": 2910, "completion_tokens": 98, "cached_tokens": 2688},
+        )
+        md_text = md_path.read_text(encoding="utf-8")
+        self.assertIn("- **Tokens**: 2,910 in (2,688 cached - 92.4% hit rate), 98 out", md_text)
+        self.assertIn("### Step 1 (0.50s · 2,910 in [2,688 cached - 92.4%], 98 out)", md_text)
+
     def test_tracer_compact_mode_intermediate_and_final_steps(self):
         """Invariant: In compact mode, intermediate steps render as 1-liners and final step prints full response."""
         import io
