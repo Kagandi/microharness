@@ -1,4 +1,4 @@
-# microharness (`v0.4.1` · Beta)
+# microharness (`v0.5.0` · Beta)
 
 **A minimalist, zero-dependency, and pluggable AI agent microframework in Python.**
 
