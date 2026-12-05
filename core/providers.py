@@ -32,7 +32,7 @@ from core.auth_store import (
 )
 from core.config import _coerce_bool, read_jsonc
 from core.defaults import load_defaults
-from core.protocols import AuthFlowProvider, Model, ModelProvider
+from core.protocols import AuthFlowProvider, Model, ModelCatalogProvider, ModelProvider
 
 PROVIDER_ALIASES: dict[str, str] = {
     "google_ai_studio": "google-ai-studio",
@@ -341,19 +341,122 @@ def _discovered_models(
     return entries
 
 
+def _normalize_catalog_entry(
+    item: Any,
+    default_provider: str,
+    registry: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Normalizes one item returned by :meth:`ModelCatalogProvider.list_models`."""
+    if isinstance(item, str):
+        clean = item.strip()
+        if not clean:
+            return None
+        if "/" not in clean and default_provider:
+            entry = _entry_from_string(f"{default_provider}/{clean}", clean, registry)
+            if not entry.get("provider"):
+                entry["provider"] = default_provider
+            return entry
+        entry = _entry_from_string(clean, clean, registry)
+        if not entry.get("provider") and default_provider:
+            entry["provider"] = default_provider
+        return entry
+
+    if not isinstance(item, Mapping):
+        return None
+    raw_model = item.get("model") or item.get("id") or item.get("slug") or item.get("name")
+    if not isinstance(raw_model, str) or not raw_model.strip():
+        return None
+    model = raw_model.strip()
+    raw_provider = item.get("provider") or _provider_prefix(model) or default_provider
+    provider = raw_provider.strip() if isinstance(raw_provider, str) else default_provider
+    raw_name = item.get("name") or item.get("alias")
+    name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else ""
+    if not name:
+        name = f"{provider}/{model}" if provider and "/" not in model else model
+    merged_spec: dict[str, Any] = {**dict(item), "model": model, "provider": provider}
+    entry = _entry_from_mapping(name, merged_spec)
+    ctx = item.get("max_context_tokens") or item.get("context_tokens") or item.get("context_window")
+    if type(ctx) is int and ctx > 0:
+        entry["max_context_tokens"] = ctx
+    if isinstance(item.get("supports_vision"), bool):
+        entry["supports_vision"] = item["supports_vision"]
+    return entry
+
+
+def _collect_catalog_models(
+    model_providers: Sequence[Any],
+    *,
+    config: dict[str, Any],
+    registry: dict[str, dict[str, Any]],
+    global_dir: Any = None,
+) -> list[dict[str, Any]]:
+    """Queries registered :class:`ModelCatalogProvider` plugins safely."""
+    collected: list[dict[str, Any]] = []
+    for provider_impl in model_providers:
+        if not isinstance(provider_impl, ModelCatalogProvider):
+            continue
+        default_provider = str(getattr(provider_impl, "name", "") or "").strip()
+        try:
+            raw_items = provider_impl.list_models(
+                config=config,
+                registry=registry,
+                global_dir=global_dir,
+            )
+        except Exception:
+            continue
+        if not raw_items:
+            continue
+        for item in raw_items:
+            entry = _normalize_catalog_entry(item, default_provider, registry)
+            if entry is not None:
+                collected.append(entry)
+    return collected
+
+
 def get_available_models_from_config(
     config: dict[str, Any],
     registry: dict[str, dict[str, Any]] | None = None,
+    *,
+    model_providers: Sequence[Any] | None = None,
+    global_dir: Any = None,
 ) -> list[dict[str, Any]]:
-    """Extracts a structured list of available models from config and the provider registry.
+    """Extracts a structured list of available models from config, registry, and plugins.
 
     Supports:
     1. ``config['models']`` as a list: ``["gpt-4o", "claude-3-5-sonnet", ...]``
     2. ``config['models']`` as a dict: ``{"fast": "gemini-2.5-flash", "smart": {"model": "gpt-4o"}}``
     3. Fallback: ``config['model']`` plus each provider's ``default_model``.
+    4. Optional dynamic catalogs from registered :class:`ModelCatalogProvider` instances.
     """
     resolved = load_builtin_providers() if registry is None else registry
-    return _configured_models(config, resolved) or _discovered_models(config, resolved)
+    configured = _configured_models(config, resolved)
+    from_configured = bool(configured)
+    entries = list(configured) if from_configured else _discovered_models(config, resolved)
+    if not model_providers:
+        return entries
+
+    catalog = _collect_catalog_models(
+        model_providers,
+        config=config,
+        registry=resolved,
+        global_dir=global_dir,
+    )
+    if not catalog:
+        return entries
+
+    index_by_name = {
+        entry["name"].lower(): idx for idx, entry in enumerate(entries) if entry.get("name")
+    }
+    for item in catalog:
+        key = item["name"].lower()
+        existing_idx = index_by_name.get(key)
+        if existing_idx is not None:
+            if not from_configured:
+                entries[existing_idx] = item
+            continue
+        index_by_name[key] = len(entries)
+        entries.append(item)
+    return entries
 
 
 @dataclass(frozen=True)
@@ -1268,8 +1371,15 @@ def resolve_model_spec(
         return False, "", "Model specification cannot be empty."
 
     registry = registry or {}
-    by_alias = {m["name"].lower(): m["name"] for m in available}
-    by_model_id = {m.get("model", "").lower(): m["name"] for m in available if m.get("model")}
+    by_alias: dict[str, str] = {}
+    by_model_id: dict[str, str] = {}
+    for entry in available:
+        alias = entry.get("name", "")
+        if alias:
+            by_alias.setdefault(alias.lower(), alias)
+        model_id = entry.get("model", "")
+        if model_id and alias:
+            by_model_id.setdefault(model_id.lower(), alias)
     lowered = clean.lower()
 
     if lowered in by_alias:

@@ -1001,7 +1001,7 @@ class CommandRouter:
     def _cmd_model(self, arg: str) -> str:
         if not arg:
             harness = self.ctx.harness
-            self.ctx.ui.info("🤖 Available Models (from config):")
+            self.ctx.ui.info("🤖 Available Models:")
             for line in render_model_lines(
                 harness.get_available_models(), harness.active_model_name()
             ):
@@ -1160,9 +1160,14 @@ class CommandRouter:
 
     def _refresh_tui_providers(self) -> None:
         state = getattr(self.ctx.ui, "state", None)
-        setter = getattr(state, "set_available_providers", None) if state is not None else None
+        if state is None:
+            return
+        setter = getattr(state, "set_available_providers", None)
         if callable(setter):
             setter(self.ctx.harness.get_auth_statuses())
+        model_setter = getattr(state, "set_available_models", None)
+        if callable(model_setter):
+            model_setter(self.ctx.harness.get_available_models())
 
     def _prompt_api_key(
         self, canonical: str, *, prompt: str | None = None

@@ -213,6 +213,10 @@ class MyModelProvider:
         token = (connection.auth_record or {}).get("access_token") or connection.api_key
         return MyCustomModel(model=connection.model, token=token)
 
+    def list_models(self, *, config=None, registry=None, global_dir=None):
+        # Optional ModelCatalogProvider method: dynamically populates /model, TUI autocomplete, ACP, and --list-models
+        return [{"model": "my-model-1", "description": "My Custom Model", "context_window": 128000}]
+
 
 class MyOAuthFlow:
     provider = "myprovider"

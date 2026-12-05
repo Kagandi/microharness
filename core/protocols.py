@@ -181,6 +181,21 @@ class ModelProvider(Protocol):
 
 
 @runtime_checkable
+class ModelCatalogProvider(Protocol):
+    """Optional capability for a ``ModelProvider`` to list discoverable models dynamically."""
+
+    name: str
+
+    def list_models(
+        self,
+        *,
+        config: Mapping[str, Any] | None = None,
+        registry: Mapping[str, Mapping[str, Any]] | None = None,
+        global_dir: Any = None,
+    ) -> Sequence[str | Mapping[str, Any]]: ...
+
+
+@runtime_checkable
 class AuthFlowProvider(Protocol):
     """Optional login flow handler contributed by a model or auth plugin."""
 

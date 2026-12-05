@@ -145,6 +145,7 @@ uv run microharness --demo greeting
 | `--runs-dir DIR` | Run logs, traces, and artifacts directory (default: `~/.microharness/runs`) |
 | `--preset`, `--agent NAME_OR_PATH` | Load a named agent preset or preset folder path |
 | `--list-presets`, `--list-agents` | List discovered presets and exit |
+| `--list-models` | List configured and plugin-discovered models and exit |
 | `--batch` | Run one task and exit without entering interactive chat |
 | `--acp` | Run the Agent Client Protocol (ACP) JSON-RPC 2.0 server over `stdio` (also `microharness acp`) |
 | `--resume [RUN_ID]` | Resume the most recent session or a specific run ID |

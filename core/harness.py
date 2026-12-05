@@ -534,8 +534,13 @@ class Harness:
         return self.checkpoint_manager.undo(memory=memory)
 
     def get_available_models(self) -> list[dict[str, Any]]:
-        """Returns configured and available models for dynamic /model switching."""
-        return get_available_models_from_config(self.merged_config, self.provider_registry)
+        """Returns configured, discovered, and plugin-catalog models for dynamic /model switching."""
+        return get_available_models_from_config(
+            self.merged_config,
+            self.provider_registry,
+            model_providers=self.model_providers,
+            global_dir=self.global_dir,
+        )
 
     def active_model_name(self) -> str:
         """Display name for the model in use, empty when it does not report one."""

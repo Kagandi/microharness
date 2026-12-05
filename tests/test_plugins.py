@@ -1999,6 +1999,197 @@ class DirectModelProvider:
             self.assertIn("already registered", dup_err.getvalue())
         self.assertIs(get_signer("first_scheme"), sa)
 
+    def test_plugin_model_catalog_list_switch_login_refresh_and_cli(self):
+        """Invariant: plugin ModelCatalogProvider populates Harness.get_available_models, /model switching, /login refresh, and --list-models."""
+        plug = self.global_dir / "plugins" / "catalog-plug"
+        _write_file(
+            plug / "plugin.json",
+            json.dumps(
+                {
+                    "name": "catalog-plug",
+                    "provides": ["model", "auth"],
+                    "providers": "providers.json",
+                    "provider": "provider.py:create_plugin",
+                }
+            ),
+        )
+        _write_file(
+            plug / "providers.json",
+            json.dumps(
+                {
+                    "dynprov": {
+                        "default_model": "dyn-default",
+                        "auth": "oauth",
+                    }
+                }
+            ),
+        )
+        _write_file(
+            plug / "provider.py",
+            """
+from core.auth_store import get_auth_record
+from core.model import MockModel
+from core.plugins import PluginContribution
+
+class DynFlow:
+    provider = "dynprov"
+    def login(self, *, global_dir, config=None, profile=None, prompt_fn=None, secret_fn=None):
+        return {"type": "oauth", "access_token": "tok-live", "message": "Signed in"}
+
+class DynProvider:
+    name = "dynprov"
+    def supports(self, connection):
+        return connection.provider == "dynprov" or connection.model.startswith("dynprov/")
+    def create_model(self, connection, **kw):
+        m = MockModel([(f"dyn:{connection.model}", [])])
+        m.model = connection.model
+        m.provider = "dynprov"
+        return m
+    def list_models(self, *, config=None, registry=None, global_dir=None):
+        rec = get_auth_record(global_dir, "dynprov") if global_dir else None
+        if not rec:
+            return []
+        return [
+            {"model": "dyn-default", "description": "Live Dyn Default"},
+            {"model": "dyn-fast", "description": "Live Dyn Fast", "context_window": 272000},
+        ]
+
+def create_plugin(ctx):
+    return PluginContribution(model_providers=[DynProvider()], auth_flows=[DynFlow()])
+""",
+        )
+
+        # User has configured aliases in global config.json; catalog entries should append after login
+        (self.global_dir / "config.json").write_text(
+            json.dumps({"models": {"local-fast": "openai/gpt-4o"}}),
+            encoding="utf-8",
+        )
+
+        h = Harness(
+            model=MockModel([("init", [])]),
+            workspace_dir=self.workspace,
+            global_dir=self.global_dir,
+            runs_dir=self.runs_dir,
+            max_step_retries=0,
+            verbose=False,
+        )
+        # Before login: only configured alias is listed
+        self.assertEqual([m["name"] for m in h.get_available_models()], ["local-fast"])
+
+        # Login via CommandRouter /login refreshes both available providers AND available models on TUI state
+        class _FakeTuiState:
+            def __init__(self):
+                self.providers = []
+                self.models = []
+
+            def set_available_providers(self, providers):
+                self.providers = list(providers)
+
+            def set_available_models(self, models):
+                self.models = list(models)
+
+        tui_state = _FakeTuiState()
+        ui = _CaptureUI()
+        ui.state = tui_state
+        router = CommandRouter(
+            CommandContext(
+                harness=h,
+                memory=Memory("system prompt", "user prompt"),
+                ui=ui,
+                workspace=self.workspace,
+                runner=None,
+            )
+        )
+        self.assertEqual(router.dispatch("/login dynprov"), SKIP)
+        self.assertEqual(
+            [m["name"] for m in tui_state.models],
+            ["local-fast", "dynprov/dyn-default", "dynprov/dyn-fast"],
+        )
+
+        # Switching by catalog index and bare catalog model id succeeds
+        ok_idx, _, m_idx = h.switch_model("3")
+        self.assertTrue(ok_idx)
+        self.assertEqual(m_idx.generate([], []), ("dyn:dyn-fast", []))
+        ok_id, _, m_id = h.switch_model("dyn-default")
+        self.assertTrue(ok_id)
+        self.assertEqual(m_id.generate([], []), ("dyn:dyn-default", []))
+
+        # CLI --list-models prints configured + live catalog models without false warnings
+        import main
+
+        buf = io.StringIO()
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "microharness",
+                    "--list-models",
+                    "--dir",
+                    str(self.workspace),
+                    "--global-dir",
+                    str(self.global_dir),
+                ],
+            ),
+            redirect_stdout(buf),
+        ):
+            main.main()
+        out = buf.getvalue()
+        self.assertIn("local-fast", out)
+        self.assertIn("dynprov/dyn-default", out)
+        self.assertIn("dynprov/dyn-fast", out)
+
+        # _warn_unrecognized_model_flag short-circuits on config/registry without calling list_models
+        class _CountingCatalogProvider:
+            name = "dynprov"
+
+            def __init__(self):
+                self.calls = 0
+
+            def list_models(self, *, config=None, registry=None, global_dir=None):
+                self.calls += 1
+                return [{"model": "dyn-catalog-only"}]
+
+        counter = _CountingCatalogProvider()
+        cfg_warn = {"models": {"local-fast": "openai/gpt-4o"}}
+        reg_warn = {"openai": {}, "dynprov": {"default_model": "dyn-default"}}
+        err = io.StringIO()
+        with redirect_stderr(err):
+            main._warn_unrecognized_model_flag(
+                "local-fast",
+                cfg_warn,
+                reg_warn,
+                model_providers=[counter],
+                global_dir=self.global_dir,
+            )
+            main._warn_unrecognized_model_flag(
+                "dynprov/custom",
+                cfg_warn,
+                reg_warn,
+                model_providers=[counter],
+                global_dir=self.global_dir,
+            )
+            self.assertEqual(counter.calls, 0)
+            # Bare catalog id triggers catalog lookup and suppresses false warning
+            main._warn_unrecognized_model_flag(
+                "dyn-catalog-only",
+                cfg_warn,
+                reg_warn,
+                model_providers=[counter],
+                global_dir=self.global_dir,
+            )
+            self.assertEqual(counter.calls, 1)
+            self.assertEqual(err.getvalue(), "")
+            # Unknown model emits warning
+            main._warn_unrecognized_model_flag(
+                "nonexistent-model",
+                cfg_warn,
+                reg_warn,
+                model_providers=[counter],
+                global_dir=self.global_dir,
+            )
+            self.assertIn("nonexistent-model", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

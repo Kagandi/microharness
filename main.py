@@ -17,9 +17,10 @@ import argparse
 import getpass
 import os
 import sys
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, TextIO
+from typing import Any, TextIO
 
 from core.auth import load_auth_plugins
 from core.auth_store import get_auth_record, get_auth_store_path
@@ -305,6 +306,11 @@ def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
         help="Model identifier (env: MODEL_NAME or ~/.microharness/config.json)",
     )
     parser.add_argument(
+        "--list-models",
+        action="store_true",
+        help="List configured and plugin-discovered models and exit",
+    )
+    parser.add_argument(
         "--api-key",
         default=None,
         help="API key (env: MODEL_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, AI_GATEWAY_API_KEY, or ~/.microharness/config.json)",
@@ -475,10 +481,31 @@ def _build_arg_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
     return parser
 
 
+def _matches_known_model(
+    lowered: str,
+    head: str,
+    known: list[dict[str, Any]],
+    providers: set[str],
+) -> bool:
+    names = {m["name"].lower() for m in known}
+    ids = {m.get("model", "").lower() for m in known if m.get("model")}
+    return (
+        lowered in names
+        or lowered in ids
+        or lowered in providers
+        or head in providers
+        or PROVIDER_ALIASES.get(lowered) in providers
+        or PROVIDER_ALIASES.get(head) in providers
+    )
+
+
 def _warn_unrecognized_model_flag(
     requested_model: str | None,
     config: dict[str, Any],
     registry: dict[str, dict[str, Any]],
+    *,
+    model_providers: Sequence[Any] | None = None,
+    global_dir: Path | None = None,
 ) -> None:
     """Warns when ``--model`` matches no configured alias, model id, or known provider.
 
@@ -489,21 +516,21 @@ def _warn_unrecognized_model_flag(
     if not requested_model:
         return
     try:
-        known = get_available_models_from_config(config, registry)
-        names = {m["name"].lower() for m in known}
-        ids = {m.get("model", "").lower() for m in known if m.get("model")}
         providers = {name.lower() for name in registry}
         lowered = requested_model.strip().lower()
         head = lowered.split("/", 1)[0]
-        if (
-            lowered in names
-            or lowered in ids
-            or lowered in providers
-            or head in providers
-            or PROVIDER_ALIASES.get(lowered) in providers
-            or PROVIDER_ALIASES.get(head) in providers
-        ):
+        known = get_available_models_from_config(config, registry)
+        if _matches_known_model(lowered, head, known, providers):
             return
+        if model_providers:
+            known = get_available_models_from_config(
+                config,
+                registry,
+                model_providers=model_providers,
+                global_dir=global_dir,
+            )
+            if _matches_known_model(lowered, head, known, providers):
+                return
         available = ", ".join(m["name"] for m in known) or "none configured"
         print(
             f"⚠️  Warning: --model '{requested_model}' does not match any configured "
@@ -620,7 +647,13 @@ def _resolve_model(
         f"(model: {connection.model}, cache: {cache_label}{reasoning_label})"
     )
 
-    _warn_unrecognized_model_flag(args.model, config, registry)
+    _warn_unrecognized_model_flag(
+        args.model,
+        config,
+        registry,
+        model_providers=model_providers,
+        global_dir=global_dir,
+    )
     return build_model_from_spec(
         spec,
         config=config,
@@ -998,13 +1031,21 @@ def _dispatch_benchmark(context: CliContext) -> bool:
     return True
 
 
-def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
-    """Resolves directories, configuration layers, and the model, in precedence order.
-
-    Explicit flags beat environment variables, which beat the project config file,
-    which beats the user's global config file. The harness re-applies the same
-    cascade to its own settings, so this only has to resolve what the CLI needs.
-    """
+def _resolve_cli_model_environment(
+    args: argparse.Namespace,
+    *,
+    announce_preset: bool = True,
+) -> tuple[
+    Path,
+    Path,
+    AgentPreset | None,
+    ConfigLayers,
+    bool,
+    dict[str, Any],
+    PluginContribution,
+    dict[str, dict[str, Any]],
+]:
+    """Resolves workspace, global_dir, preset, layered config, plugins, and provider registry."""
     target_dir = Path(args.dir).resolve()
     global_dir = Path(args.global_dir).resolve() if args.global_dir else get_default_global_dir()
     seed_user_providers(global_dir)
@@ -1017,7 +1058,8 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         except (FileNotFoundError, ValueError) as exc:
             print(f"❌ {exc}", file=sys.stderr)
             sys.exit(1)
-        print(f"🤖 Agent Preset: {preset.name} ({preset.id}) [{preset.scope}]")
+        if announce_preset:
+            print(f"🤖 Agent Preset: {preset.name} ({preset.id}) [{preset.scope}]")
 
     layers = ConfigLayers.load(
         global_dir,
@@ -1027,28 +1069,9 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         inherit_global=preset.inherit_global if preset else True,
         inherit_project=preset.inherit_project if preset else True,
     )
-    config = layers.merged
-
-    configured_runs_dir = args.runs_dir or config.get("runs_dir")
-    runs_dir = (
-        Path(configured_runs_dir).resolve()
-        if configured_runs_dir
-        else (global_dir / "runs").resolve()
+    trust_project_tools, _ = resolve_project_tool_trust(
+        getattr(args, "trust_project_tools", None), layers
     )
-
-    # Trust is a security boundary: it may come from the flag or the user's own
-    # global config, never from the project config. Harness reports the rejection
-    # once, when it builds itself, so this stays silent.
-    trust_project_tools, _ = resolve_project_tool_trust(args.trust_project_tools, layers)
-
-    cache_ttl = _resolve_cache_ttl(args, config)
-    reasoning_effort = _resolve_reasoning_effort(args, config)
-
-    docker_network = _normalize_optional_str(
-        getattr(args, "docker_network", None)
-    ) or _normalize_optional_str(config.get("docker_network"))
-    allow_network_tools: bool | None = False if getattr(args, "no_network_tools", None) else None
-    enable_code_mode: bool | None = True if getattr(args, "code_mode", None) else None
     plugin_args: dict[str, Any] = {}
     for opt in getattr(args, "_plugin_cli_options", ()):
         val = getattr(args, opt.dest, None)
@@ -1066,15 +1089,92 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         plugin_options=plugin_args,
     )
     plugin_provider_profiles = {k: dict(v) for k, v in model_contrib.provider_profiles.items()}
-    model_providers = tuple(model_contrib.model_providers)
-    auth_flows = tuple(model_contrib.auth_flows)
-
     registry = load_provider_registry(
         global_dir=global_dir,
         project_dir=target_dir,
-        inline_providers=config.get("providers"),
+        inline_providers=layers.merged.get("providers"),
         plugin_providers=plugin_provider_profiles,
     )
+    return (
+        target_dir,
+        global_dir,
+        preset,
+        layers,
+        trust_project_tools,
+        plugin_args,
+        model_contrib,
+        registry,
+    )
+
+
+def _list_models_cli(args: argparse.Namespace) -> None:
+    """Prints configured and plugin-discovered models for ``--list-models``."""
+    from core.interactive import render_model_lines
+
+    (
+        _target_dir,
+        global_dir,
+        _preset,
+        layers,
+        _trust_project_tools,
+        _plugin_args,
+        model_contrib,
+        registry,
+    ) = _resolve_cli_model_environment(args, announce_preset=False)
+    config = layers.merged
+    model_providers = tuple(model_contrib.model_providers)
+    models = get_available_models_from_config(
+        config,
+        registry,
+        model_providers=model_providers,
+        global_dir=global_dir,
+    )
+    active_spec = str(
+        getattr(args, "model", None) or os.getenv("MODEL_NAME") or config.get("model") or ""
+    )
+    print("Available Models:")
+    for line in render_model_lines(models, active_spec):
+        print(line)
+
+
+def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
+    """Resolves directories, configuration layers, and the model, in precedence order.
+
+    Explicit flags beat environment variables, which beat the project config file,
+    which beats the user's global config file. The harness re-applies the same
+    cascade to its own settings, so this only has to resolve what the CLI needs.
+    """
+    (
+        target_dir,
+        global_dir,
+        preset,
+        layers,
+        trust_project_tools,
+        plugin_args,
+        model_contrib,
+        registry,
+    ) = _resolve_cli_model_environment(args, announce_preset=True)
+    config = layers.merged
+
+    configured_runs_dir = args.runs_dir or config.get("runs_dir")
+    runs_dir = (
+        Path(configured_runs_dir).resolve()
+        if configured_runs_dir
+        else (global_dir / "runs").resolve()
+    )
+
+    cache_ttl = _resolve_cache_ttl(args, config)
+    reasoning_effort = _resolve_reasoning_effort(args, config)
+
+    docker_network = _normalize_optional_str(
+        getattr(args, "docker_network", None)
+    ) or _normalize_optional_str(config.get("docker_network"))
+    allow_network_tools: bool | None = False if getattr(args, "no_network_tools", None) else None
+    enable_code_mode: bool | None = True if getattr(args, "code_mode", None) else None
+
+    plugin_provider_profiles = {k: dict(v) for k, v in model_contrib.provider_profiles.items()}
+    model_providers = tuple(model_contrib.model_providers)
+    auth_flows = tuple(model_contrib.auth_flows)
     include_tool_docs: bool | None = False if getattr(args, "no_tool_docs", None) else None
     include_inspection_tools: bool | None = (
         True if getattr(args, "inspection_tools", None) else None
@@ -1972,6 +2072,9 @@ def main(argv: list[str] | None = None) -> None:
         )
         presets = discover_presets(workspace=target_dir, global_dir=global_dir)
         print(format_preset_listing(presets))
+        return
+    if getattr(args, "list_models", False):
+        _list_models_cli(args)
         return
     context = _resolve_cli_context(args)
 

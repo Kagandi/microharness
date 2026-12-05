@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 from core.auth_store import save_auth_credential, save_auth_record
 from core.model import HttpChatModel, MockModel
-from core.protocols import AuthFlowProvider, ModelProvider
+from core.protocols import AuthFlowProvider, ModelCatalogProvider, ModelProvider
 from core.providers import (
     FALLBACK_ENV_KEYS,
     LAST_RESORT_MODEL,
@@ -1967,6 +1967,128 @@ class TestGlobalAuthStorePrecedenceAndInspection(unittest.TestCase):
             )
             self.assertTrue(ok_only)
             self.assertEqual(canon_only, "flowonly")
+
+    def test_model_catalog_provider_merges_and_normalizes_safely(self):
+        """Invariant: ModelCatalogProvider merges alongside configured models, enriches defaults without duplicating, and survives failures."""
+
+        class PlainProvider:
+            name = "plain"
+
+            def supports(self, connection):
+                return False
+
+            def create_model(self, connection, **kw):
+                return MockModel([])
+
+        class DynamicProvider:
+            name = "codex"
+
+            def __init__(self, items):
+                self._items = items
+                self.seen_calls = []
+
+            def list_models(self, *, config=None, registry=None, global_dir=None):
+                self.seen_calls.append((config, registry, global_dir))
+                return self._items
+
+        class BrokenProvider:
+            name = "broken"
+
+            def list_models(self, *, config=None, registry=None, global_dir=None):
+                raise RuntimeError("offline")
+
+        self.assertFalse(isinstance(PlainProvider(), ModelCatalogProvider))
+        self.assertTrue(
+            isinstance(
+                DynamicProvider(
+                    [
+                        "gpt-6-luna",
+                        {
+                            "slug": "gpt-5.6-luna",
+                            "description": "Legacy fast model",
+                            "context_window": 272000,
+                            "supports_vision": True,
+                        },
+                        "",
+                        42,
+                        {"no_id": True},
+                    ]
+                ),
+                ModelCatalogProvider,
+            )
+        )
+
+        registry = {
+            "codex": {
+                "endpoint": "https://chatgpt.com/backend-api/codex/responses",
+                "default_model": "gpt-6-luna",
+            }
+        }
+        dyn = DynamicProvider(
+            [
+                {
+                    "model": "gpt-6-luna",
+                    "description": "Live catalog gpt-6-luna",
+                    "max_context_tokens": 272000,
+                    "supports_vision": True,
+                },
+                "gpt-5.6-luna",
+                "  ",
+                None,
+                {"description": "missing id"},
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = Path(tmp)
+            # 1. Without config['models']: synthetic codex default is replaced in-place (not duplicated)
+            discovered = get_available_models_from_config(
+                {},
+                registry,
+                model_providers=[PlainProvider(), BrokenProvider(), dyn],
+                global_dir=gdir,
+            )
+            self.assertEqual(
+                [m["name"] for m in discovered],
+                ["codex/gpt-6-luna", "codex/gpt-5.6-luna"],
+            )
+            self.assertEqual(discovered[0]["description"], "Live catalog gpt-6-luna")
+            self.assertEqual(discovered[0]["max_context_tokens"], 272000)
+            self.assertTrue(discovered[0]["supports_vision"])
+            self.assertEqual(discovered[1]["provider"], "codex")
+            self.assertEqual(discovered[1]["model"], "gpt-5.6-luna")
+            self.assertEqual(dyn.seen_calls[0][2], gdir)
+
+            # 2. With config['models']: explicit aliases stay intact and win on conflict; catalog entries append
+            configured = get_available_models_from_config(
+                {
+                    "models": {
+                        "codex/gpt-6-luna": {
+                            "model": "gpt-6-luna",
+                            "provider": "codex",
+                            "description": "User override",
+                        },
+                        "alias-luna": {
+                            "model": "gpt-5.6-luna",
+                            "provider": "codex",
+                            "description": "Custom alias",
+                        },
+                    }
+                },
+                registry,
+                model_providers=[BrokenProvider(), dyn],
+                global_dir=gdir,
+            )
+            self.assertEqual(
+                [m["name"] for m in configured],
+                ["codex/gpt-6-luna", "alias-luna", "codex/gpt-5.6-luna"],
+            )
+            self.assertEqual(configured[0]["description"], "User override")
+            # Earlier configured alias wins resolve_model_spec over later catalog entry for same bare id
+            self.assertEqual(
+                resolve_model_spec("gpt-5.6-luna", configured, registry),
+                (True, "alias-luna", ""),
+            )
 
 
 if __name__ == "__main__":
