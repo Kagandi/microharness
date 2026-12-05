@@ -38,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -1954,9 +1955,10 @@ def register_plugin_cli_options(
 
 def _is_git_source(source: str) -> bool:
     lowered = source.strip().lower()
+    base = lowered.split("#", 1)[0]
     return lowered.startswith(
-        ("https://", "http://", "ssh://", "git://", "git@", "git+", "file://")
-    ) or lowered.endswith(".git")
+        ("https://", "http://", "ssh://", "git://", "git+", "file://", "git@")
+    ) or base.endswith(".git")
 
 
 def _normalize_git_url(source: str) -> str:
@@ -1964,6 +1966,48 @@ def _normalize_git_url(source: str) -> str:
     if cleaned.startswith("git+"):
         cleaned = cleaned[4:]
     return cleaned
+
+
+def _validate_git_subpath(raw_subpath: str) -> str:
+    cleaned = raw_subpath.strip().strip("/")
+    if not cleaned:
+        raise ValueError("Git plugin subdirectory cannot be empty.")
+    parts = [p for p in cleaned.replace("\\", "/").split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError(f"Invalid plugin subdirectory path: '{raw_subpath}'")
+    return "/".join(parts)
+
+
+def _parse_git_plugin_source(
+    source: str, ref: str | None = None
+) -> tuple[str, str | None, str | None, str]:
+    """Parses git URL, optional ref, optional subdirectory, and canonical recorded URL."""
+    recorded_url = _normalize_git_url(source)
+    repo_url = recorded_url
+    subdir: str | None = None
+    effective_ref = ref
+
+    if "#" in repo_url:
+        base, frag = repo_url.split("#", 1)
+        frag_qs = urllib.parse.parse_qs(frag, keep_blank_values=True)
+        if "subdirectory" in frag_qs:
+            raw_sub = (frag_qs["subdirectory"] or [""])[0]
+            subdir = _validate_git_subpath(raw_sub)
+            repo_url = base
+
+    parsed = urllib.parse.urlsplit(repo_url)
+    if (
+        subdir is None
+        and parsed.scheme in ("http", "https")
+        and parsed.netloc.lower() == "github.com"
+    ):
+        parts = [urllib.parse.unquote(p) for p in parsed.path.split("/") if p]
+        if len(parts) >= 5 and parts[2] == "tree":
+            repo_url = f"https://github.com/{parts[0]}/{parts[1]}.git"
+            effective_ref = effective_ref or parts[3]
+            subdir = _validate_git_subpath("/".join(parts[4:]))
+
+    return repo_url, effective_ref, subdir, recorded_url
 
 
 def _git_head_sha(repo_dir: Path) -> str:
@@ -2015,7 +2059,7 @@ def install_plugin(
     force: bool = False,
     timeout: float = DEFAULT_PLUGIN_INSTALL_TIMEOUT,
 ) -> PluginInstallResult:
-    """Installs a plugin bundle from a local directory or git URL into global or project scope."""
+    """Installs a plugin bundle from a local directory or git URL (including subdirectories)."""
     cleaned_source = source.strip()
     if not cleaned_source:
         raise ValueError("Plugin source cannot be empty.")
@@ -2036,11 +2080,14 @@ def install_plugin(
     try:
         staging_dir = staging_parent / "repo"
         if _is_git_source(cleaned_source):
-            git_url = _normalize_git_url(cleaned_source)
+            git_url, effective_ref, subdir, recorded_url = _parse_git_plugin_source(
+                cleaned_source, ref
+            )
+            clone_target = staging_parent / "clone" if subdir else staging_dir
             cmd = ["git", "clone", "--depth", "1"]
-            if ref:
-                cmd.extend(["--branch", ref])
-            cmd.extend([git_url, str(staging_dir)])
+            if effective_ref:
+                cmd.extend(["--branch", effective_ref])
+            cmd.extend([git_url, str(clone_target)])
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
@@ -2050,12 +2097,22 @@ def install_plugin(
             if proc.returncode != 0:
                 err = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
                 raise RuntimeError(f"Failed to clone plugin '{git_url}': {err}")
+            commit_sha = _git_head_sha(clone_target)
+            if subdir:
+                sub_src = (clone_target / subdir).resolve()
+                if not sub_src.is_relative_to(clone_target.resolve()) or not sub_src.is_dir():
+                    raise FileNotFoundError(
+                        f"Plugin subdirectory '{subdir}' not found in repository '{git_url}'."
+                    )
+                _copy_plugin_dir(sub_src, staging_dir)
             source_meta: dict[str, Any] = {
                 "type": "git",
-                "url": git_url,
-                "ref": ref or "",
-                "commit": _git_head_sha(staging_dir),
+                "url": recorded_url,
+                "ref": effective_ref or "",
+                "commit": commit_sha,
             }
+            if subdir:
+                source_meta["subpath"] = subdir
         else:
             local_src = Path(cleaned_source).expanduser()
             if not local_src.is_absolute() and resolved_ws is not None:

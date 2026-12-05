@@ -21,9 +21,11 @@ Plugins are discovered in the following order (lowest to highest priority; later
 Manage installed plugins from the terminal or inside any interactive/TUI session:
 
 ```bash
-# Install from a local directory or git repository
+# Install from a local directory, git repository, or subdirectory inside a git repo
 uv run microharness plugin install ./my-plugin
 uv run microharness plugin install https://github.com/org/my-plugin.git --ref v1.0.0
+uv run microharness plugin install https://github.com/org/repo.git#subdirectory=plugins/sub-plugin
+uv run microharness plugin install https://github.com/org/repo/tree/main/plugins/sub-plugin
 uv run microharness plugin install ./repo-plugin --project   # install into .microharness/plugins/
 
 # Inspect discovered plugins (bundled, global, project)
@@ -242,6 +244,30 @@ def create_plugin(ctx):
 - Set `"provides": ["model", "auth"]` (and optional `"providers": "providers.json"`) in `plugin.json` so `main.py` and `microharness auth login/list` discover them at startup without importing tool-only plugins.
 - Stored non-`api_key` records (e.g. `"type": "oauth"`) are written atomically with `0o600` permissions to `~/.microharness/auth.json` via `save_auth_record()` and exposed on `Connection.auth_record` without revealing tokens in `inspect_provider_auth_statuses()`.
 - Custom `auth_signers` register through `core/auth.py` `register_scheme()` and cannot override built-in Tier 1 schemes (`none`, `bearer`, `header`, `sigv4`). Executable `model_providers`, `auth_flows`, and `auth_signers` in project-local plugins stay gated behind `--trust-project-tools`.
+
+---
+
+## Bundled & Example Plugins
+
+### Example Plugin: `examples/plugins/codex/` — ChatGPT Codex OAuth & Responses *(Manual Install)*
+
+[`examples/plugins/codex/`](https://github.com/Kagandi/microharness/tree/main/examples/plugins/codex) is an **unbundled, opt-in** `ModelProvider`, `ModelCatalogProvider`, and `AuthFlowProvider` plugin targeting ChatGPT's Codex backend (`chatgpt.com/backend-api/codex/responses`). It uses pure stdlib OAuth PKCE (`S256` browser login + manual callback paste fallback), automatic token refresh, disk-cached `/codex/models` discovery (`cache/codex_models.json`, 1-hour TTL in `examples/plugins/codex/defaults.json`), and `UsageTelemetry` + `x-codex-turn-state` sticky prompt caching.
+
+Because it is **not bundled** in `plugins/` or PyPI wheels, it stays completely absent until you install it explicitly:
+
+```bash
+# Install into ~/.microharness/plugins/codex/ from GitHub (or ./examples/plugins/codex from a local clone)
+uv run microharness plugin install https://github.com/Kagandi/microharness/tree/main/examples/plugins/codex
+
+# Authenticate with ChatGPT Codex (browser PKCE or callback paste)
+uv run microharness auth login codex
+
+# Inspect discovered models and run
+uv run microharness --list-models
+uv run microharness --model codex/gpt-6-luna "Inspect this repository"
+```
+
+Manage it like any other installed plugin with `uv run microharness plugin update codex`, `disable codex`, `enable codex`, or `remove codex`.
 
 ---
 

@@ -90,6 +90,18 @@ uv run microharness --model "bedrock/us.openai.gpt-5.6-sol" "Refactor auth.py"
 - **API key override**: Setting `BEDROCK_API_KEY` uses bearer auth instead of SigV4 SSO.
 - **Supported models**: Only models whose Bedrock model card supports Chat Completions work on this endpoint.
 
+### ChatGPT Codex (Manual Plugin Install)
+
+An external [`examples/plugins/codex/`](https://github.com/Kagandi/microharness/tree/main/examples/plugins/codex) plugin (not bundled in PyPI wheels) provides ChatGPT Codex OAuth (PKCE) and dynamic `/codex/models` discovery. Install and sign in manually:
+
+```bash
+# Install from GitHub (or ./examples/plugins/codex from a local clone)
+uv run microharness plugin install https://github.com/Kagandi/microharness/tree/main/examples/plugins/codex
+uv run microharness auth login codex
+uv run microharness --list-models
+uv run microharness --model codex/gpt-6-luna "Inspect this repository"
+```
+
 ---
 
 ## Running Your First Session

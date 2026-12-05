@@ -1,0 +1,9 @@
+{
+  "name": "codex",
+  "version": "0.1.0",
+  "description": "ChatGPT Codex subscription OAuth (PKCE) & Responses API provider plugin",
+  "provides": ["model", "auth"],
+  "defaults": "defaults.json",
+  "providers": "providers.json",
+  "provider": "provider.py:create_plugin"
+}

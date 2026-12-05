@@ -1,0 +1,19 @@
+{
+  "codex_authorize_url": "https://auth.openai.com/oauth/authorize",
+  "codex_token_url": "https://auth.openai.com/oauth/token",
+  "codex_client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
+  "codex_redirect_uri": "http://localhost:1455/auth/callback",
+  "codex_scope": "openid profile email offline_access",
+  "codex_originator": "codex_cli_rs",
+  "codex_openai_beta": "responses=experimental",
+  "codex_callback_port": 1455,
+  "codex_login_timeout_s": 180.0,
+  "codex_refresh_skew_s": 60,
+  "codex_request_timeout_s": 120.0,
+  "codex_models_url": "https://chatgpt.com/backend-api/codex/models",
+  "codex_client_version": "1.0.0",
+  "codex_models_cache_ttl_s": 3600.0,
+  "codex_models_cache_file": "cache/codex_models.json",
+  "codex_token_claim_ns": "https://api.openai.com/auth",
+  "codex_fallback_instructions": "You are a helpful software engineering assistant."
+}
