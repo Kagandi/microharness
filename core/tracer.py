@@ -17,7 +17,7 @@ from core.types import (
     sanitize_message_for_trace,
     utc_timestamp,
 )
-from core.usage import summarize_run_usage
+from core.usage import TokenUsage, normalize_usage, summarize_run_usage
 
 __all__ = [
     "ActionFormatter",
@@ -258,15 +258,17 @@ def _token_suffix(usage: dict[str, Any], bracketed: bool = False) -> str:
     """
     if not usage:
         return ""
-    prompt = int(usage.get("prompt_tokens") or 0)
-    completion = int(usage.get("completion_tokens") or 0)
+    normalized = normalize_usage(usage)
+    prompt = normalized.prompt_tokens
+    completion = normalized.completion_tokens
     if prompt <= 0 and completion <= 0:
         return ""
-    cached = int(usage.get("cached_tokens") or 0)
+    cached = normalized.cached_tokens
     if cached <= 0:
         return f" · {prompt:,} in, {completion:,} out"
 
-    rate = float(usage.get("cache_hit_rate_pct") or 0.0)
+    explicit_rate = usage.get("cache_hit_rate_pct")
+    rate = float(explicit_rate) if explicit_rate is not None else normalized.cache_hit_rate_pct
     open_delim, close_delim = ("[", "]") if bracketed else ("(", ")")
     return (
         f" · {prompt:,} in {open_delim}{cached:,} cached - {rate:.1f}%{close_delim}, "
@@ -590,15 +592,18 @@ class Tracer:
         if self.finished_at:
             lines.append(f"- **Finished**: `{self.finished_at}`")
         lines.append(f"- **Total Steps**: {len(self.steps)}")
-        prompt = int(self.telemetry.get("total_prompt_tokens") or 0)
-        completion = int(self.telemetry.get("total_completion_tokens") or 0)
-        cached = int(self.telemetry.get("total_cached_tokens") or 0)
+        telemetry_usage = normalize_usage(self.telemetry) if self.telemetry else TokenUsage()
+        prompt = telemetry_usage.prompt_tokens
+        completion = telemetry_usage.completion_tokens
+        cached = telemetry_usage.cached_tokens
         if self.telemetry and (prompt or completion):
-            cached_tag = (
-                f" ({cached:,} cached - {self.telemetry.get('cache_hit_rate_pct', 0.0)}% hit rate)"
-                if cached
-                else ""
+            explicit_rate = self.telemetry.get("cache_hit_rate_pct")
+            rate = (
+                float(explicit_rate)
+                if explicit_rate is not None
+                else telemetry_usage.cache_hit_rate_pct
             )
+            cached_tag = f" ({cached:,} cached - {rate:.1f}% hit rate)" if cached else ""
             lines.append(f"- **Tokens**: {prompt:,} in{cached_tag}, {completion:,} out")
 
         if self.eval_result:
