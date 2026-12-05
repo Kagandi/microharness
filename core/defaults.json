@@ -74,6 +74,9 @@
   "acp_max_sessions": 32,
   "acp_max_message_bytes": 10485760,
   "acp_cancel_join_timeout": 5.0,
+  "acp_terminal_cleanup_timeout": 2.0,
+  "acp_subagent_progress_max_lines": 100,
+  "acp_usage_cost_currency": "USD",
   "acp_session_list_limit": 50,
   "acp_session_scan_limit": 500
 }

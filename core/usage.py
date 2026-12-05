@@ -8,8 +8,10 @@ per-run summary can never drift apart.
 
 from __future__ import annotations
 
+import math
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any
 
 from core.config import normalize_cache_ttl
 
@@ -94,6 +96,30 @@ def normalize_usage(usage: dict[str, Any] | None) -> TokenUsage:
     )
 
 
+def extract_usage_cost(usage: Mapping[str, Any] | None) -> float | None:
+    """Extracts a non-negative USD cost float from a provider usage payload, if present."""
+    if not isinstance(usage, Mapping):
+        return None
+    for key in ("cost", "total_cost", "cost_usd"):
+        raw = usage.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        if isinstance(raw, Mapping):
+            currency = raw.get("currency")
+            if currency is not None and str(currency).strip().upper() != "USD":
+                continue
+            raw = raw.get("amount")
+            if raw is None or isinstance(raw, bool):
+                continue
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(val) and val >= 0.0:
+            return val
+    return None
+
+
 def sum_usage(payloads: Iterable[dict[str, Any] | None]) -> TokenUsage:
     """Adds up many usage payloads (e.g. one per step of a run)."""
     total = TokenUsage()
@@ -130,6 +156,8 @@ class UsageTelemetry:
     total_prompt_tokens: int
     total_completion_tokens: int
     total_cached_tokens: int
+    total_cost_usd: float
+    has_reported_cost: bool
 
     def _init_cache_telemetry(self, cache_ttl: str | None = None) -> None:
         self.cache_ttl = normalize_cache_ttl(cache_ttl)
@@ -137,6 +165,8 @@ class UsageTelemetry:
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
         self.total_cached_tokens = 0
+        self.total_cost_usd = 0.0
+        self.has_reported_cost = False
 
     def set_cache_ttl(self, ttl: str | None) -> str | None:
         """Dynamically switches prompt caching duration on the fly ('5m', '1h', or 'off'/None)."""
@@ -154,7 +184,7 @@ class UsageTelemetry:
             self.total_completion_tokens,
             self.total_cached_tokens,
         )
-        return {
+        stats: dict[str, Any] = {
             "cache_ttl": self.cache_ttl,
             "last_usage": dict(self.last_usage),
             "total_prompt_tokens": totals.prompt_tokens,
@@ -162,12 +192,17 @@ class UsageTelemetry:
             "total_cached_tokens": totals.cached_tokens,
             "cache_hit_rate_pct": totals.cache_hit_rate_pct,
         }
+        if getattr(self, "has_reported_cost", False):
+            stats["total_cost_usd"] = round(float(getattr(self, "total_cost_usd", 0.0)), 10)
+        return stats
 
     def reset(self) -> None:
         """Resets per-task token telemetry and usage counters."""
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
         self.total_cached_tokens = 0
+        self.total_cost_usd = 0.0
+        self.has_reported_cost = False
         self.last_usage = {}
 
     def _update_usage(self, usage: dict[str, Any]) -> None:
@@ -177,3 +212,7 @@ class UsageTelemetry:
         self.total_prompt_tokens += step.prompt_tokens
         self.total_completion_tokens += step.completion_tokens
         self.total_cached_tokens += step.cached_tokens
+        cost = extract_usage_cost(self.last_usage)
+        if cost is not None:
+            self.has_reported_cost = True
+            self.total_cost_usd = float(getattr(self, "total_cost_usd", 0.0)) + cost

@@ -61,7 +61,7 @@ from core.tools import (
 )
 from core.tracer import Tracer
 from core.types import Message, StepTrace, Task
-from core.usage import TokenUsage, summarize_run_usage
+from core.usage import TokenUsage, extract_usage_cost, summarize_run_usage
 
 TOOL_NAME_ALIASES: dict[str, str] = {
     "read": "read_file",
@@ -699,6 +699,8 @@ class SubagentTool:
         self._model_lock = threading.RLock()
         self._usage_lock = threading.Lock()
         self.total_usage = TokenUsage()
+        self.total_cost_usd: float = 0.0
+        self.has_reported_cost: bool = False
 
     def execute(
         self,
@@ -913,9 +915,13 @@ class SubagentTool:
         child_usage: TokenUsage,
         parent_model: Model,
         child_model: Model,
+        child_cost_usd: float | None = None,
     ) -> None:
         with self._usage_lock:
             self.total_usage = self.total_usage + child_usage
+            if child_cost_usd is not None:
+                self.has_reported_cost = True
+                self.total_cost_usd += child_cost_usd
             if child_model is not parent_model and hasattr(parent_model, "total_prompt_tokens"):
                 cur_prompt = int(getattr(parent_model, "total_prompt_tokens", 0) or 0)
                 cur_comp = int(getattr(parent_model, "total_completion_tokens", 0) or 0)
@@ -927,6 +933,15 @@ class SubagentTool:
                     cur_comp + child_usage.completion_tokens,
                 )
                 setattr(parent_model, "total_cached_tokens", cur_cached + child_usage.cached_tokens)
+            if (
+                child_cost_usd is not None
+                and child_model is not parent_model
+                and hasattr(parent_model, "total_cost_usd")
+            ):
+                cur_cost = float(getattr(parent_model, "total_cost_usd", 0.0) or 0.0)
+                setattr(parent_model, "total_cost_usd", cur_cost + child_cost_usd)
+                if hasattr(parent_model, "has_reported_cost"):
+                    setattr(parent_model, "has_reported_cost", True)
 
     def _resolve_child_max_context_tokens(
         self, target_model_spec: str | None, child_model: Model
@@ -1003,6 +1018,10 @@ class SubagentTool:
                 setattr(child_model, "total_completion_tokens", 0)
             if hasattr(child_model, "total_cached_tokens"):
                 setattr(child_model, "total_cached_tokens", 0)
+            if hasattr(child_model, "total_cost_usd"):
+                setattr(child_model, "total_cost_usd", 0.0)
+            if hasattr(child_model, "has_reported_cost"):
+                setattr(child_model, "has_reported_cost", False)
             if hasattr(child_model, "last_usage"):
                 setattr(child_model, "last_usage", {})
             if has_explicit_effort and isinstance(child_model, ReasoningAwareModel):
@@ -1117,8 +1136,29 @@ class SubagentTool:
         child_usage = summarize_run_usage(
             (step.usage for step in child_tracer.steps), child_c_stats
         )
-        self._record_usage(child_usage, parent_model, child_model)
-        child_tracer.finalize(finish_reason=outcome.reason, telemetry=child_usage.as_dict())
+        raw_child_cost = (
+            child_c_stats.get("total_cost_usd")
+            if isinstance(child_c_stats, dict) and "total_cost_usd" in child_c_stats
+            else None
+        )
+        child_cost_usd: float | None = (
+            float(raw_child_cost)
+            if isinstance(raw_child_cost, (int, float)) and not isinstance(raw_child_cost, bool)
+            else None
+        )
+        if child_cost_usd is None:
+            step_costs = [
+                c
+                for step in child_tracer.steps
+                if (c := extract_usage_cost(getattr(step, "usage", None))) is not None
+            ]
+            if step_costs:
+                child_cost_usd = sum(step_costs)
+        self._record_usage(child_usage, parent_model, child_model, child_cost_usd=child_cost_usd)
+        telemetry = child_usage.as_dict()
+        if child_cost_usd is not None:
+            telemetry["total_cost_usd"] = round(child_cost_usd, 10)
+        child_tracer.finalize(finish_reason=outcome.reason, telemetry=telemetry)
 
         if outcome.reason == INTERRUPTED:
             raise ModelCancelledError("Subagent interrupted.")

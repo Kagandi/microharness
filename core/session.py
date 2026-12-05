@@ -450,12 +450,14 @@ def load_session(
     runs_dir: Path,
     workspace: Path | None,
     selector: str | Path | None,
+    *,
+    search_limit: int = SEARCH_LIMIT,
 ) -> tuple[list[Message], dict]:
     """Loads a previous session's messages and metadata.
 
     Returns ``([], {"error": ...})`` when the selector cannot be resolved.
     """
-    sessions = find_recent_sessions(runs_dir, workspace, limit=SEARCH_LIMIT)
+    sessions = find_recent_sessions(runs_dir, workspace, limit=search_limit)
     target, error = resolve_session_dir(runs_dir, selector, sessions)
     if target is None or not target.is_dir():
         return [], {"error": error or NOT_FOUND}
@@ -731,6 +733,29 @@ def reconstruct_messages_from_steps(steps: list[dict[str, Any]]) -> list[dict[st
     return messages
 
 
+def _extract_tool_exit_codes(steps: Any) -> dict[str, int]:
+    """Extracts a ``call_id -> exit_code`` map from persisted trace/trajectory steps."""
+    if not isinstance(steps, list):
+        return {}
+    exit_codes: dict[str, int] = {}
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        for result in step.get("tool_results") or []:
+            if not isinstance(result, dict):
+                continue
+            call_id = result.get("call_id")
+            raw_code = result.get("exit_code")
+            if (
+                isinstance(call_id, str)
+                and call_id
+                and isinstance(raw_code, int)
+                and not isinstance(raw_code, bool)
+            ):
+                exit_codes[call_id] = raw_code
+    return exit_codes
+
+
 def load_session_messages(run_dir: Path | str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Loads reconstructed messages and metadata from a session directory.
 
@@ -752,6 +777,9 @@ def load_session_messages(run_dir: Path | str) -> tuple[list[dict[str, Any]], di
         metadata["workspace"] = data.get("workspace")
         metadata["finish_reason"] = data.get("finish_reason", "unknown")
         metadata["task"] = data.get("task", {})
+        exit_codes = _extract_tool_exit_codes(data.get("steps"))
+        if exit_codes:
+            metadata["tool_exit_codes"] = exit_codes
         if isinstance(data.get("messages"), list) and data["messages"]:
             return data["messages"], metadata
         if data.get("steps"):
@@ -760,6 +788,9 @@ def load_session_messages(run_dir: Path | str) -> tuple[list[dict[str, Any]], di
     steps = _read_jsonl_steps(dir_path / "trajectory.jsonl")
     if steps:
         metadata["total_steps"] = len(steps)
+        exit_codes = _extract_tool_exit_codes(steps)
+        if exit_codes:
+            metadata["tool_exit_codes"] = exit_codes
         return reconstruct_messages_from_steps(steps), metadata
 
     return [], metadata
