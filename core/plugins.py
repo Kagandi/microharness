@@ -1025,7 +1025,12 @@ def _import_object_from_spec(plugin: PluginManifest, spec: str) -> Any:
             if mod_spec is None or mod_spec.loader is None:
                 raise ImportError(f"Cannot load module from '{file_path}'.")
             mod = importlib.util.module_from_spec(mod_spec)
-            mod_spec.loader.exec_module(mod)
+            sys.modules[mod_name] = mod
+            try:
+                mod_spec.loader.exec_module(mod)
+            except BaseException:
+                sys.modules.pop(mod_name, None)
+                raise
     else:
         mod = importlib.import_module(target)
 
