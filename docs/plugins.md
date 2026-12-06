@@ -269,6 +269,28 @@ uv run microharness --model codex/gpt-6-luna "Inspect this repository"
 
 Manage it like any other installed plugin with `uv run microharness plugin update codex`, `disable codex`, `enable codex`, or `remove codex`.
 
+### Example Plugin: `examples/plugins/claude/` — Claude Subscription OAuth & Messages *(Manual Install)*
+
+[`examples/plugins/claude/`](https://github.com/Kagandi/microharness/tree/main/examples/plugins/claude) is an **unbundled, opt-in** `ModelProvider`, `ModelCatalogProvider`, and `AuthFlowProvider` plugin targeting Anthropic's native Messages API (`api.anthropic.com/v1/messages`) with a Claude subscription. It uses pure stdlib OAuth PKCE (`S256`, `code=true` manual `CODE#STATE` paste), automatic token refresh, disk-cached `/v1/models` discovery (`cache/claude_models.json`, 1-hour TTL in `examples/plugins/claude/defaults.json`), streaming SSE with tool calls, vision, adaptive thinking and thinking-block replay, and `UsageTelemetry` prompt caching.
+
+The plugin uses the public Claude Code OAuth client and sends the request shape the subscription backend expects: the Claude Code identity as its own first system block, `oauth-2025-04-20` betas, and `x-app: cli`. It is an unofficial integration and Anthropic can change or revoke the contract.
+
+Because it is **not bundled** in `plugins/` or PyPI wheels, it stays completely absent until you install it explicitly:
+
+```bash
+# Install into ~/.microharness/plugins/claude/ from GitHub (or ./examples/plugins/claude from a local clone)
+uv run microharness plugin install https://github.com/Kagandi/microharness/tree/main/examples/plugins/claude
+
+# Authenticate with your Claude subscription (browser approval, then paste CODE#STATE)
+uv run microharness auth login claude
+
+# Inspect discovered models and run
+uv run microharness --list-models
+uv run microharness --model claude/claude-sonnet-5-5 "Inspect this repository"
+```
+
+Manage it like any other installed plugin with `uv run microharness plugin update claude`, `disable claude`, `enable claude`, or `remove claude`.
+
 ---
 
 ## Bundled First-Party Plugins

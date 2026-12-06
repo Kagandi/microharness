@@ -50,7 +50,7 @@ def _decode_jwt_claims(token: str | None) -> dict[str, Any]:
         raw = base64.urlsafe_b64decode(payload + padding)
         data = json.loads(raw.decode("utf-8"))
         return data if isinstance(data, dict) else {}
-    except Exception:
+    except (ValueError, TypeError):
         return {}
 
 
@@ -166,7 +166,7 @@ def _read_disk_catalog_cache(
         return False, 0.0, []
     try:
         raw = json.loads(cache_path.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, ValueError):
         return False, 0.0, []
     if not isinstance(raw, Mapping):
         return False, 0.0, []
@@ -205,7 +205,7 @@ def _write_disk_catalog_cache(
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(payload)
-        except Exception:
+        except OSError:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
@@ -402,7 +402,7 @@ class CodexAuthFlow:
         print("\nOpen this URL to sign in with ChatGPT Codex:\n", auth_url, flush=True)
         try:
             webbrowser.open(auth_url)
-        except Exception:
+        except (OSError, webbrowser.Error):
             pass
 
         try:
@@ -680,7 +680,6 @@ class CodexResponsesModel(UsageTelemetry):
 
     def _parse_sse(self, resp: Any, on_event: StreamCallback | None) -> tuple[str, list[ToolCall]]:
         text_parts: list[str] = []
-        # Map item_id -> {"id": call_id, "name": str, "args": list[str], "index": int}
         calls_by_item: dict[str, dict[str, Any]] = {}
         ordered_items: list[str] = []
         event_data_lines: list[str] = []
@@ -1032,7 +1031,7 @@ class CodexModelProvider:
         try:
             payload = self._fetch_models_payload(rec, global_dir=effective_dir)
             entries = self._parse_models_payload(payload)
-        except Exception:
+        except (OSError, ValueError, RuntimeError, TypeError):
             if stale:
                 self._record_context_windows(stale)
             return stale
