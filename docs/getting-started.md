@@ -102,6 +102,18 @@ uv run microharness --list-models
 uv run microharness --model codex/gpt-6-luna "Inspect this repository"
 ```
 
+### Claude Subscription (Manual Plugin Install)
+
+An external [`examples/plugins/claude/`](https://github.com/Kagandi/microharness/tree/main/examples/plugins/claude) plugin (not bundled in PyPI wheels) provides Claude subscription OAuth (PKCE) and dynamic `/v1/models` discovery over Anthropic's native Messages API. Install and sign in manually:
+
+```bash
+# Install from GitHub (or ./examples/plugins/claude from a local clone)
+uv run microharness plugin install https://github.com/Kagandi/microharness/tree/main/examples/plugins/claude
+uv run microharness auth login claude
+uv run microharness --list-models
+uv run microharness --model claude/claude-sonnet-5-5 "Inspect this repository"
+```
+
 ---
 
 ## Running Your First Session

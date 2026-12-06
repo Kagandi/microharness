@@ -278,6 +278,7 @@ tools = [ToolOne(), ToolTwo()]
   * **Trust, Sandbox & Permissions**: Non-global MCP servers (e.g. `.microharness/config.json` or path presets) require `--trust-project-tools` (or `"trust_project_tools": true` in `~/.microharness/config.json`); workspace-local/sandbox-configured `stdio` servers run isolated under `--sandbox` (`sandbox-exec`/`bwrap`) and `--docker`; remote HTTP/SSE servers respect `--no-network-tools` and `allowed_hosts`; and mutating tools (`readOnlyHint != true`) obey `ask` / `read-only` permission modes.
 * **Background Shell Processes ([`plugins/background_shell/`](plugins/background_shell/)):** Exposes `bg_start`, `bg_status`, `bg_write`, and `bg_kill` (plus `bg.*` helpers in `code_mode`) to run long-lived servers/daemons with bounded log spillover, `read-only` / `ask` / `--docker` / `--sandbox` isolation, and guaranteed `SIGTERM -> SIGKILL` process-group teardown on exit (`--no-background-shell` disables per run).
 * **Example Codex OAuth Plugin ([`examples/plugins/codex/`](examples/plugins/codex/)) *(Unbundled, Manual Install)*:** Stdlib OAuth PKCE login, automatic token refresh, disk-cached `/codex/models` discovery, and sticky `x-codex-turn-state` + `UsageTelemetry` prompt caching. Not bundled in the package—install explicitly via `microharness plugin install https://github.com/Kagandi/microharness/tree/main/examples/plugins/codex` (or `./examples/plugins/codex`) and run `microharness auth login codex`.
+* **Example Claude Subscription Plugin ([`examples/plugins/claude/`](examples/plugins/claude/)) *(Unbundled, Manual Install)*:** Stdlib OAuth PKCE login for a Claude subscription, automatic token refresh, disk-cached `/v1/models` discovery, native Anthropic Messages streaming with tool calls, vision and adaptive thinking, plus `UsageTelemetry` prompt caching. Not bundled in the package—install explicitly via `microharness plugin install https://github.com/Kagandi/microharness/tree/main/examples/plugins/claude` (or `./examples/plugins/claude`) and run `microharness auth login claude`.
 
 See [docs/mcp.md](docs/mcp.md) and [docs/plugins.md](docs/plugins.md) for all MCP, background-shell, and custom plugin bundle options.
 
@@ -567,6 +568,7 @@ microharness/
 │   ├── mcp/                # Zero-dependency stdlib MCP plugin (stdio, Streamable HTTP & SSE)
 │   └── background_shell/   # Lifecycle-managed background processes (`bg_start`, `bg_status`, `bg_write`, `bg_kill`)
 ├── examples/
+│   ├── plugins/claude/     # External Claude subscription OAuth (PKCE) & Messages API plugin (`microharness plugin install ...`)
 │   ├── plugins/codex/      # External ChatGPT Codex OAuth (PKCE) & Responses API plugin (`microharness plugin install ...`)
 │   └── presets/            # Reference & benchmark agent presets (single-agent, hy4-solo, hy4-skilled, ...)
 ├── core/
@@ -602,6 +604,7 @@ microharness/
     ├── test_auth_store.py  # Global auth.json storage, permissions & masking tests
     ├── test_background_shell.py # Background process lifecycle, Docker, sandbox & cleanup tests
     ├── test_codex_plugin.py     # External ChatGPT Codex plugin, git subdirectory install, catalog cache & SSE tests
+    ├── test_claude_plugin.py    # External Claude subscription plugin, OAuth login, catalog cache & Messages SSE tests
     ├── test_benchmarks.py  # Mini-SWE baseline failure, anti-cheating & reference tests
     ├── test_code_mode.py   # Python Code Mode bridge, auth & Docker/read-only boundary tests
     ├── test_mcp.py         # MCP stdio/HTTP/SSE transports, search ranking & security tests
