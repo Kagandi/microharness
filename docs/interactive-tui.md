@@ -58,9 +58,9 @@ All built-in slash commands execute locally with **zero model calls**:
 ## `@file` Tagging, Images & TUI Features
 
 - **`@file` & `@image` expansion**: Mentioning `@path/to/file.py` injects file text, while `@path/to/screenshot.png` (or dragging/pasting an absolute image path, `/image <path>`, `/paste`, or `Ctrl+V` / `Alt+V`) attaches validated multimodal `image_url` blocks via `core/discovery.py` and `core/types.py`.
-- **Floating Tab Autocomplete**: Typing `/` or `@` in the TUI opens interactive completion for slash commands, models, providers, subagents, and workspace files (including workspace images labeled `[image]`).
+- **Floating Tab Autocomplete**: Typing `/` or `@` in the TUI opens interactive completion for slash commands, models, providers, subagents, and workspace files (including workspace images labeled `[image]`); items can be navigated with `Tab`/`↑`/`↓` or clicked directly with the mouse.
 - **Live SSE Streaming**: Models implementing `StreamingModel` (such as `HttpChatModel`) stream reasoning previews, assistant text tokens, and tool-call preparation live into both the TUI (`TUIState` / `TuiTurnRunner`) and CLI (`CliStreamRenderer`), falling back cleanly to blocking JSON when an endpoint rejects `stream: true` (or when `--no-stream` / `"stream": false` is configured).
-- **Turn Visuals & Scrolling**: Supports mouse and keyboard scrolling, Markdown rendering, unified `Enter`/`Tab` input behavior, and live subagent child-step action lines.
+- **Turn Visuals, Mouse & Scrolling**: Supports mouse and keyboard scrolling, clicking inside the input box to position the cursor, Markdown rendering, unified `Enter`/`Tab` input behavior, and live subagent child-step action lines.
 
 ---
 

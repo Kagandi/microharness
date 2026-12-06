@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- **TUI mouse click cursor positioning, menu selection, & gibberish prevention (`core/tui.py`, `tests/test_tui.py`, `docs/interactive-tui.md`):** Handled left-click coordinates across `curses.KEY_MOUSE`, SGR (`1006`), and X10 mouse events to reposition the caret inside single-line, multiline, and horizontally scrolled inputs and select/open items in floating command, subcommand, and `@file` autocomplete menus; enabled full `ALL_MOUSE_EVENTS` masking when curses wheel tracking is active; drained and reconstructed leftover X10/SGR payloads when `curses.getmouse()` returns `ERR`; and stopped `_read_pending()` from converting `curses.KEY_*` integers (`>= 256`, such as `KEY_MOUSE`) into printable Unicode gibberish.
+
 ## [0.5.0] - 2026-12-05
 
 ### Added
