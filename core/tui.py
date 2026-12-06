@@ -163,9 +163,10 @@ RAW_KEY_SEQUENCES: dict[str, int] = {
 }
 
 # SGR mouse wheel / button sequences: ESC [ < button ; x ; y M (or m).
-SGR_MOUSE_PATTERN = re.compile(r"^\x1b\[<(\d+);\d+;\d+[Mm]$")
+SGR_MOUSE_PATTERN = re.compile(r"^\x1b\[<(\d+);(\d+);(\d+)([Mm])$")
+_SGR_MOUSE_TAIL_RE = re.compile(r"^\d+;\d+;\d+[Mm]")
 _SGR_MOUSE_TOKEN_RE = re.compile(r"\x1b\[<\d+;\d+;\d+[Mm]")
-_CSI_TOKEN_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_CSI_TOKEN_RE = re.compile(r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]")
 _SS3_TOKEN_RE = re.compile(r"\x1bO[A-Za-z]")
 
 # Input poll timeout (ms) so the main loop redraws spinner/stream updates between keys.
@@ -1238,6 +1239,60 @@ def _set_nodelay(window: Any, enabled: bool) -> None:
         pass
 
 
+def _mouse_wheel_up_mask() -> int:
+    """Bitmask of curses wheel-up flags supported by the current build."""
+    return (
+        getattr(curses, "BUTTON4_PRESSED", 0)
+        | getattr(curses, "BUTTON4_CLICKED", 0)
+        | getattr(curses, "BUTTON4_DOUBLE_CLICKED", 0)
+        | getattr(curses, "BUTTON4_TRIPLE_CLICKED", 0)
+    )
+
+
+def _mouse_wheel_down_mask() -> int:
+    """Bitmask of curses wheel-down flags supported by the current build."""
+    return (
+        getattr(curses, "BUTTON5_PRESSED", 0)
+        | getattr(curses, "BUTTON5_CLICKED", 0)
+        | getattr(curses, "BUTTON5_DOUBLE_CLICKED", 0)
+        | getattr(curses, "BUTTON5_TRIPLE_CLICKED", 0)
+    )
+
+
+def _mouse_left_click_mask() -> int:
+    """Bitmask of curses left-button press/click flags."""
+    return (
+        getattr(curses, "BUTTON1_PRESSED", 0)
+        | getattr(curses, "BUTTON1_CLICKED", 0)
+        | getattr(curses, "BUTTON1_DOUBLE_CLICKED", 0)
+        | getattr(curses, "BUTTON1_TRIPLE_CLICKED", 0)
+    )
+
+
+def _get_kmous_prefix() -> str:
+    """Returns the terminfo mouse introducer prefix (SGR or X10), defaulting to X10."""
+    try:
+        raw = curses.tigetstr("kmous")
+    except curses.error:
+        return "\x1b[M"
+    if isinstance(raw, bytes):
+        decoded = raw.decode("latin-1", errors="ignore")
+        if decoded in ("\x1b[<", "\x1b[M"):
+            return decoded
+    return "\x1b[M"
+
+
+def _sgr_from_curses_mouse(mx: int, my: int, bstate: int) -> str:
+    """Encodes a curses getmouse() result as an SGR mouse sequence."""
+    if bstate & _mouse_wheel_up_mask():
+        return f"\x1b[<64;{mx + 1};{my + 1}M"
+    if bstate & _mouse_wheel_down_mask():
+        return f"\x1b[<65;{mx + 1};{my + 1}M"
+    if bstate & _mouse_left_click_mask():
+        return f"\x1b[<0;{mx + 1};{my + 1}M"
+    return f"\x1b[<3;{mx + 1};{my + 1}m"
+
+
 def _read_pending(window: Any, timeout_ms: int | None = None) -> list[str]:
     """Reads the characters pending on a window, leaving its read timeout unchanged.
 
@@ -1256,6 +1311,7 @@ def _read_pending(window: Any, timeout_ms: int | None = None) -> list[str]:
     if saved is None:
         saved = timeout_ms
     _set_nodelay(window, True)
+    key_mouse = getattr(curses, "KEY_MOUSE", -1)
     try:
         chars: list[str] = []
         while True:
@@ -1263,9 +1319,19 @@ def _read_pending(window: Any, timeout_ms: int | None = None) -> list[str]:
                 value = window.get_wch()
             except (curses.error, EOFError, StopIteration):
                 break
-            chars.append(
-                chr(value) if isinstance(value, int) and 0 <= value <= 0x10FFFF else str(value)
-            )
+            if isinstance(value, int):
+                if value == key_mouse:
+                    try:
+                        _, mx, my, _, bstate = curses.getmouse()
+                        chars.append(_sgr_from_curses_mouse(mx, my, bstate))
+                    except curses.error:
+                        # ncurses matched kmous and left the payload bytes in the queue.
+                        chars.append(_get_kmous_prefix())
+                elif 0 <= value < 256:
+                    chars.append(chr(value))
+                # Ignore curses KEY_* codes >= 256 so they are never turned into bogus chars.
+            else:
+                chars.append(str(value))
         return chars
     finally:
         if saved is None or saved < 0:
@@ -1385,6 +1451,7 @@ class CursesTUI:
         self._confirm_prompt: str | None = None
         self._confirm_event: threading.Event | None = None
         self._confirm_result: bool = False
+        self._last_screen_size: tuple[int, int] | None = None
 
     def request_redraw(self) -> None:
         """Schedules a thread-safe redraw for the next main loop iteration."""
@@ -1487,6 +1554,7 @@ class CursesTUI:
         with self._draw_lock:
             stdscr.erase()
             h, w = stdscr.getmaxyx()
+            self._last_screen_size = (h, w)
             if h < 8 or w < 20:
                 stdscr.addstr(0, 0, "Terminal window too small! Please resize.")
                 stdscr.refresh()
@@ -1801,16 +1869,23 @@ class CursesTUI:
         except curses.error:
             pass
 
+    def _visible_menu_window(
+        self, matches: list[tuple[str, str]], separator_row: int
+    ) -> tuple[list[tuple[str, str]], int, int]:
+        """Returns ``(visible_entries, selected_relative_idx, start_idx)`` for the menu."""
+        limit = max(6, min(len(matches), max(6, separator_row - 6)))
+        index = max(0, min(self.state.selected_command_idx, len(matches) - 1))
+        if len(matches) <= limit:
+            return matches, index, 0
+        start = max(0, min(index - limit // 2, len(matches) - limit))
+        return matches[start : start + limit], index - start, start
+
     def _visible_menu_slice(
         self, matches: list[tuple[str, str]], separator_row: int
     ) -> tuple[list[tuple[str, str]], int]:
         """Scrolls the match list around the selection to fit above the input box."""
-        limit = max(6, min(len(matches), max(6, separator_row - 6)))
-        index = max(0, min(self.state.selected_command_idx, len(matches) - 1))
-        if len(matches) <= limit:
-            return matches, index
-        start = max(0, min(index - limit // 2, len(matches) - limit))
-        return matches[start : start + limit], index - start
+        visible, selected, _start = self._visible_menu_window(matches, separator_row)
+        return visible, selected
 
     def _menu_title(self, menu_kind: str | None, is_file_menu: bool) -> str:
         """Heading shown in the menu's top border."""
@@ -2058,6 +2133,165 @@ class CursesTUI:
             "ℹ️ No image or text found in clipboard (use /image <path> or @image.png)."
         )
 
+    def _screen_size(self) -> tuple[int, int] | None:
+        """Returns ``(height, width)`` from the live window or last drawn frame."""
+        if self.stdscr is not None:
+            try:
+                h, w = self.stdscr.getmaxyx()
+                if isinstance(h, int) and isinstance(w, int) and h >= 8 and w >= 20:
+                    return h, w
+            except (curses.error, TypeError, ValueError):
+                pass
+        if self._last_screen_size is not None:
+            h, w = self._last_screen_size
+            if h >= 8 and w >= 20:
+                return h, w
+        return None
+
+    def _handle_mouse_click(self, x: int, y: int, on_user_submit: Callable[[str], None]) -> bool:
+        """Handles a left mouse click on an open menu row or inside the input box.
+
+        Returns False only if a double/repeat click submits ``/exit`` or ``/quit``.
+        """
+        if self._confirm_prompt is not None or self._secret_prompt is not None:
+            return True
+        size = self._screen_size()
+        if size is None:
+            return True
+        h, w = size
+        layout = self._screen_layout(h)
+
+        file_matches = self.state.get_matching_file_tags()
+        cmd_matches = [] if file_matches else self.state.get_matching_commands()
+        matches = file_matches or cmd_matches
+        if matches:
+            visible, _selected, start = self._visible_menu_window(matches, layout.separator_row)
+            box_height = len(visible) + 4
+            box_width = max(10, w - 1)
+            top = max(1, layout.separator_row - box_height)
+            if 0 <= x < box_width and top + 1 <= y <= top + len(visible):
+                clicked_idx = start + (y - (top + 1))
+                self.state.selected_command_idx = clicked_idx
+                if file_matches:
+                    self.state.complete_selected_file_tag()
+                    return True
+                selected_cmd, _ = matches[clicked_idx]
+                if (
+                    _is_subcommand_root(selected_cmd)
+                    and self.state.input_buffer.strip() != selected_cmd
+                ):
+                    self._complete_command_keeping_value_menu()
+                    return True
+                if self.state.input_buffer.strip() != selected_cmd:
+                    self.state.complete_selected_command()
+                    return True
+                if _is_subcommand_root(selected_cmd):
+                    self._complete_command_keeping_value_menu()
+                    return True
+                if self.state.turn_active:
+                    self.state.add_system("⏳ Turn is running (press Esc or Ctrl+C to cancel)")
+                    return True
+                self.state.complete_selected_command()
+                user_text = self.state.clear_input()
+                if not user_text:
+                    return True
+                if user_text.lower() in ("/exit", "/quit"):
+                    return False
+                on_user_submit(user_text)
+                return True
+
+        if layout.input_start_row <= y < layout.input_start_row + layout.input_box_height:
+            prompt_width = 2
+            available = max(5, w - prompt_width - 2)
+            lines = self.state.input_buffer.split("\n")
+            caret_line, caret_column = self._caret_location()
+            first_line = self._input_window_first_line(caret_line, layout)
+            index = first_line + (y - layout.input_start_row)
+            if 0 <= index < len(lines):
+                text = lines[index]
+                start = self._input_window_start(
+                    text, caret_column if index == caret_line else None, available
+                )
+                col_offset = min(available, max(0, x - prompt_width))
+                target_col = min(len(text), start + col_offset)
+                self.state.cursor_pos = self.state._line_start(lines, index) + target_col
+                self.state._reset_goal_column()
+        return True
+
+    def _recover_failed_key_mouse(self, on_user_submit: Callable[[str], None]) -> bool:
+        """Drains unparsed mouse payload bytes left behind when getmouse() errors."""
+        if self.stdscr is None:
+            return True
+        pending = _read_pending(self.stdscr, timeout_ms=INPUT_TIMEOUT_MS)
+        if not pending:
+            return True
+        raw = "".join(pending)
+        if _SGR_MOUSE_TAIL_RE.match(raw):
+            seq = "\x1b[<" + raw
+        elif len(raw) >= 3 and all(ord(c) >= 32 for c in raw[:3]):
+            seq = "\x1b[M" + raw
+        else:
+            seq = raw
+        for event in _split_escape_events(seq):
+            if not self.handle_key(event, on_user_submit):
+                return False
+        return True
+
+    def _dispatch_raw_mouse_button(
+        self,
+        base_button: int,
+        mx: int,
+        my: int,
+        on_user_submit: Callable[[str], None],
+    ) -> bool:
+        """Dispatches a decoded raw mouse button press (wheel or left click)."""
+        if base_button == 64:
+            self.state.scroll_up(3)
+        elif base_button == 65:
+            self.state.scroll_down(3)
+        elif base_button == 0:
+            return self._handle_mouse_click(mx, my, on_user_submit)
+        return True
+
+    def _handle_mouse_event(
+        self, ch: str | int, on_user_submit: Callable[[str], None]
+    ) -> tuple[bool, bool]:
+        """Processes curses, SGR, or X10 mouse events.
+
+        Returns ``(handled, should_continue)``.
+        """
+        if ch == getattr(curses, "KEY_MOUSE", -1):
+            try:
+                _, mx, my, _, bstate = curses.getmouse()
+            except curses.error:
+                return True, self._recover_failed_key_mouse(on_user_submit)
+            if bstate & _mouse_wheel_up_mask():
+                self.state.scroll_up(3)
+            elif bstate & _mouse_wheel_down_mask():
+                self.state.scroll_down(3)
+            elif bstate & _mouse_left_click_mask():
+                return True, self._handle_mouse_click(mx, my, on_user_submit)
+            return True, True
+
+        if isinstance(ch, str) and (mouse_match := SGR_MOUSE_PATTERN.match(ch)):
+            if mouse_match.group(4) == "M":
+                base_button = int(mouse_match.group(1)) & ~28
+                mx = int(mouse_match.group(2)) - 1
+                my = int(mouse_match.group(3)) - 1
+                return True, self._dispatch_raw_mouse_button(base_button, mx, my, on_user_submit)
+            return True, True
+
+        if isinstance(ch, str) and len(ch) == 6 and ch.startswith("\x1b[M"):
+            cb = ord(ch[3])
+            if cb >= 32:
+                base_button = (cb - 32) & ~28
+                mx = ord(ch[4]) - 33
+                my = ord(ch[5]) - 33
+                return True, self._dispatch_raw_mouse_button(base_button, mx, my, on_user_submit)
+            return True, True
+
+        return False, True
+
     def handle_key(self, ch: str | int, on_user_submit: Callable[[str], None]) -> bool:
         """Processes a single keystroke event.
 
@@ -2073,6 +2307,16 @@ class CursesTUI:
                 if decoded_char:
                     ch = decoded_char
 
+        # 0. Terminal resize & mouse events (consume before modal prompts to prevent leaks)
+        if ch == curses.KEY_RESIZE:
+            if self.stdscr:
+                self.stdscr.clear()
+            return True
+
+        handled_mouse, should_continue = self._handle_mouse_event(ch, on_user_submit)
+        if handled_mouse:
+            return should_continue
+
         if self._confirm_prompt is not None:
             return self._handle_confirm_key(ch)
 
@@ -2081,54 +2325,6 @@ class CursesTUI:
 
         file_matches = self.state.get_matching_file_tags()
         cmd_matches = self.state.get_matching_commands()
-
-        # 0. Terminal resize: repaint from scratch, the old rows no longer fit
-        if ch == curses.KEY_RESIZE:
-            if self.stdscr:
-                self.stdscr.clear()
-            return True
-
-        # 0a. Mouse wheel / SGR / X10 mouse events (transcript scrolling)
-        if ch == getattr(curses, "KEY_MOUSE", -1):
-            try:
-                _, _, _, _, bstate = curses.getmouse()
-            except curses.error:
-                return True
-            up_mask = (
-                getattr(curses, "BUTTON4_PRESSED", 0)
-                | getattr(curses, "BUTTON4_CLICKED", 0)
-                | getattr(curses, "BUTTON4_DOUBLE_CLICKED", 0)
-                | getattr(curses, "BUTTON4_TRIPLE_CLICKED", 0)
-            )
-            down_mask = (
-                getattr(curses, "BUTTON5_PRESSED", 0)
-                | getattr(curses, "BUTTON5_CLICKED", 0)
-                | getattr(curses, "BUTTON5_DOUBLE_CLICKED", 0)
-                | getattr(curses, "BUTTON5_TRIPLE_CLICKED", 0)
-            )
-            if bstate & up_mask:
-                self.state.scroll_up(3)
-            elif bstate & down_mask:
-                self.state.scroll_down(3)
-            return True
-
-        if isinstance(ch, str) and (mouse_match := SGR_MOUSE_PATTERN.match(ch)):
-            base_button = int(mouse_match.group(1)) & ~28
-            if base_button == 64:
-                self.state.scroll_up(3)
-            elif base_button == 65:
-                self.state.scroll_down(3)
-            return True
-
-        if isinstance(ch, str) and len(ch) == 6 and ch.startswith("\x1b[M"):
-            cb = ord(ch[3])
-            if cb >= 32:
-                base_button = (cb - 32) & ~28
-                if base_button == 64:
-                    self.state.scroll_up(3)
-                elif base_button == 65:
-                    self.state.scroll_down(3)
-                return True
 
         # 1. Shift+Enter / Alt+Enter: Insert newline for multiline input
         if ch in SHIFT_ENTER_SEQUENCES:
@@ -2326,14 +2522,19 @@ class CursesTUI:
                     pass
             b4 = getattr(curses, "BUTTON4_PRESSED", 0)
             b5 = getattr(curses, "BUTTON5_PRESSED", 0)
-            wheel_mask = b4 | b5
+            mouse_mask = getattr(curses, "ALL_MOUSE_EVENTS", 0) or (b4 | b5)
             curses_mouse_enabled = False
             direct_sgr_mouse_enabled = False
             if b4 and b5 and hasattr(curses, "mousemask"):
                 try:
-                    avail, _ = curses.mousemask(wheel_mask)
+                    avail, _ = curses.mousemask(mouse_mask)
                     if (avail & b4) and (avail & b5):
                         curses_mouse_enabled = True
+                        if hasattr(curses, "mouseinterval"):
+                            try:
+                                curses.mouseinterval(0)
+                            except curses.error:
+                                pass
                     elif avail:
                         curses.mousemask(0)
                 except curses.error:

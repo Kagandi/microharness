@@ -2833,3 +2833,220 @@ class TestCommandCatalog(unittest.TestCase):
         self.assertNotIn(False, scr.nodelays)
         # Timeout tick during active turn triggered redraw
         self.assertGreaterEqual(draw_calls, 1)
+
+    def test_mouse_click_moves_cursor_in_single_and_multiline_scrolled_input(self):
+        """Invariant: left clicks inside the input box move the caret accurately across SGR, X10, and curses events without inserting gibberish."""
+        import curses
+
+        state = TUIState()
+        tui = CursesTUI(state)
+        mock_stdscr = MagicMock()
+        mock_stdscr.getmaxyx.return_value = (24, 80)
+
+        # 1. Single-line input: SGR click moves cursor; release and outside clicks do not insert or move
+        state.input_buffer = "hello world"
+        state.cursor_pos = len(state.input_buffer)
+        tui.draw(mock_stdscr)
+
+        # Row 23 (1-based 24) is input_start_row; col 8 (1-based 9) minus prompt "> " (2) -> index 6
+        tui.handle_key("\x1b[<0;9;24M", lambda _: None)
+        self.assertEqual(state.cursor_pos, 6)
+        self.assertEqual(state.input_buffer, "hello world")
+
+        # Mouse release does not move cursor or insert characters
+        tui.handle_key("\x1b[<0;3;24m", lambda _: None)
+        self.assertEqual(state.cursor_pos, 6)
+
+        # Clicking on prompt gutter (x=0 -> 1-based 1) moves to index 0
+        tui.handle_key("\x1b[<0;1;24M", lambda _: None)
+        self.assertEqual(state.cursor_pos, 0)
+
+        # Clicking past end of text clamps to len(input_buffer)
+        tui.handle_key("\x1b[<0;50;24M", lambda _: None)
+        self.assertEqual(state.cursor_pos, 11)
+
+        # Negative: clicking in transcript area leaves cursor unchanged and inserts nothing
+        tui.handle_key("\x1b[<0;5;5M", lambda _: None)
+        self.assertEqual(state.cursor_pos, 11)
+        self.assertEqual(state.input_buffer, "hello world")
+
+        # 2. X10 left-click moves cursor and X10 release is ignored
+        x10_col_3 = chr(32 + 1 + 3)  # 1-based col 4 -> x=3 -> offset 1 ("h|ello world")
+        x10_row_23 = chr(32 + 1 + 23)
+        tui.handle_key(f"\x1b[M\x20{x10_col_3}{x10_row_23}", lambda _: None)
+        self.assertEqual(state.cursor_pos, 1)
+        tui.handle_key(f"\x1b[M\x23{x10_col_3}{x10_row_23}", lambda _: None)
+        self.assertEqual(state.cursor_pos, 1)
+        self.assertEqual(state.input_buffer, "hello world")
+
+        # 3. curses KEY_MOUSE click and release
+        with patch(
+            "core.tui.curses.getmouse",
+            side_effect=[
+                (0, 6, 23, 0, curses.BUTTON1_PRESSED),
+                (0, 2, 23, 0, curses.BUTTON1_RELEASED),
+            ],
+        ):
+            tui.handle_key(curses.KEY_MOUSE, lambda _: None)
+            self.assertEqual(state.cursor_pos, 4)
+            tui.handle_key(curses.KEY_MOUSE, lambda _: None)
+            self.assertEqual(state.cursor_pos, 4)
+
+        # 4. Vertically scrolled multiline input (8 lines -> box_height=6, showing lines 2..7)
+        state.input_buffer = "\n".join(f"line{i}" for i in range(8))
+        state.cursor_pos = len(state.input_buffer)
+        tui.draw(mock_stdscr)
+        # input_start_row = 24 - 6 = 18; row 19 (1-based 20) is line3; x=5 (1-based 6) is col 3
+        tui.handle_key("\x1b[<0;6;20M", lambda _: None)
+        expected_line3_offset = sum(len(f"line{i}") + 1 for i in range(3)) + 3
+        self.assertEqual(state.cursor_pos, expected_line3_offset)
+
+        # 5. Horizontally scrolled long single line (w=40 -> available=36, len=100 -> start=64)
+        mock_stdscr.getmaxyx.return_value = (24, 40)
+        state.input_buffer = "x" * 100
+        state.cursor_pos = 100
+        tui.draw(mock_stdscr)
+        tui.handle_key("\x1b[<0;8;24M", lambda _: None)  # x=7 -> 2 + 5 -> start(64) + 5 = 69
+        self.assertEqual(state.cursor_pos, 69)
+
+    def test_mouse_click_selects_menu_items_and_ignores_modal_clicks(self):
+        """Invariant: clicking a popup menu item selects/opens it and clicking modal prompts never leaks input."""
+        state = TUIState()
+        state.set_available_models(
+            [
+                {"name": "fast", "model": "gemini", "provider": "google", "description": "Fast"},
+                {
+                    "name": "smart",
+                    "model": "claude",
+                    "provider": "anthropic",
+                    "description": "Smart",
+                },
+            ]
+        )
+        state.set_workspace_files(["README.md", "core/tui.py"])
+        tui = CursesTUI(state)
+        mock_stdscr = MagicMock()
+        mock_stdscr.getmaxyx.return_value = (24, 80)
+        submitted: list[str] = []
+
+        # 1. Command menu: clicking '/model' opens the '/model ' submenu
+        state.input_buffer = "/mod"
+        state.cursor_pos = 4
+        tui.draw(mock_stdscr)
+        matches = state.get_matching_commands()
+        model_idx = next(i for i, (cmd, _d) in enumerate(matches) if cmd == "/model")
+        # separator_row = 20; box_height = len(matches) + 4; top = 20 - box_height
+        top = 20 - (len(matches) + 4)
+        click_y_1based = (top + 1 + model_idx) + 1
+        tui.handle_key(f"\x1b[<0;5;{click_y_1based}M", submitted.append)
+        self.assertEqual(state.input_buffer, "/model ")
+        self.assertEqual(submitted, [])
+
+        # 2. Subcommand menu: 1st click on 'smart' completes '/model smart'; 2nd click submits it
+        tui.draw(mock_stdscr)
+        sub_matches = state.get_matching_commands()
+        smart_idx = next(i for i, (cmd, _d) in enumerate(sub_matches) if cmd == "/model smart")
+        sub_top = 20 - (len(sub_matches) + 4)
+        smart_y_1based = (sub_top + 1 + smart_idx) + 1
+        tui.handle_key(f"\x1b[<0;5;{smart_y_1based}M", submitted.append)
+        self.assertEqual(state.input_buffer, "/model smart")
+        self.assertEqual(submitted, [])
+
+        # Clicking the completed leaf item again submits it
+        tui.draw(mock_stdscr)
+        single_matches = state.get_matching_commands()
+        single_top = 20 - (len(single_matches) + 4)
+        single_y_1based = (single_top + 1) + 1
+        tui.handle_key(f"\x1b[<0;5;{single_y_1based}M", submitted.append)
+        self.assertEqual(submitted, ["/model smart"])
+        self.assertEqual(state.input_buffer, "")
+
+        # 3. @file menu: clicking 'core/tui.py' completes '@core/tui.py '
+        state.input_buffer = "see @"
+        state.cursor_pos = 5
+        tui.draw(mock_stdscr)
+        file_matches = state.get_matching_file_tags()
+        tui_idx = next(i for i, (tag, _d) in enumerate(file_matches) if tag == "@core/tui.py")
+        file_top = 20 - (len(file_matches) + 4)
+        file_y_1based = (file_top + 1 + tui_idx) + 1
+        # Negative: clicking the top border does nothing
+        tui.handle_key(f"\x1b[<0;5;{file_top + 1}M", submitted.append)
+        self.assertEqual(state.input_buffer, "see @")
+        # Clicking the entry completes the tag
+        tui.handle_key(f"\x1b[<0;5;{file_y_1based}M", submitted.append)
+        self.assertEqual(state.input_buffer, "see @core/tui.py ")
+        self.assertEqual(state.cursor_pos, len("see @core/tui.py "))
+
+        # 4. Negative: mouse clicks during secret/confirm prompts neither type gibberish nor dismiss
+        tui._secret_prompt = "API Key: "
+        tui._secret_buffer = "sk-"
+        tui.handle_key("\x1b[<0;5;24M", submitted.append)
+        self.assertEqual(tui._secret_buffer, "sk-")
+        tui._secret_prompt = None
+        tui._secret_buffer = ""
+
+        tui._confirm_prompt = "Proceed?"
+        tui.handle_key("\x1b[<0;5;24M", submitted.append)
+        self.assertEqual(tui._confirm_prompt, "Proceed?")
+        tui._confirm_prompt = None
+
+    def test_failed_key_mouse_drains_payload_without_gibberish_and_read_pending_skips_key_codes(
+        self,
+    ):
+        """Invariant: failed curses.getmouse() drains X10/SGR tail bytes cleanly and _read_pending never turns KEY_* ints into Unicode text."""
+        import curses
+
+        state = TUIState()
+        state.input_buffer = "abcdef"
+        state.cursor_pos = 6
+        tui = CursesTUI(state)
+
+        # 1. Simulate X10 click where ncurses consumed '\x1b[M' -> KEY_MOUSE, getmouse() raised ERR,
+        #    and the 3 payload bytes (' ', '$', '8' -> x=3, y=23) remained in stdscr.
+        class X10TailWindow:
+            def __init__(self, items: list[Any]) -> None:
+                self._items = list(items)
+
+            def getmaxyx(self) -> tuple[int, int]:
+                return (24, 80)
+
+            def nodelay(self, _v: bool) -> None:
+                pass
+
+            def timeout(self, _ms: int) -> None:
+                pass
+
+            def get_wch(self) -> Any:
+                if not self._items:
+                    raise curses.error("empty")
+                return self._items.pop(0)
+
+        tui.stdscr = X10TailWindow([" ", "$", "8"])
+        with patch("core.tui.curses.getmouse", side_effect=curses.error("getmouse() returned ERR")):
+            tui.handle_key(curses.KEY_MOUSE, lambda _: None)
+        self.assertEqual(state.input_buffer, "abcdef")
+        self.assertEqual(state.cursor_pos, 1)  # x=3 minus prompt(2) -> 1
+
+        # 2. Simulate SGR click where ncurses consumed '\x1b[<' -> KEY_MOUSE, getmouse() raised ERR,
+        #    and '0;7;24M' remained in stdscr (x=6 -> cursor_pos 4).
+        tui.stdscr = X10TailWindow(list("0;7;24M"))
+        with patch("core.tui.curses.getmouse", side_effect=curses.error("getmouse() returned ERR")):
+            tui.handle_key(curses.KEY_MOUSE, lambda _: None)
+        self.assertEqual(state.input_buffer, "abcdef")
+        self.assertEqual(state.cursor_pos, 4)
+
+        # 3. _read_pending never turns KEY_MOUSE (409 -> 'ƙ') or KEY_UP (259 -> 'ă') into text
+        pending_win = X10TailWindow([curses.KEY_MOUSE, " ", "$", "8", curses.KEY_UP, "z"])
+        with (
+            patch("core.tui.curses.getmouse", side_effect=curses.error("err")),
+            patch("core.tui.curses.tigetstr", return_value=b"\x1b[M"),
+        ):
+            drained = _read_pending(pending_win, timeout_ms=50)
+        self.assertEqual(drained, ["\x1b[M", " ", "$", "8", "z"])
+        self.assertEqual(_split_escape_events("".join(drained)), ["\x1b[M $8", "z"])
+
+        # 4. Private CSI sequences with '<', '=', '>' are kept intact by _split_escape_events
+        self.assertEqual(
+            _split_escape_events("\x1b[>4;0m\x1b[?0u\x1b[<0;5;5M"),
+            ["\x1b[>4;0m", "\x1b[?0u", "\x1b[<0;5;5M"],
+        )
