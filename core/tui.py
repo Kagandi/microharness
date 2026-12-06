@@ -169,6 +169,26 @@ _SGR_MOUSE_TOKEN_RE = re.compile(r"\x1b\[<\d+;\d+;\d+[Mm]")
 _CSI_TOKEN_RE = re.compile(r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]")
 _SS3_TOKEN_RE = re.compile(r"\x1bO[A-Za-z]")
 
+# Bracketed paste mode markers and DECSET/DECRST sequences.
+BRACKETED_PASTE_START = "\x1b[200~"
+BRACKETED_PASTE_END = "\x1b[201~"
+BRACKETED_PASTE_ENABLE = "\x1b[?2004h"
+BRACKETED_PASTE_DISABLE = "\x1b[?2004l"
+_PASTE_START_PREFIXES: tuple[str, ...] = (
+    "\x1b[200",
+    "\x1b[201",
+    "\x1b[20",
+    "\x1b[2",
+    "\x1b[",
+)
+_PASTE_END_PREFIXES: tuple[str, ...] = (
+    "\x1b[201",
+    "\x1b[20",
+    "\x1b[2",
+    "\x1b[",
+    "\x1b",
+)
+
 # Input poll timeout (ms) so the main loop redraws spinner/stream updates between keys.
 INPUT_TIMEOUT_MS: int = 50
 
@@ -1397,6 +1417,24 @@ def _split_escape_events(seq: str) -> list[str]:
     return events
 
 
+def _split_trailing_paste_prefix(text: str, *, in_paste: bool) -> tuple[str, str]:
+    """Splits off a trailing incomplete bracketed-paste marker prefix for the next read."""
+    prefixes = _PASTE_END_PREFIXES if in_paste else _PASTE_START_PREFIXES
+    for prefix in prefixes:
+        if text.endswith(prefix):
+            return text[: -len(prefix)], prefix
+    return text, ""
+
+
+def _is_unbracketed_multiline_paste(text: str) -> bool:
+    """True when a non-escape text burst contains non-newline content after a line break."""
+    if not text or not all(ch in ("\t", "\r", "\n") or ch.isprintable() for ch in text):
+        return False
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    nl = normalized.find("\n")
+    return nl != -1 and any(ch != "\n" for ch in normalized[nl + 1 :])
+
+
 def _write_terminal_control(sequence: str) -> None:
     """Best-effort write of a terminal control escape sequence to stdout."""
     try:
@@ -1452,6 +1490,9 @@ class CursesTUI:
         self._confirm_event: threading.Event | None = None
         self._confirm_result: bool = False
         self._last_screen_size: tuple[int, int] | None = None
+        self._in_bracketed_paste: bool = False
+        self._paste_last_was_cr: bool = False
+        self._pending_escape: str = ""
 
     def request_redraw(self) -> None:
         """Schedules a thread-safe redraw for the next main loop iteration."""
@@ -2122,16 +2163,39 @@ class CursesTUI:
 
         clip_text = read_clipboard_text()
         if clip_text:
-            for ch in clip_text:
-                if ch == "\n":
-                    self.state.handle_newline()
-                elif ch != "\r" and ch.isprintable():
-                    self.state.handle_input_char(ch)
+            self._insert_pasted_text(clip_text, track_cr=False)
             return
 
         self.state.add_system(
             "ℹ️ No image or text found in clipboard (use /image <path> or @image.png)."
         )
+
+    def _insert_pasted_text(self, text: str, *, track_cr: bool = True) -> None:
+        """Normalizes pasted text and inserts it without triggering submit or key bindings."""
+        if not text or self._confirm_prompt is not None:
+            return
+        if self._secret_prompt is not None:
+            secret_chars = "".join(c for c in text if c not in ("\r", "\n") and c.isprintable())
+            if secret_chars:
+                with self._secret_lock:
+                    self._secret_buffer += secret_chars
+            return
+        if track_cr and self._paste_last_was_cr and text.startswith("\n"):
+            text = text[1:]
+        if track_cr:
+            self._paste_last_was_cr = bool(text) and text.endswith("\r")
+        if not text:
+            return
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        parts: list[str] = []
+        for ch in normalized:
+            if ch == "\t":
+                parts.append("    ")
+            elif ch == "\n" or ch.isprintable():
+                parts.append(ch)
+        cleaned = "".join(parts)
+        if cleaned:
+            self.state.handle_input_char(cleaned)
 
     def _screen_size(self) -> tuple[int, int] | None:
         """Returns ``(height, width)`` from the live window or last drawn frame."""
@@ -2292,11 +2356,48 @@ class CursesTUI:
 
         return False, True
 
+    def _handle_bracketed_paste_key(self, ch: str | int) -> bool:
+        """Handles bracketed paste start/end markers and raw pasted events.
+
+        Returns True when ``ch`` was consumed by bracketed paste state.
+        """
+        if ch == BRACKETED_PASTE_START:
+            self._in_bracketed_paste = True
+            self._paste_last_was_cr = False
+            return True
+
+        if not self._in_bracketed_paste:
+            return False
+
+        if ch == BRACKETED_PASTE_END:
+            self._in_bracketed_paste = False
+            self._paste_last_was_cr = False
+            return True
+        if ch == curses.KEY_RESIZE:
+            if self.stdscr:
+                self.stdscr.clear()
+            return True
+        if ch in ("\r", 13, curses.KEY_ENTER):
+            self._insert_pasted_text("\r")
+        elif ch in ("\n", 10):
+            self._insert_pasted_text("\n")
+        elif ch in ("\t", 9):
+            self._insert_pasted_text("\t")
+        elif isinstance(ch, int):
+            if 32 <= ch < 256:
+                self._insert_pasted_text(chr(ch))
+        elif isinstance(ch, str) and not ch.startswith("\x1b"):
+            self._insert_pasted_text(ch)
+        return True
+
     def handle_key(self, ch: str | int, on_user_submit: Callable[[str], None]) -> bool:
         """Processes a single keystroke event.
 
         Returns False if the interactive session should terminate (e.g. /exit), else True.
         """
+        if self._handle_bracketed_paste_key(ch):
+            return True
+
         # Arrow keys may arrive as raw escape sequences instead of curses key codes
         if isinstance(ch, str) and ch.startswith("\x1b"):
             if ch not in SHIFT_ENTER_SEQUENCES and (key := RAW_KEY_SEQUENCES.get(ch)) is not None:
@@ -2480,6 +2581,80 @@ class CursesTUI:
 
         return True
 
+    def _collect_input_events(self, stdscr: Any, ch: str | int) -> list[str | int]:
+        """Drains pending escape/paste bursts around ``ch`` and buffers incomplete paste markers."""
+        if isinstance(ch, int) and not (0 <= ch < 256):
+            pending_esc = self._pending_escape
+            self._pending_escape = ""
+            if pending_esc and not self._in_bracketed_paste:
+                return [*_split_escape_events(pending_esc), ch]
+            return [ch]
+
+        first = ch if isinstance(ch, str) else chr(ch)
+        should_drain = (
+            bool(self._pending_escape)
+            or self._in_bracketed_paste
+            or first == "\x1b"
+            or first in ("\t", "\r", "\n")
+            or first.isprintable()
+        )
+        if not should_drain:
+            return [ch]
+
+        pending = _read_pending(stdscr, timeout_ms=INPUT_TIMEOUT_MS)
+        raw = self._pending_escape + first + "".join(pending)
+        self._pending_escape = ""
+        raw, trailing = _split_trailing_paste_prefix(raw, in_paste=self._in_bracketed_paste)
+        self._pending_escape = trailing
+        if not raw:
+            return []
+        if "\x1b" in raw:
+            return list(_split_escape_events(raw))
+        if self._in_bracketed_paste:
+            return [raw]
+        return list(raw) if pending else [ch]
+
+    def _dispatch_input_events(
+        self, events: list[str | int], on_user_submit: Callable[[str], None]
+    ) -> bool:
+        """Dispatches a batch of input events, coalescing bracketed and burst multiline pastes.
+
+        Returns False if the session should terminate (e.g. /exit), else True.
+        """
+
+        def _is_plain_text_event(ev: str | int, *, paste_mode: bool) -> bool:
+            if not isinstance(ev, str) or ev.startswith("\x1b"):
+                return False
+            return True if paste_mode else (ev in ("\t", "\r", "\n") or ev.isprintable())
+
+        idx = 0
+        total_events = len(events)
+        while idx < total_events:
+            event = events[idx]
+            in_paste = self._in_bracketed_paste
+            if _is_plain_text_event(event, paste_mode=in_paste):
+                run = [str(event)]
+                lookahead = idx + 1
+                while lookahead < total_events and _is_plain_text_event(
+                    events[lookahead], paste_mode=in_paste
+                ):
+                    run.append(str(events[lookahead]))
+                    lookahead += 1
+                run_text = "".join(run)
+                if in_paste:
+                    if not self.handle_key(run_text, on_user_submit):
+                        return False
+                    idx = lookahead
+                    continue
+                if _is_unbracketed_multiline_paste(run_text):
+                    self._insert_pasted_text(run_text, track_cr=False)
+                    idx = lookahead
+                    continue
+            if not self.handle_key(event, on_user_submit):
+                return False
+            idx += 1
+        return True
+
     def run(
         self,
         on_user_submit: Callable[[str], None],
@@ -2567,6 +2742,7 @@ class CursesTUI:
                     saved_termios = None
 
             self.draw(stdscr)
+            _write_terminal_control(BRACKETED_PASTE_ENABLE)
 
             if initial_instruction and initial_instruction.strip():
                 _execute_submit(initial_instruction.strip())
@@ -2582,6 +2758,9 @@ class CursesTUI:
                     except EOFError:
                         break
                     except KeyboardInterrupt:
+                        self._in_bracketed_paste = False
+                        self._paste_last_was_cr = False
+                        self._pending_escape = ""
                         if self._confirm_prompt is not None:
                             self._finish_confirm_prompt(False)
                             self.draw(stdscr)
@@ -2597,28 +2776,32 @@ class CursesTUI:
                             continue
                         break
                     except curses.error:
+                        if self._pending_escape:
+                            pending_esc = self._pending_escape
+                            self._pending_escape = ""
+                            if not self._in_bracketed_paste and not self._dispatch_input_events(
+                                list(_split_escape_events(pending_esc)), _execute_submit
+                            ):
+                                break
+                            self._redraw_requested = False
+                            self.draw(stdscr)
+                            continue
                         if self.state.turn_active or self._redraw_requested:
                             self._redraw_requested = False
                             self.draw(stdscr)
                         continue
 
-                    if ch in (27, "\x1b"):
-                        seq = _drain_escape_sequence(stdscr, timeout_ms=INPUT_TIMEOUT_MS)
-                        events: list[str | int] = (
-                            list(_split_escape_events(seq)) if len(seq) > 1 else [ch]
-                        )
-                    else:
-                        events = [ch]
-
-                    should_exit = False
-                    for event in events:
-                        if not self.handle_key(event, _execute_submit):
-                            should_exit = True
-                            break
-                    if should_exit:
+                    events = self._collect_input_events(stdscr, ch)
+                    if not events:
+                        continue
+                    if not self._dispatch_input_events(events, _execute_submit):
                         break
                     self.draw(stdscr)
             finally:
+                self._in_bracketed_paste = False
+                self._paste_last_was_cr = False
+                self._pending_escape = ""
+                _write_terminal_control(BRACKETED_PASTE_DISABLE)
                 if direct_sgr_mouse_enabled:
                     _write_terminal_control("\x1b[?1006l\x1b[?1000l")
                 if curses_mouse_enabled and hasattr(curses, "mousemask"):

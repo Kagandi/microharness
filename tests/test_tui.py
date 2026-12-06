@@ -11,6 +11,10 @@ from core.commands import Command
 from core.interactive import COMMAND_SPECS
 from core.skills import Skill
 from core.tui import (
+    BRACKETED_PASTE_DISABLE,
+    BRACKETED_PASTE_ENABLE,
+    BRACKETED_PASTE_END,
+    BRACKETED_PASTE_START,
     INPUT_TIMEOUT_MS,
     SPINNER_FRAMES,
     SPINNER_INTERVAL,
@@ -3050,3 +3054,275 @@ class TestCommandCatalog(unittest.TestCase):
             _split_escape_events("\x1b[>4;0m\x1b[?0u\x1b[<0;5;5M"),
             ["\x1b[>4;0m", "\x1b[?0u", "\x1b[<0;5;5M"],
         )
+
+    def test_bracketed_paste_inserts_multiline_without_submitting_first_line(self):
+        """Invariant: bracketed paste inserts multiline text (CR, LF, CRLF, tabs) without running the first line or triggering key bindings."""
+        import curses
+
+        state = TUIState()
+        state.set_workspace_files(["README.md", "core/tui.py"])
+        tui = CursesTUI(state)
+        submitted: list[str] = []
+
+        # 1. Multiline paste with CR, CRLF, LF, tabs, leading '/', '@' tag, and embedded ANSI escapes
+        tui.handle_key(BRACKETED_PASTE_START, submitted.append)
+        for item in [
+            "line 1",
+            13,  # CR alone -> newline
+            "line 2",
+            13,
+            10,  # CR + LF -> single newline
+            "line 3",
+            "\n",
+            "\t",
+            "indented",
+            "\x1b",
+            "\x1b[A",
+            "\x1b[<0;1;1M",
+            "\n",
+            "/not-a-cmd @README.md",
+            curses.KEY_ENTER,
+            "after-enter",
+        ]:
+            tui.handle_key(item, submitted.append)
+        self.assertEqual(submitted, [])
+        tui.handle_key(BRACKETED_PASTE_END, submitted.append)
+        self.assertEqual(submitted, [])
+        self.assertEqual(
+            state.input_buffer,
+            "line 1\nline 2\nline 3\n    indented\n/not-a-cmd @README.md\nafter-enter",
+        )
+
+        # Pressing Enter after paste ends submits the entire multiline message
+        tui.handle_key("\n", submitted.append)
+        self.assertEqual(
+            submitted,
+            ["line 1\nline 2\nline 3\n    indented\n/not-a-cmd @README.md\nafter-enter"],
+        )
+        self.assertEqual(state.input_buffer, "")
+
+        # 2. Negative: secret & confirm modals stay safe during bracketed paste
+        tui._secret_prompt = "API Key: "
+        tui._secret_buffer = ""
+        tui.handle_key(BRACKETED_PASTE_START, submitted.append)
+        for ch in "sk-123\r\n":
+            tui.handle_key(ch, submitted.append)
+        tui.handle_key(BRACKETED_PASTE_END, submitted.append)
+        self.assertEqual(tui._secret_prompt, "API Key: ")
+        self.assertEqual(tui._secret_buffer, "sk-123")
+        tui._secret_prompt = None
+        tui._secret_buffer = ""
+
+        tui._confirm_prompt = "Proceed?"
+        tui.handle_key(BRACKETED_PASTE_START, submitted.append)
+        for ch in "y\n":
+            tui.handle_key(ch, submitted.append)
+        tui.handle_key(BRACKETED_PASTE_END, submitted.append)
+        self.assertEqual(tui._confirm_prompt, "Proceed?")
+        tui._confirm_prompt = None
+
+        # 3. Ctrl+V clipboard text fallback also normalizes CRLF, CR, and tabs
+        with (
+            patch("core.tui.read_clipboard_image", return_value=None),
+            patch("core.tui.read_clipboard_text", return_value="a\r\nb\rc\n\td"),
+        ):
+            tui.handle_key("\x16", submitted.append)
+        self.assertEqual(state.input_buffer, "a\nb\nc\n    d")
+
+    def test_bracketed_paste_in_run_loop_handles_chunked_paste_and_toggles_mode(self):
+        """Invariant: CursesTUI.run enables/disables bracketed paste mode and preserves multiline chunked pastes until Enter."""
+        import curses as _curses
+
+        class ScriptedPasteWindow:
+            def __init__(self) -> None:
+                # Chunk 1 ends right after '\r'; Chunk 2 starts with '\n' and ends paste,
+                # then an explicit '\n' submits the whole multiline prompt, then '/exit\n'.
+                self._events: list[Any] = [
+                    *list(BRACKETED_PASTE_START),
+                    *list("first line\r"),
+                    _curses.error("timeout"),
+                    *list("\nsecond line\n/literal\r\rthird"),
+                    *list(BRACKETED_PASTE_END),
+                    "\n",
+                    _curses.error("timeout"),
+                    *list("/exit\n"),
+                ]
+
+            def erase(self) -> None:
+                pass
+
+            def addstr(self, *_args: Any) -> None:
+                pass
+
+            def move(self, *_args: Any) -> None:
+                pass
+
+            def refresh(self) -> None:
+                pass
+
+            def getmaxyx(self) -> tuple[int, int]:
+                return (24, 80)
+
+            def keypad(self, _v: bool) -> None:
+                pass
+
+            def timeout(self, _ms: int) -> None:
+                pass
+
+            def nodelay(self, _v: bool) -> None:
+                pass
+
+            def get_wch(self) -> Any:
+                if not self._events:
+                    raise EOFError
+                item = self._events.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        state = TUIState()
+        tui = CursesTUI(state)
+        scr = ScriptedPasteWindow()
+        submitted: list[str] = []
+        stdout_buf = io.StringIO()
+
+        with (
+            patch.object(_curses, "wrapper", lambda fn: fn(scr)),
+            patch.object(_curses, "cbreak", lambda: None),
+            patch.object(_curses, "curs_set", lambda _v: None),
+            patch.object(_curses, "BUTTON5_PRESSED", 0, create=True),
+            patch.object(_curses, "mousemask"),
+            patch.object(tui, "_init_colors", lambda: None),
+            contextlib.redirect_stdout(stdout_buf),
+        ):
+            tui.run(on_user_submit=submitted.append)
+
+        out = stdout_buf.getvalue()
+        self.assertIn(BRACKETED_PASTE_ENABLE, out)
+        self.assertIn(BRACKETED_PASTE_DISABLE, out)
+        # Bracketed paste must stay disabled on exit (not re-enabled after finally).
+        self.assertGreater(out.rfind(BRACKETED_PASTE_DISABLE), out.rfind(BRACKETED_PASTE_ENABLE))
+        self.assertEqual(submitted, ["first line\nsecond line\n/literal\n\nthird"])
+        self.assertFalse(tui._in_bracketed_paste)
+
+        # Standalone '\n' after '\r' consumes the CRLF pair without dropping a subsequent blank line.
+        state2 = TUIState()
+        tui2 = CursesTUI(state2)
+        tui2._insert_pasted_text("a\r")
+        tui2._insert_pasted_text("\n")
+        tui2._insert_pasted_text("\nb")
+        self.assertEqual(state2.input_buffer, "a\n\nb")
+
+    def test_run_loop_handles_split_paste_markers_and_unbracketed_burst_paste(self):
+        """Invariant: split bracketed-paste markers and unbracketed multiline bursts insert intact without running line 1."""
+        import curses as _curses
+
+        class SplitAndBurstWindow:
+            def __init__(self) -> None:
+                self._events: list[Any] = [
+                    # 1. Start marker split across reads: '\x1b[200' then '~'
+                    *list("\x1b[200"),
+                    _curses.error("timeout"),  # wait: only split across read calls without timeout
+                ]
+
+            def erase(self) -> None:
+                pass
+
+            def addstr(self, *_args: Any) -> None:
+                pass
+
+            def move(self, *_args: Any) -> None:
+                pass
+
+            def refresh(self) -> None:
+                pass
+
+            def getmaxyx(self) -> tuple[int, int]:
+                return (24, 80)
+
+            def keypad(self, _v: bool) -> None:
+                pass
+
+            def timeout(self, _ms: int) -> None:
+                pass
+
+            def nodelay(self, _v: bool) -> None:
+                pass
+
+            def get_wch(self) -> Any:
+                if not self._events:
+                    raise EOFError
+                item = self._events.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        # Test split markers using two-step queue where _read_pending returns first chunk only
+        class ChunkedReadWindow(SplitAndBurstWindow):
+            def __init__(self, chunks: list[list[Any]]) -> None:
+                super().__init__()
+                self._chunks = chunks
+                self._cur: list[Any] = []
+                self._in_nodelay = False
+
+            def nodelay(self, v: bool) -> None:
+                self._in_nodelay = v
+
+            def timeout(self, _ms: int) -> None:
+                self._in_nodelay = False
+
+            def get_wch(self) -> Any:
+                if self._cur:
+                    return self._cur.pop(0)
+                if self._in_nodelay:
+                    raise _curses.error("nodelay empty")
+                if not self._chunks:
+                    raise EOFError
+                self._cur = list(self._chunks.pop(0))
+                if not self._cur:
+                    raise _curses.error("timeout")
+                item = self._cur.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        scr = ChunkedReadWindow(
+            [
+                # Chunk 1: split BRACKETED_PASTE_START ('\x1b[200')
+                list("\x1b[200"),
+                # Chunk 2: '~', body with split end prefix '\x1b[201'
+                list("~line one\r\nline two\x1b[201"),
+                # Chunk 3: '~' completes BRACKETED_PASTE_END, followed by Enter to submit
+                list("~\n"),
+                [],  # timeout tick before next paste
+                # Chunk 4: Unbracketed multiline paste burst (no \x1b[200~ markers)
+                list("burst 1\rburst 2\nburst 3"),
+                # Chunk 5: trailing Enter submits the whole unbracketed burst
+                ["\n"],
+                [],
+                # Chunk 6: single-line command '/exit\n' still submits and exits normally
+                list("/exit\n"),
+            ]
+        )
+
+        state = TUIState()
+        tui = CursesTUI(state)
+        submitted: list[str] = []
+        stdout_buf = io.StringIO()
+
+        with (
+            patch.object(_curses, "wrapper", lambda fn: fn(scr)),
+            patch.object(_curses, "cbreak", lambda: None),
+            patch.object(_curses, "curs_set", lambda _v: None),
+            patch.object(_curses, "BUTTON5_PRESSED", 0, create=True),
+            patch.object(_curses, "mousemask"),
+            patch.object(tui, "_init_colors", lambda: None),
+            contextlib.redirect_stdout(stdout_buf),
+        ):
+            tui.run(on_user_submit=submitted.append)
+
+        out = stdout_buf.getvalue()
+        self.assertGreater(out.rfind(BRACKETED_PASTE_DISABLE), out.rfind(BRACKETED_PASTE_ENABLE))
+        self.assertEqual(submitted, ["line one\nline two", "burst 1\nburst 2\nburst 3"])
+        self.assertFalse(tui._in_bracketed_paste)
+        self.assertEqual(tui._pending_escape, "")
