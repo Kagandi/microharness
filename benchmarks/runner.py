@@ -11,6 +11,7 @@ from benchmarks.experiments import ExperimentTracker, derive_run_id
 from core.evaluator import Evaluator
 from core.harness import Harness
 from core.types import EvalResult, RunResult, Task
+from core.usage import coerce_reported_cost, extract_reported_cost, sum_reported_costs
 
 
 def parse_task_filters(task_filter: str | None) -> list[str]:
@@ -76,6 +77,7 @@ class TaskReport:
     cached_tokens: int = 0
     cache_hit_rate_pct: float = 0.0
     rate_limit_wait_s: float = 0.0
+    total_cost_usd: float | None = None
 
 
 @dataclass
@@ -92,6 +94,7 @@ class BenchmarkReport:
     total_cached_tokens: int = 0
     cache_hit_rate_pct: float = 0.0
     total_rate_limit_wait_s: float = 0.0
+    total_cost_usd: float | None = None
     config: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -116,16 +119,21 @@ class BenchmarkReport:
                     f"- **Output Tokens:** {self.total_completion_tokens:,}",
                 ]
             )
+        if self.total_cost_usd is not None:
+            lines.append(f"- **Total Cost:** ${self.total_cost_usd:.4f}")
         if self.config:
             lines.append("\n## Configuration\n")
             for k, v in sorted(self.config.items()):
                 lines.append(f"- **{k}:** `{v}`")
 
+        show_cost = any(t.total_cost_usd is not None for t in self.tasks)
+        cost_hdr = " Cost |" if show_cost else ""
+        cost_align = " :---: |" if show_cost else ""
         lines.extend(
             [
                 "\n## Task Scorecard\n",
-                "| Task ID | Status | Score | Steps | Duration | RL Wait | Tokens (In / Out) | Cache Hit | Trace |",
-                "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+                f"| Task ID | Status | Score | Steps | Duration | RL Wait | Tokens (In / Out) | Cache Hit |{cost_hdr} Trace |",
+                f"| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |{cost_align} :---: |",
             ]
         )
         for t in self.tasks:
@@ -134,14 +142,22 @@ class BenchmarkReport:
             tokens_str = f"{t.prompt_tokens:,} / {t.completion_tokens:,}"
             hit_str = f"{t.cache_hit_rate_pct:.1f}%" if t.prompt_tokens > 0 else "-"
             rl_str = f"{t.rate_limit_wait_s:.1f}s" if t.rate_limit_wait_s > 0 else "-"
+            cost_cell = (
+                f" {f'${t.total_cost_usd:.4f}' if t.total_cost_usd is not None else '-'} |"
+                if show_cost
+                else ""
+            )
             lines.append(
-                f"| `{t.task_id}` | {status_str} | {t.score:.2f} | {t.total_steps} | {t.duration_s:.1f}s | {rl_str} | {tokens_str} | {hit_str} | `{trace_short}` |"
+                f"| `{t.task_id}` | {status_str} | {t.score:.2f} | {t.total_steps} | {t.duration_s:.1f}s | {rl_str} | {tokens_str} | {hit_str} |{cost_cell} `{trace_short}` |"
             )
         lines.append("")
         return "\n".join(lines)
 
     def print_scorecard(self) -> None:
-        width = 118
+        show_cost = (
+            any(t.total_cost_usd is not None for t in self.tasks) or self.total_cost_usd is not None
+        )
+        width = 128 if show_cost else 118
         print("\n" + "=" * width)
         print(f"📊 {self.suite_name.upper()} BENCHMARK SCORECARD".center(width))
         print("=" * width)
@@ -158,9 +174,10 @@ class BenchmarkReport:
             if cfg_parts:
                 print(("Config: " + " | ".join(cfg_parts)).center(width))
                 print("-" * width)
+        cost_hdr = f"{'Cost':<10} " if show_cost else ""
         header = (
             f"{'Task ID':<28} {'Status':<10} {'Score':<6} {'Steps':<6} {'Duration':<9} "
-            f"{'RL Wait':<9} {'Tokens (In / Out)':<20} {'Cache Hit':<10} {'Trace'}"
+            f"{'RL Wait':<9} {'Tokens (In / Out)':<20} {'Cache Hit':<10} {cost_hdr}{'Trace'}"
         )
         print(header)
         print("-" * width)
@@ -170,9 +187,14 @@ class BenchmarkReport:
             tokens_str = f"{t.prompt_tokens:,} / {t.completion_tokens:,}"
             hit_str = f"{t.cache_hit_rate_pct:.1f}%" if t.prompt_tokens > 0 else "-"
             rl_wait_str = f"{t.rate_limit_wait_s:.1f}s" if t.rate_limit_wait_s > 0 else "-"
+            cost_col = (
+                f"{f'${t.total_cost_usd:.4f}' if t.total_cost_usd is not None else '-':<10} "
+                if show_cost
+                else ""
+            )
             line = (
                 f"{t.task_id:<28} {status_str:<10} {t.score:<6.2f} {t.total_steps:<6} {t.duration_s:<8.1f}s "
-                f"{rl_wait_str:<9} {tokens_str:<20} {hit_str:<10} {trace_short}"
+                f"{rl_wait_str:<9} {tokens_str:<20} {hit_str:<10} {cost_col}{trace_short}"
             )
             print(line)
         print("-" * width)
@@ -182,12 +204,18 @@ class BenchmarkReport:
         )
         if self.total_rate_limit_wait_s > 0:
             summary += f" (Throttled: {self.total_rate_limit_wait_s:.1f}s)"
+        if self.total_cost_usd is not None and (
+            self.total_prompt_tokens == 0 and self.total_completion_tokens == 0
+        ):
+            summary += f" | Cost: ${self.total_cost_usd:.4f}"
         print(summary.center(width))
         if self.total_prompt_tokens > 0 or self.total_completion_tokens > 0:
             token_summary = (
                 f"Tokens: {self.total_prompt_tokens:,} in ({self.total_cached_tokens:,} cached - "
                 f"{self.cache_hit_rate_pct:.1f}% hit rate) | {self.total_completion_tokens:,} out"
             )
+            if self.total_cost_usd is not None:
+                token_summary += f" | Cost: ${self.total_cost_usd:.4f}"
             print(token_summary.center(width))
         print("=" * width + "\n")
 
@@ -210,6 +238,7 @@ def _build_report(
     total_cached = sum(t.cached_tokens for t in task_reports)
     overall_hit_rate = round(total_cached / total_prompt * 100.0, 1) if total_prompt > 0 else 0.0
     total_rl_wait = round(sum(t.rate_limit_wait_s for t in task_reports), 2)
+    total_cost_usd = sum_reported_costs(t.total_cost_usd for t in task_reports)
 
     return BenchmarkReport(
         suite_name=suite_name,
@@ -224,6 +253,7 @@ def _build_report(
         total_cached_tokens=total_cached,
         cache_hit_rate_pct=overall_hit_rate,
         total_rate_limit_wait_s=total_rl_wait,
+        total_cost_usd=total_cost_usd,
         config=dict(config or {}),
     )
 
@@ -332,6 +362,7 @@ def run_benchmark_suite(
                             cached_tokens=int(t_dict.get("cached_tokens", 0)),
                             cache_hit_rate_pct=float(t_dict.get("cache_hit_rate_pct", 0.0)),
                             rate_limit_wait_s=float(t_dict.get("rate_limit_wait_s", 0.0)),
+                            total_cost_usd=extract_reported_cost(t_dict),
                         )
                 if verbose and retained_tasks_map:
                     print(
@@ -412,6 +443,7 @@ def run_benchmark_suite(
                 cached_tokens=run_result.cached_tokens,
                 cache_hit_rate_pct=run_result.cache_hit_rate_pct,
                 rate_limit_wait_s=run_result.rate_limit_wait_s,
+                total_cost_usd=coerce_reported_cost(getattr(run_result, "total_cost_usd", None)),
             )
         )
 

@@ -60,7 +60,7 @@ Benchmark runs automatically upsert run-level summaries (`~/.microharness/experi
 
 - `harness_version`, `git_commit`, dirty state
 - Active `preset`, `subagents`, model configuration
-- Pass/fail scores, durations, and token/cache telemetry
+- Pass/fail scores, durations, token/cache telemetry, and provider-reported USD cost (`total_cost_usd`, including backfill recovery from saved `trace.json` telemetry)
 
 ```bash
 # Inspect recent benchmark runs

@@ -555,9 +555,6 @@ class TestMiniSWEBenchmarks(unittest.TestCase):
 
     def test_benchmark_report_token_aggregation_and_scorecard(self):
         """Invariant: BenchmarkReport computes aggregate token usage, cache hit rate, and displays them in scorecard."""
-        import io
-        import sys
-
         from benchmarks.runner import TaskReport, _build_report
 
         t1 = TaskReport(
@@ -606,13 +603,12 @@ class TestMiniSWEBenchmarks(unittest.TestCase):
         self.assertEqual(report.total_rate_limit_wait_s, 12.5)
 
         # Verify print_scorecard output contains the tokens data, hit rate, and rate-limit wait
+        import io
+        from contextlib import redirect_stdout
+
         captured = io.StringIO()
-        orig = sys.stdout
-        try:
-            sys.stdout = captured
+        with redirect_stdout(captured):
             report.print_scorecard()
-        finally:
-            sys.stdout = orig
 
         scorecard = captured.getvalue()
         self.assertIn("MINI-SWE BENCHMARK SCORECARD", scorecard)
@@ -996,6 +992,111 @@ class TestMiniSWEBenchmarks(unittest.TestCase):
             [t.id for t, _ in excluded],
             ["mini_swe_circular_serializer", "mini_swe_auth_middleware", "mini_swe_lru_ttl_cache"],
         )
+
+    def test_benchmark_report_propagates_and_renders_total_cost_usd(self):
+        """Invariant: BenchmarkReport aggregates RunResult total_cost_usd and renders Cost in scorecard, markdown, and JSON."""
+        task1, eval1 = create_rate_limiter_task()
+        task2, eval2 = create_circular_serializer_task()
+
+        mock_harness = MagicMock()
+        mock_harness.run.side_effect = [
+            RunResult(
+                task_id=task1.id,
+                passed=True,
+                score=1.0,
+                total_steps=3,
+                duration_s=4.0,
+                finish_reason="completed",
+                trace_path="t1/trace.json",
+                workspace_path="/ws1",
+                prompt_tokens=1000,
+                completion_tokens=100,
+                cached_tokens=800,
+                cache_hit_rate_pct=80.0,
+                total_cost_usd=0.0285,
+            ),
+            RunResult(
+                task_id=task2.id,
+                passed=False,
+                score=0.5,
+                total_steps=5,
+                duration_s=8.0,
+                finish_reason="rate_limited",
+                trace_path="t2/trace.json",
+                workspace_path="/ws2",
+                prompt_tokens=500,
+                completion_tokens=50,
+                cached_tokens=0,
+                cache_hit_rate_pct=0.0,
+                total_cost_usd=None,
+            ),
+        ]
+
+        report = run_benchmark_suite(
+            harness_factory=MagicMock(return_value=mock_harness),
+            tasks=[(task1, eval1), (task2, eval2)],
+            suite_name="Mini-SWE",
+            output_dir=self.tmp_dir,
+            verbose=False,
+        )
+
+        self.assertEqual(report.total_cost_usd, 0.0285)
+        self.assertEqual(report.tasks[0].total_cost_usd, 0.0285)
+        self.assertIsNone(report.tasks[1].total_cost_usd)
+
+        saved = json.loads(
+            (Path(self.tmp_dir) / "mini_swe_report.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(saved["total_cost_usd"], 0.0285)
+        self.assertEqual(saved["tasks"][0]["total_cost_usd"], 0.0285)
+        self.assertIsNone(saved["tasks"][1]["total_cost_usd"])
+
+        md = report.to_markdown()
+        self.assertIn("- **Total Cost:** $0.0285", md)
+        self.assertIn(
+            f"| `{task1.id}` | PASSED ✅ | 1.00 | 3 | 4.0s | - | 1,000 / 100 | 80.0% | $0.0285 | `trace.json` |",
+            md,
+        )
+        self.assertIn(
+            f"| `{task2.id}` | FAILED ❌ | 0.50 | 5 | 8.0s | - | 500 / 50 | 0.0% | - | `trace.json` |",
+            md,
+        )
+
+        import io
+        from contextlib import redirect_stdout
+
+        captured = io.StringIO()
+        with redirect_stdout(captured):
+            report.print_scorecard()
+        scorecard = captured.getvalue()
+        self.assertIn("Cost", scorecard)
+        self.assertIn("$0.0285", scorecard)
+        self.assertIn("Cost: $0.0285", scorecard)
+
+        # Resume preserves reported task cost without recomputing from scratch.
+        mock_harness2 = MagicMock()
+        mock_harness2.run.return_value = RunResult(
+            task_id=task2.id,
+            passed=True,
+            score=1.0,
+            total_steps=4,
+            duration_s=5.0,
+            finish_reason="completed",
+            trace_path="t2/trace.json",
+            workspace_path="/ws2",
+            total_cost_usd=0.0115,
+        )
+        resumed = run_benchmark_suite(
+            harness_factory=MagicMock(return_value=mock_harness2),
+            tasks=[(task1, eval1), (task2, eval2)],
+            suite_name="Mini-SWE",
+            output_dir=self.tmp_dir,
+            verbose=False,
+            resume=True,
+        )
+        self.assertEqual(resumed.tasks[0].total_cost_usd, 0.0285)
+        self.assertEqual(resumed.tasks[1].total_cost_usd, 0.0115)
+        self.assertEqual(resumed.total_cost_usd, 0.04)
 
 
 if __name__ == "__main__":

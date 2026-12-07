@@ -650,6 +650,183 @@ class TestExperimentTracking(unittest.TestCase):
             update_markdown_results_block(bad_doc, expected)
         self.assertEqual(format_experiments_markdown([]), "_No matching experiment runs found._")
 
+    def test_total_cost_usd_csv_backfill_from_trace_list_and_export(self):
+        """Invariant: total_cost_usd persists to CSV, backfills from trace telemetry, and appears in list/export only when present."""
+        global_dir = self.tmp_dir / "global"
+        runs_dir = self.tmp_dir / "runs"
+        exp_dir = runs_dir / "cost-exp"
+        t1_dir = exp_dir / "t1_run"
+        t2_dir = exp_dir / "t2_run"
+        t1_dir.mkdir(parents=True)
+        t2_dir.mkdir(parents=True)
+
+        # Trace 1 carries gateway total_cost_usd; Trace 2 omits it; report JSON predates top-level cost.
+        (t1_dir / "trace.json").write_text(
+            json.dumps(
+                {
+                    "started_at": "2026-12-06T20:23:07Z",
+                    "telemetry": {"total_prompt_tokens": 1000, "total_cost_usd": 0.028466},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (t2_dir / "trace.json").write_text(
+            json.dumps(
+                {
+                    "started_at": "2026-12-06T20:30:00Z",
+                    "telemetry": {"total_prompt_tokens": 500},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (exp_dir / "deepswe_mini_report.json").write_text(
+            json.dumps(
+                {
+                    "suite_name": "DeepSWE-mini",
+                    "total_tasks": 2,
+                    "passed_tasks": 1,
+                    "pass_rate": 50.0,
+                    "mean_score": 0.95,
+                    "total_duration_s": 300.0,
+                    "total_prompt_tokens": 1500,
+                    "total_completion_tokens": 200,
+                    "total_cached_tokens": 1200,
+                    "cache_hit_rate_pct": 80.0,
+                    "config": {
+                        "timestamp_utc": "2026-12-06T20:23:07Z",
+                        "harness_version": "0.5.0",
+                        "model": "alibaba/qwen4-35b-a3b",
+                        "reasoning_effort": "high",
+                        "preset": "hy4-skilled",
+                    },
+                    "tasks": [
+                        {
+                            "task_id": "t1",
+                            "passed": True,
+                            "score": 1.0,
+                            "total_steps": 40,
+                            "duration_s": 100.0,
+                            "finish_reason": "completed",
+                            "trace_path": str(t1_dir / "trace.json"),
+                            "workspace_path": "",
+                        },
+                        {
+                            "task_id": "t2",
+                            "passed": False,
+                            "score": 0.9,
+                            "total_steps": 20,
+                            "duration_s": 200.0,
+                            "finish_reason": "completed",
+                            "trace_path": str(t2_dir / "trace.json"),
+                            "workspace_path": "",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Standalone trace with telemetry total_cost_usd and second run without cost.
+        standalone_dir = runs_dir / "standalone_20261206_210000_ab12cd"
+        standalone_dir.mkdir(parents=True)
+        (standalone_dir / "trace.json").write_text(
+            json.dumps(
+                {
+                    "task": {"id": "bandit-structured-nosec-directives"},
+                    "finish_reason": "completed",
+                    "total_steps": 10,
+                    "eval_result": {"passed": True, "score": 1.0},
+                    "telemetry": {
+                        "total_prompt_tokens": 800,
+                        "total_completion_tokens": 50,
+                        "total_cached_tokens": 600,
+                        "total_cost_usd": 0.011534,
+                    },
+                    "steps": [{"duration_s": 12.0}],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        nocost_dir = runs_dir / "nocost-exp"
+        nocost_dir.mkdir(parents=True)
+        (nocost_dir / "deepswe_mini_report.json").write_text(
+            json.dumps(
+                {
+                    "suite_name": "DeepSWE-mini",
+                    "total_tasks": 1,
+                    "passed_tasks": 0,
+                    "pass_rate": 0.0,
+                    "mean_score": 0.5,
+                    "total_duration_s": 40.0,
+                    "total_prompt_tokens": 500,
+                    "total_completion_tokens": 25,
+                    "total_cached_tokens": 400,
+                    "cache_hit_rate_pct": 80.0,
+                    "config": {
+                        "timestamp_utc": "2026-12-05T10:00:00Z",
+                        "harness_version": "0.4.1",
+                        "model": "alibaba/qwen4-35b-a3b",
+                    },
+                    "tasks": [
+                        {
+                            "task_id": "t1",
+                            "passed": False,
+                            "score": 0.5,
+                            "total_steps": 15,
+                            "duration_s": 40.0,
+                            "finish_reason": "completed",
+                            "trace_path": "",
+                            "workspace_path": "",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        tracker = CsvExperimentTracker(global_dir)
+        imported = backfill_runs(runs_dir, tracker)
+        self.assertEqual(imported, 3)
+
+        runs = {r["run_name"]: r for r in load_experiment_runs(tracker.runs_csv_path)}
+        self.assertEqual(runs["cost-exp"]["total_cost_usd"], "0.028466")
+        self.assertEqual(runs["standalone_20261206_210000_ab12cd"]["total_cost_usd"], "0.011534")
+        # Unreported historical run must remain blank rather than synthetic 0.0.
+        self.assertEqual(runs["nocost-exp"]["total_cost_usd"], "")
+
+        tasks = {
+            (r["run_name"], r["task_id"]): r for r in load_experiment_tasks(tracker.tasks_csv_path)
+        }
+        self.assertEqual(tasks[("cost-exp", "t1")]["total_cost_usd"], "0.028466")
+        self.assertEqual(tasks[("cost-exp", "t2")]["total_cost_usd"], "")
+        self.assertEqual(tasks[("nocost-exp", "t1")]["total_cost_usd"], "")
+
+        selected = select_experiment_runs(
+            tracker.runs_csv_path,
+            suite="DeepSWE-mini",
+            run_names=["cost-exp", "nocost-exp"],
+        )
+        exported_md = format_experiments_markdown(selected, include_tasks=False)
+        self.assertEqual(
+            exported_md,
+            "\n".join(
+                [
+                    "| Run | Version | Model | Preset | Pass Rate | Mean Score | Steps | Duration | Cache Hit | Cost |",
+                    "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+                    "| `cost-exp` | `0.5.0` | `alibaba/qwen4-35b-a3b` (`high`) | `hy4-skilled` | **1/2 (50.00%)** | `0.9500` | `60` | 300.0s | `80.0%` | `$0.0285` |",
+                    "| `nocost-exp` | `0.4.1` | `alibaba/qwen4-35b-a3b` | — | **0/1 (0.00%)** | `0.5000` | `15` | 40.0s | `80.0%` | — |",
+                ]
+            ),
+        )
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            main.main(["experiments", "list", "--global-dir", str(global_dir), "--limit", "5"])
+        list_out = buf.getvalue()
+        self.assertIn("Cost", list_out)
+        self.assertIn("$0.0285", list_out)
+
 
 if __name__ == "__main__":
     unittest.main()

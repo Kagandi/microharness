@@ -73,6 +73,7 @@ from core.providers import (
     resolve_model_context_tokens,
 )
 from core.types import ContentPart, RunResult, Task, ToolCall, load_image_file
+from core.usage import coerce_reported_cost, extract_reported_cost
 
 
 def load_dotenv(path: str = ".env") -> None:
@@ -679,6 +680,9 @@ def _print_run_summary(result: RunResult) -> None:
             else ""
         )
         print(f"Tokens: {result.prompt_tokens:,} in{cached_info}, {result.completion_tokens:,} out")
+    cost_usd = coerce_reported_cost(getattr(result, "total_cost_usd", None))
+    if cost_usd is not None:
+        print(f"Cost: ${cost_usd:.4f}")
     print(f"Workspace: {result.workspace_path}")
     print(f"Trace: {Path(result.trace_path).parent / 'trace.md'}")
     if result.patch_path:
@@ -1573,11 +1577,13 @@ def _print_experiments_table(rows: list[dict[str, str]], csv_path: Path) -> None
         print(f"No experiments recorded yet in {csv_path}.")
         return
     show_preset = any(bool(r.get("preset")) for r in rows)
+    show_cost = any(extract_reported_cost(r) is not None for r in rows)
     print(f"\nExperiments ({csv_path}):\n")
     preset_hdr = f"{'Preset':<18} " if show_preset else ""
+    cost_hdr = f"{'Cost':<9} " if show_cost else ""
     header = (
         f"{'Date (UTC)':<20} {'Run Name':<28} {'Suite':<13} {preset_hdr}{'Ver':<7} "
-        f"{'Model':<26} {'Pass':<7} {'Score':<6} {'Steps':<6} {'Time'}"
+        f"{'Model':<26} {'Pass':<7} {'Score':<6} {'Steps':<6} {cost_hdr}{'Time'}"
     )
     print(header)
     print("-" * len(header))
@@ -1591,10 +1597,12 @@ def _print_experiments_table(rows: list[dict[str, str]], csv_path: Path) -> None
         passed = f"{r.get('passed_tasks', '0')}/{r.get('total_tasks', '0')}"
         score = r.get("mean_score", "")[:6]
         steps = r.get("total_steps", "")[:5]
+        cost_val = extract_reported_cost(r)
+        cost_col = f"{f'${cost_val:.4f}' if cost_val is not None else '-':<9} " if show_cost else ""
         dur = f"{float(r['duration_s']):.1f}s" if r.get("duration_s") else "-"
         print(
             f"{ts:<20} {name:<28} {suite:<13} {preset_col}{ver:<7} "
-            f"{model:<26} {passed:<7} {score:<6} {steps:<6} {dur}"
+            f"{model:<26} {passed:<7} {score:<6} {steps:<6} {cost_col}{dur}"
         )
     print()
 

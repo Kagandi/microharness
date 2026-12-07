@@ -147,7 +147,12 @@ from core.types import (
     Task,
     build_multimodal_content,
 )
-from core.usage import sum_usage, summarize_run_usage
+from core.usage import (
+    extract_reported_cost,
+    sum_usage,
+    summarize_run_cost,
+    summarize_run_usage,
+)
 
 __all__ = [
     "AgentPreset",
@@ -1756,6 +1761,7 @@ class Harness:
         """One-shot batch execution mode (e.g. for benchmarks or tests)."""
         run_start = time.time()
         start_rl_wait = self._rate_limit_wait()
+        start_cost = extract_reported_cost(self.get_cache_stats())
         system_prompt = task.system_prompt or self._default_system_prompt()
         require_finish = bool(self.require_finish_tool or task.require_finish_tool)
 
@@ -1829,18 +1835,36 @@ class Harness:
             c_stats = self.get_cache_stats()
             if not isinstance(c_stats, dict):
                 c_stats = {"cache_ttl": self.cache_ttl}
+            subagent_tool = tool_registry.get("subagent")
+            subagent_cost = (
+                float(getattr(subagent_tool, "total_cost_usd", 0.0) or 0.0)
+                if isinstance(subagent_tool, SubagentTool)
+                and getattr(subagent_tool, "has_reported_cost", False)
+                else None
+            )
+            task_cost_usd = summarize_run_cost(
+                (step.usage for step in tracer.steps),
+                c_stats,
+                start_cost_usd=start_cost,
+                subagent_cost_usd=subagent_cost,
+            )
+            trace_telemetry = dict(c_stats)
+            if task_cost_usd is not None:
+                trace_telemetry["total_cost_usd"] = task_cost_usd
+            elif start_cost is not None:
+                trace_telemetry.pop("total_cost_usd", None)
+
             json_trace_path, md_trace_path = tracer.finalize(
                 finish_reason=finish_reason,
                 eval_result=eval_result,
                 patch_diff=patch_diff,
-                telemetry=c_stats,
+                telemetry=trace_telemetry,
             )
 
             passed = eval_result.passed if eval_result else (finish_reason == "completed")
             score = eval_result.score if eval_result else (1.0 if passed else 0.0)
 
             usage = summarize_run_usage((step.usage for step in tracer.steps), c_stats)
-            subagent_tool = tool_registry.get("subagent")
             if isinstance(subagent_tool, SubagentTool):
                 sub_usage = subagent_tool.total_usage
                 if sub_usage.prompt_tokens > 0 or sub_usage.completion_tokens > 0:
@@ -1867,6 +1891,7 @@ class Harness:
                 cached_tokens=usage.cached_tokens,
                 cache_hit_rate_pct=usage.cache_hit_rate_pct,
                 rate_limit_wait_s=task_rl_wait,
+                total_cost_usd=task_cost_usd,
             )
         finally:
             if isinstance(self.model, DeadlineAwareModel):

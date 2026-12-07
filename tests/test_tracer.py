@@ -215,7 +215,30 @@ class TestTracer(unittest.TestCase):
 
         md_text = md_path.read_text(encoding="utf-8")
         self.assertIn("- **Tokens**: 1,200 in (600 cached - 50.0% hit rate), 80 out", md_text)
+        self.assertNotIn("- **Cost**:", md_text)
         self.assertIn("### Step 1 (1.25s · 1,200 in [600 cached - 50.0%], 80 out)", md_text)
+
+        # Positive case: cost telemetry included when total_cost_usd is reported
+        tracer_with_cost = Tracer(
+            task=Task(id="cost_task", instruction="Test cost"),
+            output_dir=temp_dir / "cost_run",
+            verbose=False,
+        )
+        tracer_with_cost.record_step(step)
+        cost_json_path, cost_md_path = tracer_with_cost.finalize(
+            finish_reason="completed",
+            telemetry={
+                "total_prompt_tokens": 1200,
+                "total_completion_tokens": 80,
+                "total_cached_tokens": 600,
+                "total_cost_usd": 0.0345,
+            },
+        )
+        self.assertEqual(
+            json.loads(cost_json_path.read_text(encoding="utf-8"))["telemetry"]["total_cost_usd"],
+            0.0345,
+        )
+        self.assertIn("- **Cost**: $0.0345", cost_md_path.read_text(encoding="utf-8"))
 
     def test_tracer_derives_cache_hit_rate_when_omitted_and_rejects_empty_usage(self):
         """Tracer computes cache hit % from token counts when plugin/model omits cache_hit_rate_pct."""

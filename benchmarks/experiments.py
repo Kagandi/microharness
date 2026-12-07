@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from core.defaults import load_defaults
 from core.presets import AgentPreset, discover_preset_subagents, resolve_preset
 from core.subagents import BUILTIN_SUBAGENTS, Subagent, discover_subagents
+from core.usage import extract_reported_cost, sum_reported_costs
 
 if TYPE_CHECKING:
     from benchmarks.runner import BenchmarkReport, TaskReport
@@ -63,6 +64,7 @@ RUN_COLUMNS: tuple[str, ...] = (
     "completion_tokens",
     "cache_hit_rate_pct",
     "rate_limit_wait_s",
+    "total_cost_usd",
     "report_path",
 )
 
@@ -87,6 +89,7 @@ TASK_COLUMNS: tuple[str, ...] = (
     "completion_tokens",
     "cache_hit_rate_pct",
     "rate_limit_wait_s",
+    "total_cost_usd",
     "trace_path",
     "patch_path",
 )
@@ -383,6 +386,9 @@ class CsvExperimentTracker:
             "completion_tokens": str(report.total_completion_tokens),
             "cache_hit_rate_pct": f"{report.cache_hit_rate_pct:.1f}",
             "rate_limit_wait_s": f"{report.total_rate_limit_wait_s:.2f}",
+            "total_cost_usd": (
+                f"{report.total_cost_usd:.6f}" if report.total_cost_usd is not None else ""
+            ),
             "report_path": report_path,
         }
 
@@ -410,6 +416,9 @@ class CsvExperimentTracker:
                     "completion_tokens": str(t.completion_tokens),
                     "cache_hit_rate_pct": f"{t.cache_hit_rate_pct:.1f}",
                     "rate_limit_wait_s": f"{t.rate_limit_wait_s:.2f}",
+                    "total_cost_usd": (
+                        f"{t.total_cost_usd:.6f}" if t.total_cost_usd is not None else ""
+                    ),
                     "trace_path": t.trace_path,
                     "patch_path": t.patch_path or "",
                 }
@@ -469,6 +478,23 @@ def _discover_report_files(runs_dir: Path) -> list[Path]:
     return valid
 
 
+def _extract_cost_from_trace_file(trace_path_raw: Any) -> float | None:
+    """Reads optional ``telemetry.total_cost_usd`` from a saved ``trace.json`` file."""
+    if not trace_path_raw:
+        return None
+    tp = Path(str(trace_path_raw))
+    if not tp.is_file():
+        return None
+    try:
+        tr = json.loads(tp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(tr, dict):
+        return None
+    telemetry = tr.get("telemetry")
+    return extract_reported_cost(telemetry if isinstance(telemetry, dict) else None)
+
+
 def _report_from_dict(data: dict[str, Any]) -> BenchmarkReport:
     """Constructs a ``BenchmarkReport`` from a parsed ``*_report.json`` payload."""
     from benchmarks.runner import BenchmarkReport, TaskReport
@@ -477,6 +503,9 @@ def _report_from_dict(data: dict[str, Any]) -> BenchmarkReport:
     for t in data.get("tasks") or []:
         if not isinstance(t, dict) or not str(t.get("task_id", "")).strip():
             continue
+        task_cost = extract_reported_cost(t)
+        if task_cost is None:
+            task_cost = _extract_cost_from_trace_file(t.get("trace_path"))
         task_reports.append(
             TaskReport(
                 task_id=str(t["task_id"]),
@@ -494,8 +523,13 @@ def _report_from_dict(data: dict[str, Any]) -> BenchmarkReport:
                 cached_tokens=int(t.get("cached_tokens", 0)),
                 cache_hit_rate_pct=float(t.get("cache_hit_rate_pct", 0.0)),
                 rate_limit_wait_s=float(t.get("rate_limit_wait_s", 0.0)),
+                total_cost_usd=task_cost,
             )
         )
+
+    total_cost_usd = extract_reported_cost(data)
+    if total_cost_usd is None:
+        total_cost_usd = sum_reported_costs(t.total_cost_usd for t in task_reports)
 
     return BenchmarkReport(
         suite_name=str(data.get("suite_name", "Unknown")),
@@ -510,6 +544,7 @@ def _report_from_dict(data: dict[str, Any]) -> BenchmarkReport:
         total_cached_tokens=int(data.get("total_cached_tokens", 0)),
         cache_hit_rate_pct=float(data.get("cache_hit_rate_pct", 0.0)),
         total_rate_limit_wait_s=float(data.get("total_rate_limit_wait_s", 0.0)),
+        total_cost_usd=total_cost_usd,
         config=dict(data.get("config") or {}),
     )
 
@@ -591,6 +626,7 @@ def _report_from_standalone_trace(trace_file: Path, tr: dict[str, Any]) -> Bench
         else (round(cached_tokens / prompt_tokens * 100.0, 1) if prompt_tokens > 0 else 0.0)
     )
     rl_wait = float(telemetry.get("total_rate_limit_wait_s", 0.0) or 0.0)
+    cost_usd = extract_reported_cost(telemetry)
 
     duration_s = _infer_duration_from_trace(tr)
     steps = tr.get("total_steps")
@@ -626,6 +662,7 @@ def _report_from_standalone_trace(trace_file: Path, tr: dict[str, Any]) -> Bench
         cached_tokens=cached_tokens,
         cache_hit_rate_pct=hit_rate,
         rate_limit_wait_s=rl_wait,
+        total_cost_usd=cost_usd,
     )
     return BenchmarkReport(
         suite_name=suite_name,
@@ -640,6 +677,7 @@ def _report_from_standalone_trace(trace_file: Path, tr: dict[str, Any]) -> Bench
         total_cached_tokens=cached_tokens,
         cache_hit_rate_pct=hit_rate,
         total_rate_limit_wait_s=rl_wait,
+        total_cost_usd=cost_usd,
         config=cfg,
     )
 
@@ -805,9 +843,12 @@ def format_experiments_markdown(
     if not runs:
         return "_No matching experiment runs found._"
 
+    show_cost = any(extract_reported_cost(r) is not None for r in runs)
+    cost_hdr = " Cost |" if show_cost else ""
+    cost_align = " :--- |" if show_cost else ""
     lines = [
-        "| Run | Version | Model | Preset | Pass Rate | Mean Score | Steps | Duration | Cache Hit |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        f"| Run | Version | Model | Preset | Pass Rate | Mean Score | Steps | Duration | Cache Hit |{cost_hdr}",
+        f"| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |{cost_align}",
     ]
     for r in runs:
         run_label = f"`{r.get('run_name') or r.get('run_id', '')}`"
@@ -824,8 +865,12 @@ def format_experiments_markdown(
         steps = f"`{r['total_steps']}`" if r.get("total_steps") else "—"
         duration = _format_duration_compact(r.get("duration_s", ""))
         cache = f"`{r['cache_hit_rate_pct']}%`" if r.get("cache_hit_rate_pct") else "—"
+        cost_val = extract_reported_cost(r)
+        cost_cell = (
+            f" {f'`${cost_val:.4f}`' if cost_val is not None else '—'} |" if show_cost else ""
+        )
         lines.append(
-            f"| {run_label} | {ver} | {model} | {preset} | {pass_cell} | {score} | {steps} | {duration} | {cache} |"
+            f"| {run_label} | {ver} | {model} | {preset} | {pass_cell} | {score} | {steps} | {duration} | {cache} |{cost_cell}"
         )
 
     run_ids = [r.get("run_id", "") for r in runs]
