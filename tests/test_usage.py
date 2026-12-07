@@ -3,9 +3,13 @@ import unittest
 from core.usage import (
     TokenUsage,
     UsageTelemetry,
+    coerce_reported_cost,
+    extract_reported_cost,
     extract_usage_cost,
     normalize_usage,
+    sum_reported_costs,
     sum_usage,
+    summarize_run_cost,
     summarize_run_usage,
 )
 
@@ -194,6 +198,49 @@ class TestUsageTelemetry(unittest.TestCase):
         model.reset()
         self.assertNotIn("total_cost_usd", model.get_cache_stats())
         self.assertEqual(model.total_cost_usd, 0.0)
+
+    def test_cost_extraction_and_run_cost_summarization(self):
+        """Invariant: cost helpers compute per-run deltas, fallbacks, and reject malformed inputs."""
+        self.assertEqual(coerce_reported_cost("0.125"), 0.125)
+        self.assertEqual(coerce_reported_cost(0), 0.0)
+        self.assertIsNone(coerce_reported_cost(True))
+        self.assertIsNone(coerce_reported_cost(-0.5))
+        self.assertIsNone(coerce_reported_cost(float("nan")))
+        self.assertIsNone(coerce_reported_cost(object()))
+
+        self.assertEqual(extract_reported_cost({"total_cost_usd": 0.042}), 0.042)
+        self.assertIsNone(extract_reported_cost({"total_cost_usd": "invalid"}))
+        self.assertIsNone(extract_reported_cost({}))
+
+        # Shared model delta accounting isolates current run spend.
+        self.assertEqual(
+            summarize_run_cost(
+                [],
+                {"total_cost_usd": 0.12},
+                start_cost_usd=0.05,
+            ),
+            0.07,
+        )
+        # Unchanged cumulative model cost means no new cost reported for this task.
+        self.assertIsNone(
+            summarize_run_cost(
+                [],
+                {"total_cost_usd": 0.05},
+                start_cost_usd=0.05,
+            )
+        )
+        # Falls back to per-step + subagent costs when cache telemetry omits total_cost_usd.
+        self.assertEqual(
+            summarize_run_cost(
+                [{"cost": 0.01}, {"cost": "invalid"}, {"cost": 0.005}],
+                {"cache_ttl": "5m"},
+                subagent_cost_usd=0.02,
+            ),
+            0.035,
+        )
+        self.assertIsNone(summarize_run_cost([], {"cache_ttl": "5m"}))
+        self.assertEqual(sum_reported_costs([None, 0.015, 0.025]), 0.04)
+        self.assertIsNone(sum_reported_costs([None, None]))
 
 
 if __name__ == "__main__":

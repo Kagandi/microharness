@@ -128,6 +128,26 @@ def sum_usage(payloads: Iterable[dict[str, Any] | None]) -> TokenUsage:
     return total
 
 
+def coerce_reported_cost(raw: Any) -> float | None:
+    """Validates a single non-negative finite USD cost scalar."""
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if math.isfinite(val) and val >= 0.0:
+        return val
+    return None
+
+
+def extract_reported_cost(telemetry: Mapping[str, Any] | None) -> float | None:
+    """Extracts a validated ``total_cost_usd`` float from cache or trace telemetry."""
+    if not isinstance(telemetry, Mapping) or "total_cost_usd" not in telemetry:
+        return None
+    return coerce_reported_cost(telemetry.get("total_cost_usd"))
+
+
 def summarize_run_usage(
     step_usages: Iterable[dict[str, Any] | None],
     cache_stats: dict[str, Any] | None = None,
@@ -142,6 +162,45 @@ def summarize_run_usage(
     if from_steps.prompt_tokens > 0:
         return from_steps
     return normalize_usage(cache_stats)
+
+
+def summarize_run_cost(
+    step_usages: Iterable[dict[str, Any] | None],
+    cache_stats: Mapping[str, Any] | None = None,
+    *,
+    start_cost_usd: float | None = None,
+    subagent_cost_usd: float | None = None,
+) -> float | None:
+    """Derives net run-level USD cost from model cache telemetry, steps, and subagents."""
+    end_cost = extract_reported_cost(cache_stats)
+    if end_cost is not None:
+        if start_cost_usd is None:
+            return round(end_cost, 10)
+        if end_cost > start_cost_usd:
+            return round(end_cost - start_cost_usd, 10)
+        return None
+
+    step_costs = [c for payload in step_usages if (c := extract_usage_cost(payload)) is not None]
+    valid_subagent_cost = (
+        float(subagent_cost_usd)
+        if subagent_cost_usd is not None
+        and not isinstance(subagent_cost_usd, bool)
+        and math.isfinite(subagent_cost_usd)
+        and subagent_cost_usd >= 0.0
+        else None
+    )
+    if not step_costs and valid_subagent_cost is None:
+        return None
+    total = sum(step_costs) + (valid_subagent_cost or 0.0)
+    return round(total, 10)
+
+
+def sum_reported_costs(costs: Iterable[float | None]) -> float | None:
+    """Sums optional USD cost values, returning ``None`` when none were reported."""
+    reported = [float(c) for c in costs if c is not None]
+    if not reported:
+        return None
+    return round(sum(reported), 10)
 
 
 class UsageTelemetry:

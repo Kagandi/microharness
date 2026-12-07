@@ -17,7 +17,7 @@ from core.types import (
     sanitize_message_for_trace,
     utc_timestamp,
 )
-from core.usage import TokenUsage, normalize_usage, summarize_run_usage
+from core.usage import TokenUsage, extract_reported_cost, normalize_usage, summarize_run_usage
 
 __all__ = [
     "ActionFormatter",
@@ -605,6 +605,9 @@ class Tracer:
             )
             cached_tag = f" ({cached:,} cached - {rate:.1f}% hit rate)" if cached else ""
             lines.append(f"- **Tokens**: {prompt:,} in{cached_tag}, {completion:,} out")
+        cost = extract_reported_cost(self.telemetry)
+        if cost is not None:
+            lines.append(f"- **Cost**: ${cost:.4f}")
 
         if self.eval_result:
             verdict = "PASSED" if self.eval_result.passed else "FAILED"

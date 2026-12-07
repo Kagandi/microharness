@@ -1661,6 +1661,46 @@ class TestHarnessIntegration(unittest.TestCase):
         self.assertEqual(result2.cached_tokens, 150)
         self.assertEqual(result2.cache_hit_rate_pct, 50.0)
 
+    def test_harness_total_cost_usd_isolates_per_task_deltas_on_shared_model(self):
+        """Invariant: Harness captures per-task USD spend in RunResult and trace without cross-task leakage."""
+        mock_model = MockModel([("Task 1 done", [])])
+        orig_generate = mock_model.generate
+
+        def gen_cost_task1(messages, tools):
+            mock_model._update_usage({"prompt_tokens": 100, "completion_tokens": 10, "cost": 0.015})
+            return orig_generate(messages, tools)
+
+        mock_model.generate = gen_cost_task1
+        harness = Harness(model=mock_model, runs_dir=self.runs_dir, verbose=False)
+
+        result1 = harness.run(Task(id="cost_1", instruction="Task 1"))
+        self.assertEqual(result1.total_cost_usd, 0.015)
+        trace1 = json.loads(Path(result1.trace_path).read_text(encoding="utf-8"))
+        self.assertEqual(trace1["telemetry"]["total_cost_usd"], 0.015)
+
+        mock_model._script = [("Task 2 done", [])]
+        mock_model._step_idx = 0
+
+        def gen_cost_task2(messages, tools):
+            mock_model._update_usage({"prompt_tokens": 200, "completion_tokens": 20, "cost": 0.025})
+            return orig_generate(messages, tools)
+
+        mock_model.generate = gen_cost_task2
+        result2 = harness.run(Task(id="cost_2", instruction="Task 2"))
+        self.assertEqual(result2.total_cost_usd, 0.025)
+        trace2 = json.loads(Path(result2.trace_path).read_text(encoding="utf-8"))
+        self.assertEqual(trace2["telemetry"]["total_cost_usd"], 0.025)
+        self.assertEqual(mock_model.total_cost_usd, 0.04)
+
+        # Negative case: next task on the same shared model without new cost reports None, not stale cumulative spend.
+        mock_model._script = [("Task 3 done", [])]
+        mock_model._step_idx = 0
+        mock_model.generate = orig_generate
+        result3 = harness.run(Task(id="cost_3", instruction="Task 3"))
+        self.assertIsNone(result3.total_cost_usd)
+        trace3 = json.loads(Path(result3.trace_path).read_text(encoding="utf-8"))
+        self.assertNotIn("total_cost_usd", trace3["telemetry"])
+
     def test_harness_additive_extra_tools_preserves_default_tools(self):
         """Invariant: Passing extra_tools appends to default tools without erasing bash/file tools."""
 

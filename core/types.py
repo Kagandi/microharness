@@ -981,3 +981,4 @@ class RunResult:
     cached_tokens: int = 0
     cache_hit_rate_pct: float = 0.0
     rate_limit_wait_s: float = 0.0
+    total_cost_usd: float | None = None
