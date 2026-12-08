@@ -511,6 +511,7 @@ class Tracer:
             "total_completion_tokens": usage.completion_tokens,
             "total_cached_tokens": usage.cached_tokens,
             "cache_hit_rate_pct": usage.cache_hit_rate_pct,
+            "compactions": sum(1 for s in self.steps if s.compaction_applied),
         }
 
     def finalize(

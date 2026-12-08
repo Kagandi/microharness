@@ -536,6 +536,17 @@ def discover_preset_tools(
     return list(tools_by_name.values())
 
 
+def resolve_preset_context_cap(preset: AgentPreset | None) -> int | None:
+    """Returns any positive integer ``max_context_tokens`` configured by ``preset``."""
+    if preset is None or not isinstance(preset.config, dict):
+        return None
+    for key in ("max_context_tokens", "max_tokens", "context_tokens"):
+        val = preset.config.get(key)
+        if type(val) is int and val > 0:
+            return val
+    return None
+
+
 def format_preset_listing(
     presets: dict[str, AgentPreset],
     *,

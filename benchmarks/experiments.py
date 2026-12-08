@@ -33,10 +33,34 @@ _DEFAULTS = load_defaults()
 _NON_BENCHMARK_DIR_PREFIXES: tuple[str, ...] = (
     "interactive_session_",
     "tui_session_",
+    "acp_sess_",
+    "acp_load_",
+    "acp_fork_",
     "user_task_",
     "fix_calculator_bug_",
     "write_greeting_",
 )
+_NON_BENCHMARK_TASK_IDS: frozenset[str] = frozenset(
+    {
+        "interactive_session",
+        "tui_session",
+        "user_task",
+        "fix_calculator_bug",
+        "write_greeting",
+    }
+)
+
+
+def _is_non_benchmark_name(name: str) -> bool:
+    """Returns True for interactive/ACP/demo run directories and task IDs."""
+    normalized = name.strip()
+    if not normalized:
+        return False
+    return normalized in _NON_BENCHMARK_TASK_IDS or normalized.startswith(
+        _NON_BENCHMARK_DIR_PREFIXES
+    )
+
+
 DEFAULT_RUNS_CSV: str = str(_DEFAULTS["experiments_runs_csv"])
 DEFAULT_TASKS_CSV: str = str(_DEFAULTS["experiments_tasks_csv"])
 DEFAULT_LIST_LIMIT: int = int(_DEFAULTS["experiments_list_limit"])
@@ -773,6 +797,9 @@ def _report_from_standalone_trace(trace_file: Path, tr: dict[str, Any]) -> Bench
     if not task_id:
         return None
 
+    if _is_non_benchmark_name(trace_file.parent.name) or _is_non_benchmark_name(task_id):
+        return None
+
     eval_obj = tr.get("eval_result") if isinstance(tr.get("eval_result"), dict) else {}
     assert isinstance(eval_obj, dict)
     passed = bool(eval_obj.get("passed", False))
@@ -781,6 +808,8 @@ def _report_from_standalone_trace(trace_file: Path, tr: dict[str, Any]) -> Bench
 
     if task_id.startswith("mini_swe_"):
         suite_name = "Mini-SWE"
+    elif task_id.startswith("compaction_stress_"):
+        suite_name = "Compaction-Stress"
     elif "Harbor/DeepSWE" in feedback or "-" in task_id:
         suite_name = "DeepSWE-mini"
     else:
@@ -873,7 +902,7 @@ def _discover_standalone_traces(runs_dir: Path, reported_dirs: set[Path]) -> lis
             continue
         if child.resolve() in reported_dirs:
             continue
-        if child.name.startswith(_NON_BENCHMARK_DIR_PREFIXES):
+        if _is_non_benchmark_name(child.name):
             continue
         trace_file = child / "trace.json"
         if trace_file.is_file():
@@ -936,9 +965,19 @@ def load_experiment_runs(
     csv_path: Path | str,
     *,
     limit: int | None = None,
+    include_interactive: bool = False,
 ) -> list[dict[str, str]]:
     """Loads rows from ``experiments.csv`` sorted newest-first by ``timestamp_utc``."""
     _, rows = _read_csv_rows(Path(csv_path))
+    if not include_interactive:
+        rows = [
+            r
+            for r in rows
+            if not (
+                _is_non_benchmark_name(r.get("run_name", ""))
+                or _is_non_benchmark_name(r.get("run_id", ""))
+            )
+        ]
     rows.sort(key=lambda r: r.get("timestamp_utc", ""), reverse=True)
     if limit is not None and limit >= 0:
         return rows[:limit]
@@ -969,9 +1008,10 @@ def select_experiment_runs(
     run_names: Sequence[str] | None = None,
     min_tasks: int = 1,
     limit: int | None = None,
+    include_interactive: bool = False,
 ) -> list[dict[str, str]]:
     """Filters experiment runs for docs export while preserving requested run order."""
-    rows = load_experiment_runs(runs_csv_path)
+    rows = load_experiment_runs(runs_csv_path, include_interactive=include_interactive)
     if suite:
         suite_norm = suite.strip().lower()
         rows = [r for r in rows if r.get("suite_name", "").strip().lower() == suite_norm]

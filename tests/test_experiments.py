@@ -1068,6 +1068,86 @@ class TestExperimentTracking(unittest.TestCase):
         self.assertEqual(s1["parent_cost_usd"], "0.012000")
         self.assertEqual(s1["subagent_cost_usd"], "0.006000")
 
+    def test_backfill_and_queries_exclude_acp_and_interactive_sessions(self):
+        global_dir = self.tmp_dir / "global"
+        runs_dir = self.tmp_dir / "runs"
+
+        # ACP session directories produced by core/acp.py must be skipped cleanly.
+        for dirname, tid in (
+            ("acp_sess_0123456789ab_20261208_120000_aa11bb", "acp_sess_0123456789ab"),
+            ("acp_load_deadbeef_20261208_120100_cc22dd", "acp_load_deadbeef"),
+            ("acp_fork_sess_0123456789ab_20261208_120200_ee33ff", "acp_fork_sess_0123456789ab"),
+            ("tui_session_20261208_120300_112233", "tui_session"),
+            ("renamed_acp_dir", "acp_sess_999999999999"),
+            ("renamed_demo_calc", "fix_calculator_bug"),
+            ("renamed_demo_greet", "write_greeting"),
+        ):
+            d = runs_dir / dirname
+            d.mkdir(parents=True)
+            (d / "trace.json").write_text(
+                json.dumps({"task": {"id": tid}, "eval_result": {"passed": None}, "steps": []}),
+                encoding="utf-8",
+            )
+
+        # Legitimate standalone compaction-stress trace must still be imported accurately.
+        valid_dir = runs_dir / "compaction_stress_log_cascade_20261208_121000_ab12cd"
+        valid_dir.mkdir(parents=True)
+        (valid_dir / "trace.json").write_text(
+            json.dumps(
+                {
+                    "task": {"id": "compaction_stress_log_cascade"},
+                    "finish_reason": "completed",
+                    "total_steps": 6,
+                    "eval_result": {"passed": True, "score": 1.0, "feedback": "ok"},
+                    "telemetry": {
+                        "total_prompt_tokens": 9000,
+                        "total_completion_tokens": 300,
+                        "total_cached_tokens": 6000,
+                        "compactions": 1,
+                    },
+                    "steps": [{"duration_s": 5.0}],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        tracker = CsvExperimentTracker(global_dir)
+        imported = backfill_runs(runs_dir, tracker)
+        self.assertEqual(imported, 1)
+
+        loaded = load_experiment_runs(tracker.runs_csv_path)
+        self.assertEqual(
+            [r["run_name"] for r in loaded],
+            ["compaction_stress_log_cascade_20261208_121000_ab12cd"],
+        )
+        self.assertEqual(loaded[0]["suite_name"], "Compaction-Stress")
+
+        # Even if older CSV files already contain leaked acp_sess_* rows, default reads hide them.
+        leaked_row = {col: "" for col in RUN_COLUMNS}
+        leaked_row.update(
+            {
+                "run_id": "acp_sess_leaked@deadbeef",
+                "run_name": "acp_sess_leaked",
+                "timestamp_utc": "2026-12-08T01:00:00Z",
+                "suite_name": "Standalone",
+            }
+        )
+        with tracker.runs_csv_path.open("a", encoding="utf-8", newline="") as handle:
+            csv.DictWriter(handle, fieldnames=list(RUN_COLUMNS)).writerow(leaked_row)
+
+        filtered = load_experiment_runs(tracker.runs_csv_path)
+        self.assertEqual(
+            [r["run_name"] for r in filtered],
+            ["compaction_stress_log_cascade_20261208_121000_ab12cd"],
+        )
+        exported_sel = select_experiment_runs(tracker.runs_csv_path)
+        self.assertEqual(len(exported_sel), 1)
+        all_rows = load_experiment_runs(tracker.runs_csv_path, include_interactive=True)
+        self.assertEqual(
+            [r["run_name"] for r in all_rows],
+            ["compaction_stress_log_cascade_20261208_121000_ab12cd", "acp_sess_leaked"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -410,6 +410,9 @@ uv run microharness --benchmark mini-swe --jobs 4 --repeat 3
 # Filter to a specific challenge (e.g. rate_limiter or query_builder):
 uv run microharness --benchmark mini-swe --task rate_limiter
 
+# Run the compaction-stress & multi-module debugging suite:
+uv run microharness --benchmark compaction-stress
+
 # Built-in demo tasks:
 uv run microharness --demo calculator
 uv run microharness --demo greeting
@@ -431,6 +434,10 @@ uv run microharness --demo greeting
   4. `lru_ttl_cache`: LRU cache with TTL updating existing keys & refreshing MRU order.
   5. `query_builder`: SQL query builder AST precedence grouping & single-quote escaping.
 * **Automated Scorecard & JSON Telemetry**: Generates a formatted summary table in the terminal and exports comprehensive JSON results to `~/.microharness/runs/benchmark_report.json`.
+
+### Compaction-Stress Debugging Suite (`--benchmark compaction-stress`)
+
+To exercise `Memory` compaction (`trigger_ratio = 0.80`) and multi-module root-cause debugging beyond saturated 1-file `Mini-SWE` checks, run `--benchmark compaction-stress` (`benchmarks/compaction.py`). It includes 3 multi-module debugging tasks (`log_cascade`, `schema_migration`, `scheduler_deadlock`) with verbose service logs/specs graded by `CompactionAwareEvaluator` (restoring pristine tests and requiring post-compaction task completion). Pair `--preset ./examples/presets/compaction-stress` with any suite (including `deepswe-mini --docker`) to evaluate compaction under a bounded `16384`-token window.
 
 ---
 
@@ -566,6 +573,7 @@ microharness/
 ├── microharness/       # Top-level package exports & entrypoints (__main__.py)
 ├── benchmarks/         # SWE benchmark suites & runners
 │   ├── mini_swe.py     # 5 real-world pure-Python SWE tasks & PristineTestEvaluator
+│   ├── compaction.py   # Compaction-stress multi-module debugging suite & CompactionAwareEvaluator
 │   ├── harbor.py       # Harbor / DeepSWE-mini benchmark loader & Docker verifier adapter
 │   ├── experiments.py  # Central CSV experiment tracking & historical backfill
 │   ├── pier_agent.py   # Datacurve Pier framework agent adapter (MicroharnessAgent)

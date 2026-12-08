@@ -53,6 +53,7 @@ from core.presets import (
     discover_presets,
     format_preset_listing,
     resolve_preset,
+    resolve_preset_context_cap,
 )
 from core.protocols import AuthFlowProvider, ModelProvider
 from core.providers import (
@@ -351,9 +352,9 @@ def _add_benchmark_arguments(parser: argparse.ArgumentParser) -> None:
     """Benchmark suites and built-in demos."""
     parser.add_argument(
         "--benchmark",
-        choices=["mini-swe", "calculator", "all", "deepswe-mini"],
+        choices=["mini-swe", "compaction-stress", "calculator", "all", "deepswe-mini"],
         default=None,
-        help="Run a benchmark suite (e.g. 'mini-swe', 'deepswe-mini')",
+        help="Run a benchmark suite (e.g. 'mini-swe', 'compaction-stress', 'deepswe-mini')",
     )
     parser.add_argument(
         "--task",
@@ -911,6 +912,9 @@ def _benchmark_metadata(
         max_context_tokens = detected if type(detected) is int and detected > 0 else None
     if max_context_tokens is None:
         max_context_tokens = int(get_default("max_context_tokens"))
+    preset_cap = resolve_preset_context_cap(context.preset)
+    if preset_cap is not None:
+        max_context_tokens = min(max_context_tokens, preset_cap)
     raw_trigger_ratio = context.config.get("trigger_ratio")
     trigger_ratio = (
         float(raw_trigger_ratio)
@@ -1014,16 +1018,20 @@ def _make_benchmark_harness_factory(
     return lambda evaluator: context.harness(evaluator, include_workspace=False)
 
 
-def _run_mini_swe(context: CliContext) -> None:
-    """Runs the bundled Mini-SWE suite."""
+def _run_python_benchmark_suite(
+    context: CliContext,
+    *,
+    suite_getter: Callable[[str | None], list[tuple[Any, Any]]],
+    suite_name: str,
+) -> None:
+    """Runs an in-repo Python benchmark suite (Mini-SWE, Compaction-Stress)."""
     from benchmarks.experiments import CsvExperimentTracker
-    from benchmarks.mini_swe import get_mini_swe_suite
     from benchmarks.runner import run_benchmark_suite
 
     assert context.args is not None
     args = context.args
     jobs, repeat = _resolve_benchmark_jobs_and_repeat(context)
-    suite = get_mini_swe_suite(task_filter=args.task)
+    suite = suite_getter(args.task)
     if not suite:
         print(f"❌ No benchmark tasks found matching filter: '{args.task}'")
         return
@@ -1065,7 +1073,7 @@ def _run_mini_swe(context: CliContext) -> None:
     run_benchmark_suite(
         harness_factory=_make_benchmark_harness_factory(context, jobs=jobs),
         tasks=suite,
-        suite_name="Mini-SWE",
+        suite_name=suite_name,
         output_dir=context.runs_dir,
         verbose=True,
         resume=bool(args.resume),
@@ -1073,6 +1081,28 @@ def _run_mini_swe(context: CliContext) -> None:
         tracker=CsvExperimentTracker(context.global_dir),
         jobs=jobs,
         repeat=repeat,
+    )
+
+
+def _run_mini_swe(context: CliContext) -> None:
+    """Runs the bundled Mini-SWE suite."""
+    from benchmarks.mini_swe import get_mini_swe_suite
+
+    _run_python_benchmark_suite(
+        context,
+        suite_getter=lambda task_filter: get_mini_swe_suite(task_filter=task_filter),
+        suite_name="Mini-SWE",
+    )
+
+
+def _run_compaction_stress(context: CliContext) -> None:
+    """Runs the bundled Compaction-Stress debugging suite."""
+    from benchmarks.compaction import get_compaction_stress_suite
+
+    _run_python_benchmark_suite(
+        context,
+        suite_getter=lambda task_filter: get_compaction_stress_suite(task_filter=task_filter),
+        suite_name="Compaction-Stress",
     )
 
 
@@ -1151,6 +1181,7 @@ def _run_demo(context: CliContext, name: str) -> None:
 
 BENCHMARK_RUNNERS: dict[str, Callable[[CliContext], None]] = {
     "mini-swe": _run_mini_swe,
+    "compaction-stress": _run_compaction_stress,
     "all": _run_mini_swe,
     "deepswe-mini": _run_deepswe_mini,
     "calculator": lambda ctx: _run_demo(ctx, "calculator"),

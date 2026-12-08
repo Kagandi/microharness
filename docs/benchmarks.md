@@ -29,6 +29,29 @@ Evaluators restore pristine test files before executing verification so an agent
 
 ---
 
+## Compaction-Stress & Multi-Module Debugging (`compaction-stress`)
+
+Because standard 1-file `Mini-SWE` tasks finish before approaching `max_context_tokens`, **`Compaction-Stress`** (`benchmarks/compaction.py`) supplements smoke tests with 3 interacting multi-module debugging tasks packed with realistic service logs and migration specs under a bounded `compaction_stress_max_context_tokens` (`8192`) budget:
+
+1. `log_cascade`: Sliding quota window boundary/high-water monotonicity, `Decimal` ledger precision & `request_id` idempotency, and quota-rejection rollback across `src/window.py`, `src/ledger.py`, and `src/pipeline.py`.
+2. `schema_migration`: Deep tenant overlay isolation, falsy overrides, `x_*` extension retention, timeout precedence, list-of-dict ref resolution, and cycle detection across `src/overlay.py`, `src/migrations.py`, and `src/validator.py`.
+3. `scheduler_deadlock`: Diamond DAG ordering, `NonRetryableError` abort + delay clamping, and cascading `BLOCKED` state propagation across `src/dag.py`, `src/retry.py`, and `src/executor.py`.
+
+Each task is graded by `CompactionAwareEvaluator`, which reuses `PristineTestEvaluator` and additionally verifies `compactions >= 1` (`StepTrace.compaction_applied`) and post-compaction task completion alongside post-compaction cache-hit diagnostics:
+
+```bash
+# Run the 3-task compaction-stress suite (zero-Docker)
+uv run microharness --benchmark compaction-stress
+
+# Filter to one compaction-stress task
+uv run microharness --benchmark compaction-stress --task log_cascade
+
+# Apply the reusable compaction-stress preset (16384-token window, trigger_ratio=0.80) to any suite
+uv run microharness --benchmark deepswe-mini --preset ./examples/presets/compaction-stress --docker
+```
+
+---
+
 ## DeepSWE-mini (Harbor Format & Docker)
 
 `microharness` natively supports **DeepSWE-mini** (16 curated real-world repositories across Python, Go, and TypeScript):
@@ -70,6 +93,7 @@ Benchmark runs automatically upsert run-level summaries (`~/.microharness/experi
 uv run microharness experiments list --limit 20
 
 # Backfill historical *_report.json and standalone trace.json runs into CSV
+# (skips interactive/ACP sessions: interactive_session_*, tui_session_*, acp_sess_*, acp_load_*, acp_fork_*)
 uv run microharness experiments backfill
 
 # Export sanitized Markdown tables for specific runs
