@@ -70,7 +70,7 @@ harness = Harness(
 | `disable_default_tools` | bool | Skip registering built-in coding tools (`bash`, `read_file`, etc.) |
 | `auto_discover_tools`, `allow_network_tools` | bool | Control plugin auto-discovery and network tool filtering |
 | `sandbox`, `docker`, `docker_image`, `docker_network` | bool / string | Execution environment defaults |
-| `max_steps`, `max_context_tokens`, `max_tool_tokens`, `bash_timeout`, `subagent_max_steps` | int / float / `null` | Budget and timeout defaults |
+| `max_steps`, `max_context_tokens`, `max_tool_tokens`, `bash_timeout`, `subagent_max_steps`, `max_cost_usd` | int / float / `null` | Budget and timeout defaults |
 | `disabled_hooks` | list / CSV | Hook names to disable (supports inline or YAML `- item` lists) |
 | `finish_verification_gate` | bool | Require a passing verification command after edits before `finish` (default `false`) |
 | `isolated` | bool | Shorthand setting all four `inherit_*` / `include_*` flags below to `false` |

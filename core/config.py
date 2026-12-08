@@ -27,6 +27,7 @@ from core.types import normalize_permission_mode as normalize_permission_mode
 DEFAULT_MAX_CONTEXT_TOKENS: int = int(get_default("max_context_tokens"))
 DEFAULT_TRIGGER_RATIO: float = float(get_default("trigger_ratio"))
 DEFAULT_SUBAGENT_MAX_STEPS: int | None = get_default("subagent_max_steps")
+DEFAULT_MAX_COST_USD: float | None = get_default("max_cost_usd")
 
 GLOBAL_CONFIG_FILENAME = "config.json"
 PROJECT_CONFIG_RELPATH = ".microharness/config.json"
@@ -321,6 +322,7 @@ class HarnessConfig:
     step_retry_delay: float | None = None
     bash_timeout: float | None = None
     subagent_max_steps: int | None = None
+    max_cost_usd: float | None = None
     hooks: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None
     disabled_hooks: Sequence[str] | None = None
     include_default_hooks: bool | None = None
@@ -375,6 +377,15 @@ class HarnessConfig:
             else layers.merged.get("subagent_max_steps"),
             "subagent_max_steps",
             default=DEFAULT_SUBAGENT_MAX_STEPS,
+        )
+        max_cost_usd: float | None = _parse_optional_positive_number(
+            self.max_cost_usd
+            if self.max_cost_usd is not None
+            else layers.merged.get("max_cost_usd"),
+            "max_cost_usd",
+            as_float=True,
+            default=DEFAULT_MAX_COST_USD,
+            treat_empty_as_default=True,
         )
 
         hook_specs = (
@@ -466,6 +477,7 @@ class HarnessConfig:
             ),
             bash_timeout=bash_timeout,
             subagent_max_steps=subagent_max_steps,
+            max_cost_usd=max_cost_usd,
             hooks=tuple(hook_specs),
             disabled_hooks=tuple(disabled_seen),
             include_default_hooks=c.pick(
@@ -545,6 +557,7 @@ class ResolvedConfig:
     step_retry_delay: float
     bash_timeout: float
     subagent_max_steps: int | None
+    max_cost_usd: float | None = None
     hooks: tuple[dict[str, Any], ...] = ()
     disabled_hooks: tuple[str, ...] = ()
     include_default_hooks: bool = True

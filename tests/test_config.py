@@ -797,6 +797,30 @@ class TestDeclarativeDefaults(unittest.TestCase):
         )
         self.assertEqual(alias_resolved["chrome-devtools"]["scope"], "project")
 
+    def test_max_cost_usd_cascade_and_negative_validation(self):
+        """Invariant: max_cost_usd resolves global < preset < project < explicit and rejects <= 0 or non-numeric values."""
+        from core.config import ConfigLayers, HarnessConfig
+
+        default_resolved = HarnessConfig().resolve(ConfigLayers.of({}, {}))
+        self.assertIsNone(default_resolved.max_cost_usd)
+
+        layered = ConfigLayers.of(
+            global_config={"max_cost_usd": 2.5},
+            preset_config={"max_cost_usd": 1.25},
+            project_config={"max_cost_usd": "0.75"},
+        )
+        self.assertEqual(HarnessConfig().resolve(layered).max_cost_usd, 0.75)
+        self.assertEqual(HarnessConfig(max_cost_usd=0.2).resolve(layered).max_cost_usd, 0.2)
+        self.assertIsNone(
+            HarnessConfig().resolve(ConfigLayers.of({}, {"max_cost_usd": ""})).max_cost_usd
+        )
+
+        for bad_val in (0, 0.0, -0.5, True, "free", float("nan"), float("inf")):
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaises(ValueError) as ctx:
+                    HarnessConfig(max_cost_usd=bad_val).resolve(ConfigLayers.of({}, {}))
+                self.assertIn("max_cost_usd", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

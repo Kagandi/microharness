@@ -941,6 +941,7 @@ class Task:
     docker_network: str | None = None
     allow_network_tools: bool = True
     bash_timeout: float | None = None
+    max_cost_usd: float | None = None
 
 
 @dataclass
@@ -971,7 +972,7 @@ class RunResult:
     score: float
     total_steps: int
     duration_s: float
-    finish_reason: str  # "completed" | "max_steps_exceeded" | "timeout" | "error" | "interrupted" | "rate_limited" | "doom_loop" | "hook_blocked"
+    finish_reason: str  # "completed" | "max_steps_exceeded" | "timeout" | "cost_limit" | "error" | "interrupted" | "rate_limited" | "doom_loop" | "hook_blocked"
     trace_path: str
     workspace_path: str
     eval_result: EvalResult | None = None
@@ -982,3 +983,9 @@ class RunResult:
     cache_hit_rate_pct: float = 0.0
     rate_limit_wait_s: float = 0.0
     total_cost_usd: float | None = None
+    subagent_steps: int = 0
+    subagent_prompt_tokens: int = 0
+    subagent_completion_tokens: int = 0
+    subagent_cached_tokens: int = 0
+    parent_cost_usd: float | None = None
+    subagent_cost_usd: float | None = None

@@ -61,7 +61,7 @@ from core.tools import (
 )
 from core.tracer import Tracer
 from core.types import Message, StepTrace, Task
-from core.usage import TokenUsage, extract_usage_cost, summarize_run_usage
+from core.usage import TokenUsage, extract_reported_cost, summarize_run_cost, summarize_run_usage
 
 TOOL_NAME_ALIASES: dict[str, str] = {
     "read": "read_file",
@@ -669,6 +669,7 @@ class SubagentTool:
         include_tool_docs: bool = True,
         on_file_modified: Callable[[str], None] | None = None,
         on_step: Callable[[str, StepTrace], None] | None = None,
+        remaining_cost_getter: Callable[[], float | None] | None = None,
     ):
         self.env = env
         self.parent_registry = parent_registry
@@ -695,10 +696,12 @@ class SubagentTool:
         self.include_tool_docs = include_tool_docs
         self.on_file_modified = on_file_modified
         self.on_step = on_step
+        self.remaining_cost_getter = remaining_cost_getter
         self._write_lock = threading.Lock()
         self._model_lock = threading.RLock()
         self._usage_lock = threading.Lock()
         self.total_usage = TokenUsage()
+        self.total_steps: int = 0
         self.total_cost_usd: float = 0.0
         self.has_reported_cost: bool = False
 
@@ -916,9 +919,11 @@ class SubagentTool:
         parent_model: Model,
         child_model: Model,
         child_cost_usd: float | None = None,
+        child_steps: int = 0,
     ) -> None:
         with self._usage_lock:
             self.total_usage = self.total_usage + child_usage
+            self.total_steps += max(0, int(child_steps))
             if child_cost_usd is not None:
                 self.has_reported_cost = True
                 self.total_cost_usd += child_cost_usd
@@ -996,6 +1001,18 @@ class SubagentTool:
         ok_mod, target_model_spec, mod_err = self._resolve_model_spec(model, spec)
         if not ok_mod:
             return 1, mod_err
+
+        with self._usage_lock:
+            child_budget_usd = (
+                self.remaining_cost_getter() if self.remaining_cost_getter is not None else None
+            )
+            committed_before_child = self.total_cost_usd
+        if child_budget_usd is not None and child_budget_usd <= 0:
+            return (
+                1,
+                f"[Subagent: {spec.name}] (cost_limit in 0 step(s))\n"
+                "Spend budget exhausted before subagent execution.",
+            )
 
         parent_model = self.model_getter()
         if target_model_spec is not None:
@@ -1081,6 +1098,29 @@ class SubagentTool:
                 child_model.set_cancel_probe(parent_probe)
 
         child_loop = AgentLoop(model=child_model, memory=child_memory, tools=child_registry)
+        child_start_cost = (
+            extract_reported_cost(child_model.get_cache_stats())
+            if child_model is parent_model and isinstance(child_model, CacheAwareModel)
+            else None
+        )
+
+        def _compute_child_cost() -> float | None:
+            stats = (
+                child_model.get_cache_stats() if isinstance(child_model, CacheAwareModel) else None
+            )
+            return summarize_run_cost(
+                (step.usage for step in child_tracer.steps),
+                stats,
+                start_cost_usd=child_start_cost,
+            )
+
+        def _child_budget_spent() -> float | None:
+            own_cost = _compute_child_cost()
+            with self._usage_lock:
+                sibling_delta = max(0.0, self.total_cost_usd - committed_before_child)
+            if own_cost is None and sibling_delta <= 0.0:
+                return None
+            return (own_cost or 0.0) + sibling_delta
 
         with contextlib.ExitStack() as stack:
             if is_write_capable:
@@ -1107,6 +1147,8 @@ class SubagentTool:
                     retry_delay=self.retry_delay,
                     require_finish_tool=False,
                     propagate_interrupts=True,
+                    max_cost_usd=child_budget_usd,
+                    cost_getter=_child_budget_spent if child_budget_usd is not None else None,
                 )
                 wrapup_text = ""
                 if (
@@ -1136,25 +1178,14 @@ class SubagentTool:
         child_usage = summarize_run_usage(
             (step.usage for step in child_tracer.steps), child_c_stats
         )
-        raw_child_cost = (
-            child_c_stats.get("total_cost_usd")
-            if isinstance(child_c_stats, dict) and "total_cost_usd" in child_c_stats
-            else None
+        child_cost_usd = _compute_child_cost()
+        self._record_usage(
+            child_usage,
+            parent_model,
+            child_model,
+            child_cost_usd=child_cost_usd,
+            child_steps=len(child_tracer.steps),
         )
-        child_cost_usd: float | None = (
-            float(raw_child_cost)
-            if isinstance(raw_child_cost, (int, float)) and not isinstance(raw_child_cost, bool)
-            else None
-        )
-        if child_cost_usd is None:
-            step_costs = [
-                c
-                for step in child_tracer.steps
-                if (c := extract_usage_cost(getattr(step, "usage", None))) is not None
-            ]
-            if step_costs:
-                child_cost_usd = sum(step_costs)
-        self._record_usage(child_usage, parent_model, child_model, child_cost_usd=child_cost_usd)
         telemetry = child_usage.as_dict()
         if child_cost_usd is not None:
             telemetry["total_cost_usd"] = round(child_cost_usd, 10)

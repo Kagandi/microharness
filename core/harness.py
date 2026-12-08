@@ -21,6 +21,7 @@ from core.config import (
     PROJECT_TRUST_NOTICE,
     ConfigLayers,
     HarnessConfig,
+    _parse_optional_positive_number,
     get_default_global_dir,
     load_global_config,
     load_project_config,
@@ -149,9 +150,8 @@ from core.types import (
 )
 from core.usage import (
     extract_reported_cost,
-    sum_usage,
+    summarize_run_attribution,
     summarize_run_cost,
-    summarize_run_usage,
 )
 
 __all__ = [
@@ -211,6 +211,7 @@ class Harness:
         allow_network_tools: bool | None = None,
         bash_timeout: float | None = None,
         subagent_max_steps: int | None = None,
+        max_cost_usd: float | None = None,
         hooks: HookRegistry
         | Mapping[str, Any]
         | Iterable[HookProtocol | Mapping[str, Any]]
@@ -305,6 +306,7 @@ class Harness:
             step_retry_delay=step_retry_delay,
             bash_timeout=bash_timeout,
             subagent_max_steps=subagent_max_steps,
+            max_cost_usd=max_cost_usd,
             hooks=config_hook_arg,
             disabled_hooks=disabled_hooks,
             include_default_hooks=include_default_hooks,
@@ -352,6 +354,7 @@ class Harness:
         self.step_retry_delay = cfg.step_retry_delay
         self.bash_timeout = cfg.bash_timeout
         self.subagent_max_steps = cfg.subagent_max_steps
+        self.max_cost_usd: float | None = cfg.max_cost_usd
         self.include_tool_docs = cfg.include_tool_docs
         self.include_inspection_tools = cfg.include_inspection_tools
         self.permission_mode = cfg.permission_mode
@@ -1736,6 +1739,8 @@ class Harness:
         on_finish: Callable[[str], None] | None = None,
         require_finish_tool: bool = False,
         on_stream: StreamCallback | None = None,
+        max_cost_usd: float | None = None,
+        cost_getter: Callable[[], float | None] | None = None,
     ) -> tuple[bool, str, int]:
         """Drives the agent loop for up to max_steps with retries."""
         effective_stream = on_stream
@@ -1758,6 +1763,8 @@ class Harness:
             on_finish=on_finish,
             require_finish_tool=require_finish_tool,
             on_stream=effective_stream,
+            max_cost_usd=max_cost_usd,
+            cost_getter=cost_getter,
         )
         return outcome.finished, outcome.reason, outcome.next_step
 
@@ -1784,6 +1791,16 @@ class Harness:
             raise ValueError(
                 f"Unsupported bash_timeout: {effective_bash_timeout}. Must be greater than 0."
             )
+        effective_max_cost = (
+            _parse_optional_positive_number(
+                task.max_cost_usd,
+                "max_cost_usd",
+                as_float=True,
+                default=self.max_cost_usd,
+            )
+            if task.max_cost_usd is not None
+            else self.max_cost_usd
+        )
 
         env, tool_registry, _, tracer, loop, run_dir = self._setup_run(
             task_id=task.id,
@@ -1799,6 +1816,33 @@ class Harness:
             bash_timeout=effective_bash_timeout,
             initial_images=task.images,
         )
+
+        subagent_tool = tool_registry.get("subagent")
+
+        def _subagent_cost_snapshot() -> float | None:
+            if isinstance(subagent_tool, SubagentTool) and getattr(
+                subagent_tool, "has_reported_cost", False
+            ):
+                return float(getattr(subagent_tool, "total_cost_usd", 0.0) or 0.0)
+            return None
+
+        def _current_task_cost() -> float | None:
+            return summarize_run_cost(
+                (step.usage for step in tracer.steps),
+                self.get_cache_stats(),
+                start_cost_usd=start_cost,
+                subagent_cost_usd=_subagent_cost_snapshot(),
+            )
+
+        if isinstance(subagent_tool, SubagentTool) and effective_max_cost is not None:
+
+            def _remaining_subagent_cost() -> float | None:
+                spent = _current_task_cost()
+                if spent is None:
+                    return effective_max_cost
+                return max(0.0, effective_max_cost - spent)
+
+            subagent_tool.remaining_cost_getter = _remaining_subagent_cost
 
         try:
             if self.verbose:
@@ -1827,6 +1871,8 @@ class Harness:
                 max_steps=task.max_steps,
                 deadline=task_deadline,
                 require_finish_tool=require_finish,
+                max_cost_usd=effective_max_cost,
+                cost_getter=_current_task_cost if effective_max_cost is not None else None,
             )
 
             total_duration = time.time() - run_start
@@ -1839,24 +1885,51 @@ class Harness:
             c_stats = self.get_cache_stats()
             if not isinstance(c_stats, dict):
                 c_stats = {"cache_ttl": self.cache_ttl}
-            subagent_tool = tool_registry.get("subagent")
-            subagent_cost = (
-                float(getattr(subagent_tool, "total_cost_usd", 0.0) or 0.0)
-                if isinstance(subagent_tool, SubagentTool)
-                and getattr(subagent_tool, "has_reported_cost", False)
-                else None
+            sub_usage = (
+                subagent_tool.total_usage if isinstance(subagent_tool, SubagentTool) else None
             )
-            task_cost_usd = summarize_run_cost(
+            sub_steps = (
+                int(getattr(subagent_tool, "total_steps", 0) or 0)
+                if isinstance(subagent_tool, SubagentTool)
+                else 0
+            )
+            attr = summarize_run_attribution(
                 (step.usage for step in tracer.steps),
                 c_stats,
                 start_cost_usd=start_cost,
-                subagent_cost_usd=subagent_cost,
+                subagent_usage=sub_usage,
+                subagent_cost_usd=_subagent_cost_snapshot(),
             )
+            if effective_max_cost is not None and attr.total_cost_usd is None:
+                tracer.log(
+                    f"\n⚠️ max_cost_usd=${effective_max_cost:.4f} was configured, "
+                    "but no provider cost telemetry was reported; spend limit was not triggered."
+                )
+
             trace_telemetry = dict(c_stats)
-            if task_cost_usd is not None:
-                trace_telemetry["total_cost_usd"] = task_cost_usd
+            trace_telemetry["total_prompt_tokens"] = attr.total_usage.prompt_tokens
+            trace_telemetry["total_completion_tokens"] = attr.total_usage.completion_tokens
+            trace_telemetry["total_cached_tokens"] = attr.total_usage.cached_tokens
+            trace_telemetry["cache_hit_rate_pct"] = attr.total_usage.cache_hit_rate_pct
+            if attr.total_cost_usd is not None:
+                trace_telemetry["total_cost_usd"] = attr.total_cost_usd
             elif start_cost is not None:
                 trace_telemetry.pop("total_cost_usd", None)
+
+            parent_meta: dict[str, Any] = {
+                "steps": total_steps,
+                **attr.parent_usage.as_dict(),
+            }
+            if attr.parent_cost_usd is not None:
+                parent_meta["total_cost_usd"] = attr.parent_cost_usd
+            subagent_meta: dict[str, Any] = {
+                "steps": sub_steps,
+                **attr.subagent_usage.as_dict(),
+            }
+            if attr.subagent_cost_usd is not None:
+                subagent_meta["total_cost_usd"] = attr.subagent_cost_usd
+            trace_telemetry["parent"] = parent_meta
+            trace_telemetry["subagents"] = subagent_meta
 
             json_trace_path, md_trace_path = tracer.finalize(
                 finish_reason=finish_reason,
@@ -1867,16 +1940,6 @@ class Harness:
 
             passed = eval_result.passed if eval_result else (finish_reason == "completed")
             score = eval_result.score if eval_result else (1.0 if passed else 0.0)
-
-            usage = summarize_run_usage((step.usage for step in tracer.steps), c_stats)
-            if isinstance(subagent_tool, SubagentTool):
-                sub_usage = subagent_tool.total_usage
-                if sub_usage.prompt_tokens > 0 or sub_usage.completion_tokens > 0:
-                    step_usage = sum_usage(step.usage for step in tracer.steps)
-                    if step_usage.prompt_tokens > 0:
-                        usage = step_usage + sub_usage
-                    elif usage.prompt_tokens == 0:
-                        usage = sub_usage
             task_rl_wait = max(0.0, self._rate_limit_wait() - start_rl_wait)
 
             return RunResult(
@@ -1890,14 +1953,22 @@ class Harness:
                 workspace_path=str(env.workspace_dir),
                 eval_result=eval_result,
                 patch_path=patch_path,
-                prompt_tokens=usage.prompt_tokens,
-                completion_tokens=usage.completion_tokens,
-                cached_tokens=usage.cached_tokens,
-                cache_hit_rate_pct=usage.cache_hit_rate_pct,
+                prompt_tokens=attr.total_usage.prompt_tokens,
+                completion_tokens=attr.total_usage.completion_tokens,
+                cached_tokens=attr.total_usage.cached_tokens,
+                cache_hit_rate_pct=attr.total_usage.cache_hit_rate_pct,
                 rate_limit_wait_s=task_rl_wait,
-                total_cost_usd=task_cost_usd,
+                total_cost_usd=attr.total_cost_usd,
+                subagent_steps=sub_steps,
+                subagent_prompt_tokens=attr.subagent_usage.prompt_tokens,
+                subagent_completion_tokens=attr.subagent_usage.completion_tokens,
+                subagent_cached_tokens=attr.subagent_usage.cached_tokens,
+                parent_cost_usd=attr.parent_cost_usd,
+                subagent_cost_usd=attr.subagent_cost_usd,
             )
         finally:
+            if isinstance(subagent_tool, SubagentTool):
+                subagent_tool.remaining_cost_getter = None
             if isinstance(self.model, DeadlineAwareModel):
                 self.model.set_deadline(None)
             if self.checkpoint_manager is not None:

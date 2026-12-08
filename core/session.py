@@ -50,6 +50,7 @@ _DEFAULTS = load_defaults()
 COMPLETED = "completed"
 MAX_STEPS_EXCEEDED = "max_steps_exceeded"
 TIMEOUT = "timeout"
+COST_LIMIT = "cost_limit"
 INTERRUPTED = "interrupted"
 RATE_LIMITED = "rate_limited"
 ERROR = "error"
@@ -232,6 +233,8 @@ def run_steps(
     finish_nudge: str = DEFAULT_FINISH_NUDGE,
     propagate_interrupts: bool = False,
     on_stream: StreamCallback | None = None,
+    max_cost_usd: float | None = None,
+    cost_getter: Callable[[], float | None] | None = None,
 ) -> StepOutcome:
     """Drives the agent loop for up to ``max_steps`` steps, retrying transient errors.
 
@@ -266,6 +269,16 @@ def run_steps(
             return bool(finish_fn())
         return False
 
+    def _check_cost_limit() -> StepOutcome | None:
+        if max_cost_usd is None or cost_getter is None:
+            return None
+        spent = cost_getter()
+        if spent is not None and spent >= max_cost_usd:
+            detail = f"Cost limit reached (${spent:.4f} >= ${max_cost_usd:.4f})."
+            tracer.log(f"\n🛑 {detail}")
+            return StepOutcome(False, COST_LIMIT, step_idx, detail=detail)
+        return None
+
     turn_outcome: StepOutcome | None = None
     try:
         while max_steps is None or (step_idx - start_step) < max_steps:
@@ -273,6 +286,11 @@ def run_steps(
             if effective_deadline and time.time() > effective_deadline:
                 tracer.log("\n⚠️ Task reached maximum allowed timeout.")
                 turn_outcome = StepOutcome(False, TIMEOUT, step_idx)
+                return turn_outcome
+
+            cost_outcome = _check_cost_limit()
+            if cost_outcome is not None:
+                turn_outcome = cost_outcome
                 return turn_outcome
 
             if effective_deadline and isinstance(model, DeadlineAwareModel):
@@ -362,6 +380,11 @@ def run_steps(
                     turn_outcome = StepOutcome(True, COMPLETED, step_idx)
                     return turn_outcome
 
+                cost_outcome = _check_cost_limit()
+                if cost_outcome is not None:
+                    turn_outcome = cost_outcome
+                    return turn_outcome
+
                 if max_steps is not None and (step_idx - start_step) >= max_steps:
                     turn_outcome = StepOutcome(False, MAX_STEPS_EXCEEDED, step_idx)
                     return turn_outcome
@@ -371,6 +394,11 @@ def run_steps(
                     f"finish ({consecutive_empty_nudges}/{max_empty_nudges})..."
                 )
                 loop.memory.add_user(finish_nudge)
+            else:
+                cost_outcome = _check_cost_limit()
+                if cost_outcome is not None:
+                    turn_outcome = cost_outcome
+                    return turn_outcome
 
         turn_outcome = StepOutcome(False, MAX_STEPS_EXCEEDED, step_idx)
         return turn_outcome

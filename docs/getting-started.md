@@ -176,6 +176,7 @@ uv run microharness --demo greeting
 | `--max-steps N` | Cap the maximum steps per task |
 | `--timeout SEC` | Task wall-clock timeout in seconds |
 | `--bash-timeout SEC` | Per-command timeout for `bash` (default: `300.0`s) |
+| `--max-cost USD` | Cumulative USD spend ceiling across parent loop and subagents (`max_cost_usd`, stops with `cost_limit`) |
 | `--provider`, `--endpoint`, `--model`, `--api-key` | Override provider profile, URL, model ID, or API key |
 | `--cache-ttl {5m,1h,off}` | Prompt cache TTL mode |
 | `--reasoning LEVEL` | Reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`, token budget, or `off`) |

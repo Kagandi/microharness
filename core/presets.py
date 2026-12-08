@@ -77,6 +77,7 @@ _FRONTMATTER_FLOAT_KEYS: frozenset[str] = frozenset(
         "step_retry_delay",
         "bash_timeout",
         "docker_cpus",
+        "max_cost_usd",
     }
 )
 _FRONTMATTER_STR_KEYS: frozenset[str] = frozenset(

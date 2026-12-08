@@ -178,21 +178,76 @@ def summarize_run_cost(
             return round(end_cost, 10)
         if end_cost > start_cost_usd:
             return round(end_cost - start_cost_usd, 10)
-        return None
 
     step_costs = [c for payload in step_usages if (c := extract_usage_cost(payload)) is not None]
-    valid_subagent_cost = (
-        float(subagent_cost_usd)
-        if subagent_cost_usd is not None
-        and not isinstance(subagent_cost_usd, bool)
-        and math.isfinite(subagent_cost_usd)
-        and subagent_cost_usd >= 0.0
-        else None
-    )
+    valid_subagent_cost = coerce_reported_cost(subagent_cost_usd)
     if not step_costs and valid_subagent_cost is None:
         return None
     total = sum(step_costs) + (valid_subagent_cost or 0.0)
     return round(total, 10)
+
+
+@dataclass(frozen=True)
+class RunAttribution:
+    """Combined run usage and cost split into parent-loop and subagent rollups."""
+
+    total_usage: TokenUsage
+    parent_usage: TokenUsage
+    subagent_usage: TokenUsage
+    total_cost_usd: float | None = None
+    parent_cost_usd: float | None = None
+    subagent_cost_usd: float | None = None
+
+
+def summarize_run_attribution(
+    step_usages: Iterable[dict[str, Any] | None],
+    cache_stats: Mapping[str, Any] | None = None,
+    *,
+    start_cost_usd: float | None = None,
+    subagent_usage: TokenUsage | None = None,
+    subagent_cost_usd: float | None = None,
+) -> RunAttribution:
+    """Derives combined, parent-loop, and subagent token and USD cost breakdowns."""
+    steps = list(step_usages)
+    sub_usage = subagent_usage if isinstance(subagent_usage, TokenUsage) else TokenUsage()
+    sub_cost = coerce_reported_cost(subagent_cost_usd)
+    total_cost = summarize_run_cost(
+        steps,
+        cache_stats,
+        start_cost_usd=start_cost_usd,
+        subagent_cost_usd=sub_cost,
+    )
+    if total_cost is None:
+        parent_cost = None
+    elif sub_cost is not None:
+        parent_cost = round(max(0.0, total_cost - sub_cost), 10)
+    else:
+        parent_cost = total_cost
+
+    parent_step_usage = sum_usage(steps)
+    if parent_step_usage.prompt_tokens > 0 or parent_step_usage.completion_tokens > 0:
+        parent_usage = parent_step_usage
+    else:
+        model_usage = normalize_usage(
+            dict(cache_stats) if isinstance(cache_stats, Mapping) else None
+        )
+        if sub_usage.prompt_tokens > 0 or sub_usage.completion_tokens > 0:
+            parent_usage = TokenUsage(
+                max(0, model_usage.prompt_tokens - sub_usage.prompt_tokens),
+                max(0, model_usage.completion_tokens - sub_usage.completion_tokens),
+                max(0, model_usage.cached_tokens - sub_usage.cached_tokens),
+            )
+        else:
+            parent_usage = model_usage
+
+    return RunAttribution(
+        total_usage=parent_usage + sub_usage,
+        parent_usage=parent_usage,
+        subagent_usage=sub_usage,
+        total_cost_usd=total_cost,
+        parent_cost_usd=parent_cost,
+        subagent_cost_usd=round(sub_cost, 10) if sub_cost is not None else None,
+    )
 
 
 def sum_reported_costs(costs: Iterable[float | None]) -> float | None:

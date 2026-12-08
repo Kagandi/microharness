@@ -608,6 +608,16 @@ class Tracer:
         cost = extract_reported_cost(self.telemetry)
         if cost is not None:
             lines.append(f"- **Cost**: ${cost:.4f}")
+        sub_meta = self.telemetry.get("subagents") if isinstance(self.telemetry, dict) else None
+        if isinstance(sub_meta, dict) and int(sub_meta.get("steps", 0) or 0) > 0:
+            sub_steps = int(sub_meta["steps"])
+            sub_usage = normalize_usage(sub_meta)
+            sub_cost = extract_reported_cost(sub_meta)
+            sub_cost_tag = f", ${sub_cost:.4f}" if sub_cost is not None else ""
+            lines.append(
+                f"- **Subagents**: {sub_steps} steps "
+                f"({sub_usage.prompt_tokens:,} in / {sub_usage.completion_tokens:,} out{sub_cost_tag})"
+            )
 
         if self.eval_result:
             verdict = "PASSED" if self.eval_result.passed else "FAILED"

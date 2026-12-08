@@ -4102,6 +4102,210 @@ class TestSandboxedProjectDiscovery(unittest.TestCase):
             broken_harness.run(Task(id="prov_startup_fail", instruction="Fail", max_steps=2))
         self.assertEqual(events, ["startup", "teardown"])
 
+    def test_harness_max_cost_usd_enforces_parent_and_subagent_budget_and_attribution(self):
+        """Invariant: max_cost_usd caps parent + subagent spend, attributes trace/RunResult splits cleanly, and handles missing cost/negative validation."""
+        from core.usage import UsageTelemetry
+
+        empty_global = self.runs_dir / "empty_global"
+        empty_global.mkdir(parents=True, exist_ok=True)
+
+        # 1. Negative validation on Harness & Task max_cost_usd and CLI --max-cost.
+        for bad_cost in (0, -0.5, True):
+            with self.subTest(bad_cost=bad_cost):
+                with self.assertRaises(ValueError):
+                    Harness(
+                        model=MockModel([]),
+                        global_dir=empty_global,
+                        runs_dir=self.runs_dir,
+                        max_cost_usd=bad_cost,
+                    )
+                with self.assertRaises(ValueError):
+                    Harness(
+                        model=MockModel([]),
+                        global_dir=empty_global,
+                        runs_dir=self.runs_dir,
+                        verbose=False,
+                    ).run(Task(id="bad_cost", instruction="nope", max_cost_usd=bad_cost))
+
+        from main import _build_arg_parser, _resolve_cli_context
+
+        parser = _build_arg_parser()
+        with self.assertRaises(ValueError):
+            _resolve_cli_context(
+                parser.parse_args(
+                    [
+                        "--max-cost",
+                        "0",
+                        "--dir",
+                        str(self.runs_dir),
+                        "--global-dir",
+                        str(empty_global),
+                    ]
+                )
+            )
+
+        # 2. Parent-only spend cap halts cleanly after crossing max_cost_usd and persists trace.
+        parent_only_model = MockModel(
+            [
+                (
+                    "Call bash 1",
+                    [ToolCall(id="b1", name="bash", arguments={"command": "echo one"})],
+                ),
+                (
+                    "Call bash 2",
+                    [ToolCall(id="b2", name="bash", arguments={"command": "echo two"})],
+                ),
+                ("Should not reach step 3", []),
+            ]
+        )
+        orig_gen = parent_only_model.generate
+        parent_costs = [0.02, 0.035, 0.05]
+
+        def gen_parent_cost(messages, tools):
+            idx = parent_only_model.step_idx
+            parent_only_model._update_usage(
+                {"prompt_tokens": 100, "completion_tokens": 20, "cost": parent_costs[idx]}
+            )
+            return orig_gen(messages, tools)
+
+        parent_only_model.generate = gen_parent_cost
+        h_parent = Harness(
+            model=parent_only_model,
+            global_dir=empty_global,
+            runs_dir=self.runs_dir,
+            max_cost_usd=0.05,
+            verbose=False,
+        )
+        res_parent = h_parent.run(Task(id="cost_parent_only", instruction="Run steps", max_steps=5))
+        self.assertFalse(res_parent.passed)
+        self.assertEqual(res_parent.finish_reason, "cost_limit")
+        self.assertEqual(res_parent.total_steps, 2)
+        self.assertAlmostEqual(res_parent.total_cost_usd or 0.0, 0.055, places=8)
+        self.assertAlmostEqual(res_parent.parent_cost_usd or 0.0, 0.055, places=8)
+        self.assertIsNone(res_parent.subagent_cost_usd)
+        self.assertEqual(res_parent.subagent_steps, 0)
+
+        # 3. Parent + subagent rollup caps child mid-flight and records explicit trace/RunResult attribution.
+        class _BudgetTrackedEndpointModel(UsageTelemetry):
+            endpoint = "https://openrouter.ai/api/v1"
+            model = "budget-model"
+
+            def __init__(self):
+                self._init_cache_telemetry()
+                self.parent_calls = 0
+                self.child_calls = 0
+
+            def generate(self, messages, tools):
+                tool_names = {t["function"]["name"] for t in tools}
+                if "subagent" in tool_names:
+                    self.parent_calls += 1
+                    self._update_usage(
+                        {
+                            "prompt_tokens": 200,
+                            "completion_tokens": 40,
+                            "cached_tokens": 50,
+                            "cost": 0.02,
+                        }
+                    )
+                    if self.parent_calls == 1:
+                        return "Delegate", [
+                            ToolCall(
+                                id="sub1",
+                                name="subagent",
+                                arguments={"agent": "explore", "task": "Inspect workspace"},
+                            )
+                        ]
+                    return "Parent step 2 should not run", []
+                self.child_calls += 1
+                self._update_usage(
+                    {
+                        "prompt_tokens": 80,
+                        "completion_tokens": 15,
+                        "cached_tokens": 20,
+                        "cost": 0.02,
+                    }
+                )
+                return "Child step", [
+                    ToolCall(id=f"rf_{self.child_calls}", name="glob", arguments={"pattern": "*"})
+                ]
+
+        combo_model = _BudgetTrackedEndpointModel()
+        h_sub = Harness(
+            model=combo_model,
+            global_dir=empty_global,
+            runs_dir=self.runs_dir,
+            max_cost_usd=0.05,
+            verbose=False,
+        )
+        res_sub = h_sub.run(Task(id="cost_with_sub", instruction="Inspect project", max_steps=5))
+        self.assertFalse(res_sub.passed)
+        self.assertEqual(res_sub.finish_reason, "cost_limit")
+        self.assertEqual(res_sub.total_steps, 1)
+        self.assertEqual(combo_model.parent_calls, 1)
+        self.assertEqual(res_sub.subagent_steps, 2)
+        self.assertEqual(res_sub.subagent_prompt_tokens, 160)
+        self.assertEqual(res_sub.subagent_completion_tokens, 30)
+        self.assertEqual(res_sub.subagent_cached_tokens, 40)
+        self.assertAlmostEqual(res_sub.parent_cost_usd or 0.0, 0.02, places=8)
+        self.assertAlmostEqual(res_sub.subagent_cost_usd or 0.0, 0.04, places=8)
+        self.assertAlmostEqual(res_sub.total_cost_usd or 0.0, 0.06, places=8)
+
+        trace_data = json.loads(Path(res_sub.trace_path).read_text(encoding="utf-8"))
+        self.assertEqual(trace_data["finish_reason"], "cost_limit")
+        self.assertEqual(trace_data["telemetry"]["parent"]["steps"], 1)
+        self.assertEqual(trace_data["telemetry"]["parent"]["prompt_tokens"], 200)
+        self.assertAlmostEqual(trace_data["telemetry"]["parent"]["total_cost_usd"], 0.02, places=8)
+        self.assertEqual(trace_data["telemetry"]["subagents"]["steps"], 2)
+        self.assertEqual(trace_data["telemetry"]["subagents"]["prompt_tokens"], 160)
+        self.assertAlmostEqual(
+            trace_data["telemetry"]["subagents"]["total_cost_usd"], 0.04, places=8
+        )
+
+        trace_md = (Path(res_sub.trace_path).parent / "trace.md").read_text(encoding="utf-8")
+        self.assertIn("- **Subagents**: 2 steps (160 in / 30 out, $0.0400)", trace_md)
+
+        # Verify child subagent trace itself finalized with finish_reason="cost_limit".
+        sub_traces = list((Path(res_sub.trace_path).parent / "subagents").glob("*/trace.json"))
+        self.assertEqual(len(sub_traces), 1)
+        child_trace = json.loads(sub_traces[0].read_text(encoding="utf-8"))
+        self.assertEqual(child_trace["finish_reason"], "cost_limit")
+
+        # 4. Graceful continuation without cost telemetry + CLI --max-cost propagation.
+        cli_ctx = _resolve_cli_context(
+            parser.parse_args(
+                [
+                    "--max-cost",
+                    "0.75",
+                    "--dir",
+                    str(self.runs_dir),
+                    "--global-dir",
+                    str(empty_global),
+                ]
+            )
+        )
+        self.assertEqual(cli_ctx.max_cost_usd, 0.75)
+        self.assertEqual(cli_ctx.harness().max_cost_usd, 0.75)
+
+        nocost_model = MockModel(
+            [
+                ("Call bash", [ToolCall(id="b1", name="bash", arguments={"command": "echo ok"})]),
+                ("Finished without cost", []),
+            ]
+        )
+        h_nocost = Harness(
+            model=nocost_model,
+            global_dir=empty_global,
+            runs_dir=self.runs_dir,
+            max_cost_usd=0.05,
+            verbose=False,
+        )
+        res_nocost = h_nocost.run(
+            Task(id="cost_missing", instruction="No cost telemetry", max_steps=5)
+        )
+        self.assertTrue(res_nocost.passed)
+        self.assertEqual(res_nocost.finish_reason, "completed")
+        self.assertIsNone(res_nocost.total_cost_usd)
+
 
 if __name__ == "__main__":
     unittest.main()

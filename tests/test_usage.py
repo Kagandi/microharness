@@ -242,6 +242,43 @@ class TestUsageTelemetry(unittest.TestCase):
         self.assertEqual(sum_reported_costs([None, 0.015, 0.025]), 0.04)
         self.assertIsNone(sum_reported_costs([None, None]))
 
+    def test_summarize_run_attribution_splits_parent_and_subagent_usage_and_cost(self):
+        """Invariant: summarize_run_attribution separates parent and subagent tokens/costs without double-counting."""
+        from core.usage import TokenUsage, summarize_run_attribution
+
+        # Combined cache stats already had subagent cost/tokens folded onto parent model.
+        attr = summarize_run_attribution(
+            step_usages=[
+                {"prompt_tokens": 100, "completion_tokens": 20, "cached_tokens": 40, "cost": 0.01},
+            ],
+            cache_stats={
+                "total_prompt_tokens": 150,
+                "total_completion_tokens": 35,
+                "total_cached_tokens": 50,
+                "total_cost_usd": 0.03,
+            },
+            start_cost_usd=0.01,
+            subagent_usage=TokenUsage(prompt_tokens=50, completion_tokens=15, cached_tokens=10),
+            subagent_cost_usd=0.008,
+        )
+        self.assertEqual(attr.parent_usage, TokenUsage(100, 20, 40))
+        self.assertEqual(attr.subagent_usage, TokenUsage(50, 15, 10))
+        self.assertEqual(attr.total_usage, TokenUsage(150, 35, 50))
+        self.assertEqual(attr.total_cost_usd, 0.02)
+        self.assertEqual(attr.parent_cost_usd, 0.012)
+        self.assertEqual(attr.subagent_cost_usd, 0.008)
+
+        # Negative case: no cost reported anywhere leaves all cost fields as None.
+        no_cost = summarize_run_attribution(
+            step_usages=[{"prompt_tokens": 10, "completion_tokens": 5}],
+            cache_stats={"cache_ttl": "5m"},
+            subagent_usage=TokenUsage(prompt_tokens=5, completion_tokens=2),
+            subagent_cost_usd=None,
+        )
+        self.assertIsNone(no_cost.total_cost_usd)
+        self.assertIsNone(no_cost.parent_cost_usd)
+        self.assertIsNone(no_cost.subagent_cost_usd)
+
 
 if __name__ == "__main__":
     unittest.main()

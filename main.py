@@ -24,7 +24,7 @@ from typing import Any, TextIO
 
 from core.auth import load_auth_plugins
 from core.auth_store import get_auth_record, get_auth_store_path
-from core.config import ConfigLayers, resolve_project_tool_trust
+from core.config import ConfigLayers, _parse_optional_positive_number, resolve_project_tool_trust
 from core.defaults import get_default
 from core.evaluator import CommandTestEvaluator, Evaluator, FileContentEvaluator
 from core.harness import Harness, get_default_global_dir
@@ -286,6 +286,12 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
             "Per-command timeout in seconds for the bash tool "
             f"(default: {get_default('bash_timeout')} or from config)"
         ),
+    )
+    parser.add_argument(
+        "--max-cost",
+        type=float,
+        default=None,
+        help="Maximum cumulative USD spend allowed per task including subagents (e.g. 0.50)",
     )
 
 
@@ -707,6 +713,13 @@ def _print_run_summary(result: RunResult) -> None:
     cost_usd = coerce_reported_cost(getattr(result, "total_cost_usd", None))
     if cost_usd is not None:
         print(f"Cost: ${cost_usd:.4f}")
+    sub_steps = getattr(result, "subagent_steps", 0)
+    if isinstance(sub_steps, int) and not isinstance(sub_steps, bool) and sub_steps > 0:
+        sub_cost = coerce_reported_cost(getattr(result, "subagent_cost_usd", None))
+        sub_prompt = int(getattr(result, "subagent_prompt_tokens", 0) or 0)
+        sub_comp = int(getattr(result, "subagent_completion_tokens", 0) or 0)
+        sub_cost_str = f", ${sub_cost:.4f}" if sub_cost is not None else ""
+        print(f"Subagents: {sub_steps} steps ({sub_prompt:,} in, {sub_comp:,} out{sub_cost_str})")
     print(f"Workspace: {result.workspace_path}")
     print(f"Trace: {Path(result.trace_path).parent / 'trace.md'}")
     if result.patch_path:
@@ -745,6 +758,7 @@ class CliContext:
     preset: AgentPreset | None = None
     stream: bool | None = None
     finish_verification_gate: bool | None = None
+    max_cost_usd: float | None = None
     model_providers: tuple[ModelProvider, ...] = ()
     auth_flows: tuple[AuthFlowProvider, ...] = ()
     plugin_provider_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -826,6 +840,7 @@ class CliContext:
             preset=self.preset,
             stream=self.stream,
             finish_verification_gate=self.finish_verification_gate,
+            max_cost_usd=self.max_cost_usd,
         )
         if self.model_spec is not None:
             harness.apply_model_context_tokens(self.model_spec)
@@ -930,6 +945,7 @@ def _benchmark_metadata(
         "max_context_tokens": max_context_tokens,
         "trigger_ratio": trigger_ratio,
         "bash_timeout": bash_timeout,
+        "max_cost_usd": context.max_cost_usd,
         "docker": context.use_docker if docker is None else docker,
         "task_filter": task_filter,
         "preset": context.preset.id if context.preset else None,
@@ -1037,6 +1053,8 @@ def _run_mini_swe(context: CliContext) -> None:
             task.docker_network = task.docker_network or context.docker_network or "none"
         if context.bash_timeout is not None:
             task.bash_timeout = context.bash_timeout
+        if context.max_cost_usd is not None:
+            task.max_cost_usd = context.max_cost_usd
 
     meta = _benchmark_metadata(context, docker=docker_active_any)
     if jobs > 1:
@@ -1100,6 +1118,8 @@ def _run_deepswe_mini(context: CliContext) -> None:
             task.docker_network = context.docker_network or "none"
         if context.bash_timeout is not None:
             task.bash_timeout = context.bash_timeout
+        if context.max_cost_usd is not None:
+            task.max_cost_usd = context.max_cost_usd
 
     meta = _benchmark_metadata(context, docker=True)
     if jobs > 1:
@@ -1313,6 +1333,14 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
     docker_cpus = float(raw_cpus) if raw_cpus is not None else None
     raw_pids = getattr(args, "docker_pids_limit", None)
     docker_pids_limit = int(raw_pids) if raw_pids is not None else None
+    raw_max_cost = getattr(args, "max_cost", None)
+    max_cost_usd = _parse_optional_positive_number(
+        raw_max_cost if raw_max_cost is not None else config.get("max_cost_usd"),
+        "max_cost_usd",
+        as_float=True,
+        default=get_default("max_cost_usd"),
+        treat_empty_as_default=True,
+    )
 
     return CliContext(
         args=args,
@@ -1350,6 +1378,7 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         preset=preset,
         stream=getattr(args, "stream", None),
         finish_verification_gate=getattr(args, "finish_gate", None),
+        max_cost_usd=max_cost_usd,
         model_providers=model_providers,
         auth_flows=auth_flows,
         plugin_provider_profiles=plugin_provider_profiles,
@@ -1401,6 +1430,7 @@ def _run_single_task(context: CliContext, parser: argparse.ArgumentParser) -> No
         max_steps=args.max_steps or (int(configured_max_steps) if configured_max_steps else 15),
         timeout_seconds=args.timeout or 60.0,
         require_finish_tool=_task_requires_finish_tool(context),
+        max_cost_usd=context.max_cost_usd,
     )
     harness = context.harness(sandbox=bool(args.sandbox or context.config.get("sandbox", False)))
     _print_run_summary(harness.run(task))
@@ -2128,6 +2158,7 @@ def _run_acp_cli(
                 preset=context.preset,
                 stream=context.stream,
                 finish_verification_gate=context.finish_verification_gate,
+                max_cost_usd=context.max_cost_usd,
                 verbose=False,
             )
             if context.model_spec is not None:
@@ -2283,6 +2314,7 @@ def main(argv: list[str] | None = None) -> None:
         preset=context.preset,
         stream=context.stream,
         finish_verification_gate=context.finish_verification_gate,
+        max_cost_usd=context.max_cost_usd,
         verbose=True,
     )
     if context.model_spec is not None:
