@@ -77,6 +77,7 @@ from core.presets import (
     discover_preset_tools,
     discover_presets,
     resolve_preset,
+    resolve_preset_context_cap,
 )
 from core.prompts import DEFAULT_SYSTEM_PROMPT, build_system_prompt, load_agents_instructions
 from core.protocols import (
@@ -642,10 +643,13 @@ class Harness:
         cfg: dict[str, Any] | None = None,
         registry: dict[str, dict[str, Any]] | None = None,
     ) -> int | None:
-        """Applies the per-model context cap for ``spec`` in place. No-op when None."""
+        """Applies the per-model context cap for ``spec`` in place, honoring preset caps."""
         value = self._resolve_model_context_cap(spec, self.model, cfg=cfg, registry=registry)
         if value is None:
             return None
+        preset_cap = resolve_preset_context_cap(self.preset)
+        if preset_cap is not None:
+            value = min(value, preset_cap)
         self.max_context_tokens = value
         loop = self.active_loop
         memory = getattr(loop, "memory", None) if loop is not None else None
@@ -1701,7 +1705,7 @@ class Harness:
         )
         effective_max_context = self.max_context_tokens
         if max_context_tokens is not None:
-            if isinstance(max_context_tokens, bool) or max_context_tokens <= 0:
+            if type(max_context_tokens) is not int or max_context_tokens <= 0:
                 raise ValueError(
                     f"max_context_tokens must be a positive integer, got {max_context_tokens!r}"
                 )
@@ -1714,6 +1718,7 @@ class Harness:
         if trigger_ratio is not None:
             if (
                 isinstance(trigger_ratio, bool)
+                or not isinstance(trigger_ratio, (int, float))
                 or not math.isfinite(float(trigger_ratio))
                 or float(trigger_ratio) <= 0.0
                 or float(trigger_ratio) > 1.0

@@ -53,6 +53,7 @@ from core.presets import (
     discover_presets,
     format_preset_listing,
     resolve_preset,
+    resolve_preset_context_cap,
 )
 from core.protocols import AuthFlowProvider, ModelProvider
 from core.providers import (
@@ -911,6 +912,9 @@ def _benchmark_metadata(
         max_context_tokens = detected if type(detected) is int and detected > 0 else None
     if max_context_tokens is None:
         max_context_tokens = int(get_default("max_context_tokens"))
+    preset_cap = resolve_preset_context_cap(context.preset)
+    if preset_cap is not None:
+        max_context_tokens = min(max_context_tokens, preset_cap)
     raw_trigger_ratio = context.config.get("trigger_ratio")
     trigger_ratio = (
         float(raw_trigger_ratio)

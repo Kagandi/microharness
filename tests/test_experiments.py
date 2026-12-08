@@ -1079,6 +1079,8 @@ class TestExperimentTracking(unittest.TestCase):
             ("acp_fork_sess_0123456789ab_20261208_120200_ee33ff", "acp_fork_sess_0123456789ab"),
             ("tui_session_20261208_120300_112233", "tui_session"),
             ("renamed_acp_dir", "acp_sess_999999999999"),
+            ("renamed_demo_calc", "fix_calculator_bug"),
+            ("renamed_demo_greet", "write_greeting"),
         ):
             d = runs_dir / dirname
             d.mkdir(parents=True)
@@ -1121,11 +1123,17 @@ class TestExperimentTracking(unittest.TestCase):
         self.assertEqual(loaded[0]["suite_name"], "Compaction-Stress")
 
         # Even if older CSV files already contain leaked acp_sess_* rows, default reads hide them.
+        leaked_row = {col: "" for col in RUN_COLUMNS}
+        leaked_row.update(
+            {
+                "run_id": "acp_sess_leaked@deadbeef",
+                "run_name": "acp_sess_leaked",
+                "timestamp_utc": "2026-12-08T01:00:00Z",
+                "suite_name": "Standalone",
+            }
+        )
         with tracker.runs_csv_path.open("a", encoding="utf-8", newline="") as handle:
-            handle.write(
-                "acp_sess_leaked@deadbeef,acp_sess_leaked,2026-12-08T01:00:00Z,Standalone,"
-                ",,,,,,,,,,,,,,,,,,,,,,\n"
-            )
+            csv.DictWriter(handle, fieldnames=list(RUN_COLUMNS)).writerow(leaked_row)
 
         filtered = load_experiment_runs(tracker.runs_csv_path)
         self.assertEqual(

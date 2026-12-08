@@ -66,7 +66,7 @@ class TestCompactionStressBenchmarks(unittest.TestCase):
             self.assertEqual(task.max_context_tokens, 8192)
             self.assertEqual(task.max_steps, 25)
             total_chars = sum(len(content) for content in task.initial_files.values())
-            self.assertGreater(total_chars, 12000)
+            self.assertGreater(total_chars, 26000)
 
             env = self._create_env(task.initial_files, name=f"base_{item.id}")
             res = evaluator.evaluate(env, [])
@@ -107,6 +107,30 @@ class TestCompactionStressBenchmarks(unittest.TestCase):
         self.assertFalse(res.passed)
         self.assertEqual(res.score, 0.5)
         self.assertIn("Expected at least 1 memory compaction(s)", res.feedback)
+
+        # Negative case: compacting only on the final step leaves zero follow-up post-compaction steps.
+        final_step_only = [
+            StepTrace(
+                step_index=1,
+                prompt_messages=[],
+                model_response={"content": "Reading"},
+                tool_results=[],
+                compaction_applied=False,
+                usage={"prompt_tokens": 6000, "completion_tokens": 50, "cached_tokens": 0},
+            ),
+            StepTrace(
+                step_index=2,
+                prompt_messages=[],
+                model_response={"content": "Compacted then stopped immediately"},
+                tool_results=[],
+                compaction_applied=True,
+                usage={"prompt_tokens": 2500, "completion_tokens": 20, "cached_tokens": 0},
+            ),
+        ]
+        res_no_post = fake_eval.evaluate(ok_env, final_step_only)
+        self.assertFalse(res_no_post.passed)
+        self.assertEqual(res_no_post.score, 0.5)
+        self.assertIn("Expected at least 1 post-compaction step(s)", res_no_post.feedback)
 
     def test_log_cascade_reference_solution_requires_compaction(self):
         task, evaluator = create_log_cascade_task()
@@ -198,8 +222,8 @@ class TestCompactionStressBenchmarks(unittest.TestCase):
         self.assertTrue(compacted.passed, compacted.feedback)
         self.assertEqual(compacted.score, 1.0)
         self.assertIn("compactions=1", compacted.feedback)
-        self.assertIn("post_compaction_steps=2", compacted.feedback)
-        self.assertIn("post_compaction_cache_hit=84.4%", compacted.feedback)
+        self.assertIn("post_compaction_steps=1", compacted.feedback)
+        self.assertIn("post_compaction_cache_hit=88.2%", compacted.feedback)
 
     def test_schema_migration_reference_solution(self):
         task, evaluator = create_schema_migration_task()
@@ -393,7 +417,12 @@ class TestCompactionStressBenchmarks(unittest.TestCase):
         self.assertEqual(res.score, 1.0)
 
     def test_suite_filtering_and_compaction_stress_preset_and_cli(self):
-        from main import _build_arg_parser, _dispatch_benchmark, _resolve_cli_context
+        from main import (
+            _benchmark_metadata,
+            _build_arg_parser,
+            _dispatch_benchmark,
+            _resolve_cli_context,
+        )
 
         self.assertEqual(len(get_compaction_stress_suite()), 3)
         self.assertEqual(len(get_compaction_stress_suite("log_cascade")), 1)
@@ -427,6 +456,31 @@ class TestCompactionStressBenchmarks(unittest.TestCase):
             handled = _dispatch_benchmark(ctx)
         self.assertTrue(handled)
         self.assertEqual(called, [("Compaction-Stress", 1)])
+
+        # Preset max_context_tokens ceiling (16384) must not be silently overwritten to provider profile cap (128000).
+        preset_path = str(Path("examples/presets/compaction-stress").resolve())
+        args_preset = parser.parse_args(
+            [
+                "--preset",
+                preset_path,
+                "--provider",
+                "openai",
+                "--model",
+                "gpt-4o",
+                "--dir",
+                self.tmp_dir,
+                "--global-dir",
+                self.tmp_dir,
+            ]
+        )
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "sk-test-dummy"}, clear=False):
+            ctx_preset = _resolve_cli_context(args_preset)
+            harness_preset = ctx_preset.harness(include_workspace=False)
+            meta = _benchmark_metadata(ctx_preset)
+        self.assertEqual(harness_preset.max_context_tokens, 16384)
+        self.assertEqual(harness_preset.trigger_ratio, 0.80)
+        self.assertEqual(meta["max_context_tokens"], 16384)
+        self.assertEqual(meta["trigger_ratio"], 0.80)
 
     def test_harness_end_to_end_compaction_trigger_and_validation(self):
         class UsageMockModel(MockModel):
@@ -512,11 +566,34 @@ class TestCompactionStressBenchmarks(unittest.TestCase):
         trace = json.loads(Path(res.trace_path).read_text(encoding="utf-8"))
         self.assertGreaterEqual(trace["telemetry"]["compactions"], 1)
 
+        # Verify Task.trigger_ratio overrides Memory and SubagentTool ratio cleanly.
+        assert h.active_loop is not None
+        self.assertEqual(h.active_loop.memory.trigger_ratio, 0.80)
+        h_ratio = Harness(
+            model=MockModel([("ok", [])]),
+            global_dir=Path(self.tmp_dir) / "global",
+            runs_dir=Path(self.tmp_dir) / "runs",
+            sandbox=True,
+            max_step_retries=0,
+            verbose=False,
+        )
+        h_ratio.run(
+            Task(id="ratio_override", instruction="x", max_context_tokens=4096, trigger_ratio=0.55)
+        )
+        assert h_ratio.active_loop is not None
+        self.assertEqual(h_ratio.active_loop.memory.max_context_tokens, 4096)
+        self.assertEqual(h_ratio.active_loop.memory.trigger_ratio, 0.55)
+        subagent_tool = h_ratio.active_loop.tools.get("subagent")
+        if subagent_tool is not None:
+            self.assertEqual(subagent_tool.trigger_ratio, 0.55)
+
         # Negative validation checks on invalid Task context budget / trigger ratio
-        with self.assertRaises(ValueError):
-            h.run(Task(id="bad_ctx", instruction="x", max_context_tokens=0))
-        with self.assertRaises(ValueError):
-            h.run(Task(id="bad_ratio", instruction="x", trigger_ratio=1.5))
+        for bad_ctx in (0, -1, True, 123.5, "8192"):
+            with self.assertRaises(ValueError):
+                h.run(Task(id="bad_ctx", instruction="x", max_context_tokens=bad_ctx))  # type: ignore[arg-type]
+        for bad_ratio in (0.0, -0.5, 1.5, float("nan"), float("inf"), True, "0.8"):
+            with self.assertRaises(ValueError):
+                h.run(Task(id="bad_ratio", instruction="x", trigger_ratio=bad_ratio))  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

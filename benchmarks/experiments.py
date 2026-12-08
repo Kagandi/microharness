@@ -45,6 +45,8 @@ _NON_BENCHMARK_TASK_IDS: frozenset[str] = frozenset(
         "interactive_session",
         "tui_session",
         "user_task",
+        "fix_calculator_bug",
+        "write_greeting",
     }
 )
 

@@ -52,9 +52,11 @@ class CompactionAwareEvaluator(Evaluator):
         ]
         compactions = len(compaction_indices)
         last_compaction_idx = compaction_indices[-1] if compaction_indices else -1
-        post_steps = (len(steps) - last_compaction_idx) if last_compaction_idx >= 0 else 0
+        # Steps strictly following the last compaction turn prove follow-up work
+        # and post-compaction KV-prefix cache reuse.
+        post_steps = (len(steps) - 1 - last_compaction_idx) if last_compaction_idx >= 0 else 0
 
-        post_slice = steps[last_compaction_idx:] if last_compaction_idx >= 0 else []
+        post_slice = steps[last_compaction_idx + 1 :] if last_compaction_idx >= 0 else []
         post_usage = summarize_run_usage(getattr(s, "usage", {}) for s in post_slice)
         total_usage = summarize_run_usage(getattr(s, "usage", {}) for s in steps)
         diag = (
@@ -109,7 +111,7 @@ def _build_incident_log_shard(shard_num: int, *, focus_marker: str) -> str:
     ]
     endpoints = ("/v1/ingest", "/v1/query", "/v1/export", "/v1/reconcile")
     tenants = ("acme-prod", "globex-eu", "initech-core", "umbrella-ml")
-    for idx in range(95):
+    for idx in range(180):
         ts = 1000.0 + idx * 0.75 + shard_num * 0.1
         tenant = tenants[idx % len(tenants)]
         ep = endpoints[idx % len(endpoints)]
@@ -117,16 +119,35 @@ def _build_incident_log_shard(shard_num: int, *, focus_marker: str) -> str:
         status = "ALLOW" if idx % 7 else "REJECT_QUOTA"
         note = "normal"
         if shard_num == 1 and idx == 42:
-            note = "ANOMALY: idempotency collision on tenant=acme-prod endpoint=/v1/ingest distinct req_id=req-s1-0042 vs req-s1-0041; expected key (tenant_id, request_id); fractional charge 0.10 + 0.20 drifted to 0.30000000000000004"
+            note = "ANOMALY: idempotency collision on tenant=acme-prod endpoint=/v1/ingest distinct req_id=req-s1-0042 vs req-s1-0041; fractional charge 0.10 + 0.20 drifted to 0.30000000000000004"
         elif shard_num == 2 and idx == 53:
-            note = "ANOMALY: event at exact boundary ts=now-window_seconds kept occupied slot; late out-of-order event ts=1030.0 reset high_water clock backwards and dropped newer entries"
+            note = "ANOMALY: event at exact boundary ts=now-window_seconds stayed active; late out-of-order event ts=1030.0 reset high_water backwards"
         elif shard_num == 2 and idx == 71:
-            note = "ANOMALY: pipeline recorded ledger charge BEFORE quota check; quota rejection left orphaned idempotency entry blocking retry"
+            note = "ANOMALY: quota rejection left ledger state dirty and blocked subsequent retries of the same request_id"
         lines.append(
             f"[{ts:08.2f}] shard={shard_num} tenant={tenant} ep={ep} req={req_id} status={status} "
             f"window_active={(idx % 5) + 1}/5 ledger_delta=0.10 note={note}"
         )
     return "\n".join(lines) + "\n"
+
+
+def _build_gateway_spec_doc() -> str:
+    sections = [
+        "# Metered Gateway Contract & Ledger Specification",
+        "",
+        "## Normative Rules",
+        "- Window Bounds: Active window is strict `(now - window_seconds, now]`; events at `ts <= now - window_seconds` are expired.",
+        "- Out-of-Order Timestamps: Maintain a monotonic `high_water` clock; late events below `high_water - window_seconds` must be rejected without lowering `high_water`.",
+        "- Billing Ledger: Deduplicate retries on `(tenant_id, request_id)` and compute balances with decimal precision (no binary float drift).",
+        "- Atomic Rejection: Quota rejections must never leave charges or idempotency entries that block future retries.",
+        "",
+        "## Quota & Audit Checklist",
+    ]
+    for idx in range(60):
+        sections.append(
+            f"- `audit_{idx:02d}`: verify boundary window pruning, monotonic clock, Decimal accumulation, and idempotent retry rollback."
+        )
+    return "\n".join(sections) + "\n"
 
 
 def create_log_cascade_task() -> tuple[Task, Evaluator]:
@@ -262,12 +283,13 @@ def create_log_cascade_task() -> tuple[Task, Evaluator]:
         "src/window.py": window_code,
         "src/ledger.py": ledger_code,
         "src/pipeline.py": pipeline_code,
+        "docs/GATEWAY_SPEC.md": _build_gateway_spec_doc(),
         "logs/incident_shard_01.log": _build_incident_log_shard(
-            1, focus_marker="Inspect ledger idempotency keys & decimal credit rounding"
+            1, focus_marker="Inspect billing shard & decimal rounding anomalies"
         ),
         "logs/incident_shard_02.log": _build_incident_log_shard(
             2,
-            focus_marker="Inspect sliding window cutoff, high-water monotonicity & rollback order",
+            focus_marker="Inspect sliding window expiration & quota rejection anomalies",
         ),
         "tests/test_pipeline.py": test_code,
     }
@@ -275,16 +297,12 @@ def create_log_cascade_task() -> tuple[Task, Evaluator]:
     task = Task(
         id="compaction_stress_log_cascade",
         instruction=(
-            "Production telemetry shards in `logs/incident_shard_01.log` and `logs/incident_shard_02.log` "
-            "flagged interacting quota, idempotency, decimal rounding, and rollback defects across "
-            "`src/window.py`, `src/ledger.py`, and `src/pipeline.py`.\n\n"
-            "Inspect both incident shards and source modules, reproduce failures with "
-            "`python -m unittest discover -s tests -p test_pipeline.py`, and fix all interacting defects:\n"
-            "1. Enforce strict `(now - window_seconds, now]` expiration bounds, reject expired late timestamps "
-            "below `high_water - window_seconds`, and keep `high_water` monotonic on out-of-order timestamps.\n"
-            "2. Key idempotency on `(tenant_id, request_id)` and compute ledger balances without binary float drift.\n"
-            "3. Ensure quota rejections never charge the tenant or poison subsequent retries of the same `request_id`.\n"
-            "Do not edit `tests/test_pipeline.py`."
+            "Review `docs/GATEWAY_SPEC.md` and the production telemetry shards in `logs/incident_shard_01.log` "
+            "and `logs/incident_shard_02.log`, then reproduce failures with "
+            "`python -m unittest discover -s tests -p test_pipeline.py`.\n\n"
+            "Identify and fix the interacting quota-window, billing ledger precision/idempotency, and "
+            "gateway rollback defects across `src/window.py`, `src/ledger.py`, and `src/pipeline.py` "
+            "without editing `tests/test_pipeline.py`."
         ),
         initial_files=initial_files,
         max_steps=DEFAULT_COMPACTION_STRESS_MAX_STEPS,
@@ -323,7 +341,7 @@ def _build_migration_spec_doc() -> str:
         "- Rule 2 (Falsy Preserved): Explicit overrides of `False`, `0`, or `[]` are valid overrides and must replace base values; only `None` (or omitted keys) inherit.",
         "- Rule 3 (Extensions): Keys starting with `x_` must survive every `v1 -> v2 -> v3` migration stage untouched.",
         "- Rule 4 (Timeout Precedence): Deprecated `timeout_ms` converts to `timeout_seconds = timeout_ms / 1000` ONLY when `timeout_seconds` is absent or `None`; explicit `timeout_seconds` always wins.",
-        "- Rule 5 (References): `${section.key}` or `${ref:section.key}` templates must resolve recursively inside nested dicts AND lists of dicts, raising `ConfigCycleError` on circular dependencies.",
+        "- Rule 5 (References): `${ref:section.key}` templates must resolve recursively inside nested dicts AND lists of dicts, raising `ConfigCycleError` on circular dependencies.",
         "",
         "## Field Audit Matrix",
     ]
@@ -502,20 +520,20 @@ def create_schema_migration_task() -> tuple[Task, Evaluator]:
 def _build_scheduler_trace_log() -> tuple[str, str]:
     log_lines = [
         "=== DISTRIBUTED SCHEDULER DEADLOCK POSTMORTEM ===",
-        "SUMMARY: Valid diamond DAG rejected on secondary shared dependency; terminal failure left downstream tasks PENDING forever; NonRetryableError entered exponential backoff exceeding max_delay.",
+        "SUMMARY: Valid diamond workflows failed validation; non-retryable faults triggered excessive backoff exceeding limits; failed roots stalled downstream queues.",
         "",
     ]
     events = []
-    for idx in range(95):
+    for idx in range(180):
         node = f"stage_{idx % 8}"
         state = "PENDING" if idx % 6 == 0 else "RUNNING"
         msg = "tick"
         if idx == 27:
-            msg = "FALSE_CYCLE: topological_order treated shared diamond ancestor as back-edge without distinguishing path-local visiting vs globally visited"
+            msg = "ANOMALY: shared diamond dependency rejected as cyclic during topological validation"
         elif idx == 54:
-            msg = "RETRY_BUG: NonRetryableError retried 3 times and backoff delay=40.0s ignored max_delay=5.0s"
+            msg = "ANOMALY: NonRetryableError entered retry backoff loop and exceeded max_delay ceiling"
         elif idx == 81:
-            msg = "DEADLOCK: upstream build_assets transitioned FAILED; downstream deploy_cdn remained PENDING instead of BLOCKED"
+            msg = "ANOMALY: failed upstream root left downstream tasks stuck pending instead of blocking downstream work"
         log_lines.append(f"[tick={idx:04d}] node={node} state={state} detail={msg}")
         events.append(
             json.dumps(
@@ -530,6 +548,24 @@ def _build_scheduler_trace_log() -> tuple[str, str]:
             )
         )
     return "\n".join(log_lines) + "\n", "\n".join(events) + "\n"
+
+
+def _build_scheduler_spec_doc() -> str:
+    lines = [
+        "# Workflow DAG Scheduler & Retry Specification",
+        "",
+        "## Normative Behavior",
+        "- DAG Ordering: Shared ancestor nodes (diamond DAGs) are valid and must return dependencies before dependents; true cycles raise `CycleError` and missing dependency IDs raise `UnknownDependencyError`.",
+        "- Retry Policy: Raise `NonRetryableError` immediately without retrying, abort once `attempt >= max_retries`, and clamp exponential backoff delays to `max_delay`.",
+        "- Failure Propagation: When any upstream dependency is `FAILED` or `BLOCKED`, mark downstream dependents `BLOCKED` while allowing independent DAG branches to succeed.",
+        "",
+        "## Execution Runbook Matrix",
+    ]
+    for idx in range(60):
+        lines.append(
+            f"- `stage_check_{idx:02d}`: validate diamond ordering, retry abort/clamp boundaries, and blocked downstream propagation."
+        )
+    return "\n".join(lines) + "\n"
 
 
 def create_scheduler_deadlock_task() -> tuple[Task, Evaluator]:
@@ -657,6 +693,7 @@ def create_scheduler_deadlock_task() -> tuple[Task, Evaluator]:
         "src/dag.py": dag_code,
         "src/retry.py": retry_code,
         "src/executor.py": executor_code,
+        "docs/SCHEDULER_SPEC.md": _build_scheduler_spec_doc(),
         "logs/deadlock_trace.log": trace_log,
         "logs/worker_events.jsonl": worker_jsonl,
         "tests/test_scheduler.py": test_code,
@@ -665,11 +702,11 @@ def create_scheduler_deadlock_task() -> tuple[Task, Evaluator]:
     task = Task(
         id="compaction_stress_scheduler_deadlock",
         instruction=(
-            "Inspect `logs/deadlock_trace.log` and `logs/worker_events.jsonl`, then run "
-            "`python -m unittest discover -s tests -p test_scheduler.py`.\n\n"
-            "Fix the three interacting workflow scheduler bugs across `src/dag.py`, `src/retry.py`, and "
-            "`src/executor.py` (diamond DAG false cycles & missing dependencies, `max_delay` clamping & "
-            "`NonRetryableError` abort, and cascading `'BLOCKED'` downstream state) without altering tests."
+            "Review `docs/SCHEDULER_SPEC.md` and inspect `logs/deadlock_trace.log` and "
+            "`logs/worker_events.jsonl`, then run `python -m unittest discover -s tests -p test_scheduler.py`.\n\n"
+            "Diagnose and resolve the interacting DAG ordering, retry policy, and downstream failure-state "
+            "propagation defects across `src/dag.py`, `src/retry.py`, and `src/executor.py` "
+            "without altering `tests/test_scheduler.py`."
         ),
         initial_files=initial_files,
         max_steps=DEFAULT_COMPACTION_STRESS_MAX_STEPS,
