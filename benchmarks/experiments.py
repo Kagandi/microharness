@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -57,6 +58,9 @@ RUN_COLUMNS: tuple[str, ...] = (
     "passed_tasks",
     "pass_rate",
     "mean_score",
+    "repeat",
+    "pass_at_k",
+    "pass_pow_k",
     "total_steps",
     "duration_s",
     "prompt_tokens",
@@ -79,6 +83,7 @@ TASK_COLUMNS: tuple[str, ...] = (
     "model",
     "reasoning_effort",
     "task_id",
+    "attempt",
     "passed",
     "score",
     "total_steps",
@@ -239,49 +244,66 @@ def _read_csv_rows(csv_path: Path) -> tuple[list[str], list[dict[str, str]]]:
     return header, rows
 
 
+_CSV_LOCK = threading.Lock()
+
+
 def _upsert_csv_rows(
     csv_path: Path,
     fieldnames: tuple[str, ...],
     new_rows: list[dict[str, str]],
     key_fields: tuple[str, ...],
+    *,
+    default_keys: Mapping[str, str] | None = None,
 ) -> None:
-    """Atomically upserts ``new_rows`` into ``csv_path`` keyed by ``key_fields``."""
+    """Thread-safely and atomically upserts ``new_rows`` into ``csv_path`` keyed by ``key_fields``."""
     csv_path.parent.mkdir(parents=True, exist_ok=True)
-    existing_header, existing_rows = _read_csv_rows(csv_path)
+    defaults = default_keys or {}
+    with _CSV_LOCK:
+        existing_header, existing_rows = _read_csv_rows(csv_path)
 
-    merged_fields: list[str] = list(fieldnames)
-    for col in existing_header:
-        if col not in merged_fields:
-            merged_fields.append(col)
+        merged_fields: list[str] = list(fieldnames)
+        for col in existing_header:
+            if col not in merged_fields:
+                merged_fields.append(col)
 
-    index_by_key: dict[tuple[str, ...], int] = {}
-    output_rows: list[dict[str, str]] = []
-    for row in existing_rows:
-        key = tuple(row.get(k, "") for k in key_fields)
-        if all(key) and key not in index_by_key:
-            index_by_key[key] = len(output_rows)
-        output_rows.append({col: row.get(col, "") for col in merged_fields})
+        def _row_key(row: Mapping[str, str]) -> tuple[str, ...]:
+            return tuple(row.get(k) or defaults.get(k, "") for k in key_fields)
 
-    for row in new_rows:
-        normalized = {col: row.get(col, "") for col in merged_fields}
-        key = tuple(normalized.get(k, "") for k in key_fields)
-        if key in index_by_key:
-            pos = index_by_key[key]
-            # Preserve non-empty original timestamp_utc if caller passed the same timestamp fallback.
-            if not normalized.get("timestamp_utc") and output_rows[pos].get("timestamp_utc"):
-                normalized["timestamp_utc"] = output_rows[pos]["timestamp_utc"]
-            output_rows[pos] = normalized
-        else:
-            if all(key):
+        index_by_key: dict[tuple[str, ...], int] = {}
+        output_rows: list[dict[str, str]] = []
+        for row in existing_rows:
+            normalized_existing = {col: row.get(col, "") for col in merged_fields}
+            for k, v in defaults.items():
+                if k in normalized_existing and not normalized_existing[k]:
+                    normalized_existing[k] = v
+            key = _row_key(normalized_existing)
+            if all(key) and key not in index_by_key:
                 index_by_key[key] = len(output_rows)
-            output_rows.append(normalized)
+            output_rows.append(normalized_existing)
 
-    tmp_path = csv_path.with_name(f".{csv_path.name}.{os.getpid()}.tmp")
-    with tmp_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=merged_fields)
-        writer.writeheader()
-        writer.writerows(output_rows)
-    os.replace(tmp_path, csv_path)
+        for row in new_rows:
+            normalized = {col: row.get(col, "") for col in merged_fields}
+            for k, v in defaults.items():
+                if k in normalized and not normalized[k]:
+                    normalized[k] = v
+            key = _row_key(normalized)
+            if key in index_by_key:
+                pos = index_by_key[key]
+                # Preserve non-empty original timestamp_utc if caller passed the same timestamp fallback.
+                if not normalized.get("timestamp_utc") and output_rows[pos].get("timestamp_utc"):
+                    normalized["timestamp_utc"] = output_rows[pos]["timestamp_utc"]
+                output_rows[pos] = normalized
+            else:
+                if all(key):
+                    index_by_key[key] = len(output_rows)
+                output_rows.append(normalized)
+
+        tmp_path = csv_path.with_name(f".{csv_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        with tmp_path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=merged_fields)
+            writer.writeheader()
+            writer.writerows(output_rows)
+        os.replace(tmp_path, csv_path)
 
 
 class CsvExperimentTracker:
@@ -379,6 +401,9 @@ class CsvExperimentTracker:
             "passed_tasks": str(report.passed_tasks),
             "pass_rate": f"{report.pass_rate:.2f}",
             "mean_score": f"{report.mean_score:.4f}",
+            "repeat": str(report.repeat),
+            "pass_at_k": f"{report.pass_at_k:.2f}" if report.pass_at_k is not None else "",
+            "pass_pow_k": f"{report.pass_pow_k:.2f}" if report.pass_pow_k is not None else "",
             "total_steps": str(total_steps),
             "duration_s": f"{report.total_duration_s:.2f}",
             "prompt_tokens": str(report.total_prompt_tokens),
@@ -406,6 +431,7 @@ class CsvExperimentTracker:
                     "model": model,
                     "reasoning_effort": reasoning_effort,
                     "task_id": t.task_id,
+                    "attempt": str(t.attempt),
                     "passed": _format_scalar(t.passed),
                     "score": f"{t.score:.4f}",
                     "total_steps": str(t.total_steps),
@@ -430,7 +456,8 @@ class CsvExperimentTracker:
                 self.tasks_csv_path,
                 TASK_COLUMNS,
                 task_rows,
-                ("run_id", "task_id"),
+                ("run_id", "task_id", "attempt"),
+                default_keys={"attempt": "1"},
             )
         return self.runs_csv_path, self.tasks_csv_path
 
@@ -524,12 +551,20 @@ def _report_from_dict(data: dict[str, Any]) -> BenchmarkReport:
                 cache_hit_rate_pct=float(t.get("cache_hit_rate_pct", 0.0)),
                 rate_limit_wait_s=float(t.get("rate_limit_wait_s", 0.0)),
                 total_cost_usd=task_cost,
+                attempt=int(t.get("attempt", 1) or 1),
             )
         )
 
     total_cost_usd = extract_reported_cost(data)
     if total_cost_usd is None:
         total_cost_usd = sum_reported_costs(t.total_cost_usd for t in task_reports)
+
+    repeat_raw = data.get("repeat", 1)
+    repeat_val = int(repeat_raw) if repeat_raw else 1
+    unique_raw = data.get("unique_tasks")
+    unique_val = int(unique_raw) if unique_raw is not None else None
+    pass_at_k_raw = data.get("pass_at_k")
+    pass_pow_k_raw = data.get("pass_pow_k")
 
     return BenchmarkReport(
         suite_name=str(data.get("suite_name", "Unknown")),
@@ -546,6 +581,10 @@ def _report_from_dict(data: dict[str, Any]) -> BenchmarkReport:
         total_rate_limit_wait_s=float(data.get("total_rate_limit_wait_s", 0.0)),
         total_cost_usd=total_cost_usd,
         config=dict(data.get("config") or {}),
+        repeat=repeat_val,
+        unique_tasks=unique_val,
+        pass_at_k=float(pass_at_k_raw) if pass_at_k_raw is not None else None,
+        pass_pow_k=float(pass_pow_k_raw) if pass_pow_k_raw is not None else None,
     )
 
 
@@ -833,6 +872,15 @@ def _format_task_cell(task_row: Mapping[str, str] | None) -> str:
     return status
 
 
+def _format_task_cell_group(task_rows: Sequence[Mapping[str, str]] | None) -> str:
+    if not task_rows:
+        return "—"
+    if len(task_rows) == 1:
+        return _format_task_cell(task_rows[0])
+    passed_count = sum(1 for row in task_rows if row.get("passed") == "true")
+    return f"{passed_count}/{len(task_rows)} PASS"
+
+
 def format_experiments_markdown(
     runs: Sequence[Mapping[str, str]],
     task_rows: Sequence[Mapping[str, str]] = (),
@@ -843,12 +891,15 @@ def format_experiments_markdown(
     if not runs:
         return "_No matching experiment runs found._"
 
+    show_repeat = any((r.get("pass_at_k") or r.get("pass_pow_k")) for r in runs)
+    repeat_hdr = " pass@k / pass^k |" if show_repeat else ""
+    repeat_align = " :--- |" if show_repeat else ""
     show_cost = any(extract_reported_cost(r) is not None for r in runs)
     cost_hdr = " Cost |" if show_cost else ""
     cost_align = " :--- |" if show_cost else ""
     lines = [
-        f"| Run | Version | Model | Preset | Pass Rate | Mean Score | Steps | Duration | Cache Hit |{cost_hdr}",
-        f"| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |{cost_align}",
+        f"| Run | Version | Model | Preset | Pass Rate |{repeat_hdr} Mean Score | Steps | Duration | Cache Hit |{cost_hdr}",
+        f"| :--- | :--- | :--- | :--- | :--- |{repeat_align} :--- | :--- | :--- | :--- |{cost_align}",
     ]
     for r in runs:
         run_label = f"`{r.get('run_name') or r.get('run_id', '')}`"
@@ -861,6 +912,12 @@ def format_experiments_markdown(
         total = r.get("total_tasks", "0")
         pass_pct = r.get("pass_rate", "0.00")
         pass_cell = f"**{passed}/{total} ({pass_pct}%)**"
+        if show_repeat:
+            pk = r.get("pass_at_k") or ""
+            ppk = r.get("pass_pow_k") or ""
+            rep_cell = f" `{pk}%` / `{ppk}%` |" if (pk or ppk) else " — |"
+        else:
+            rep_cell = ""
         score = f"`{r['mean_score']}`" if r.get("mean_score") else "—"
         steps = f"`{r['total_steps']}`" if r.get("total_steps") else "—"
         duration = _format_duration_compact(r.get("duration_s", ""))
@@ -870,15 +927,17 @@ def format_experiments_markdown(
             f" {f'`${cost_val:.4f}`' if cost_val is not None else '—'} |" if show_cost else ""
         )
         lines.append(
-            f"| {run_label} | {ver} | {model} | {preset} | {pass_cell} | {score} | {steps} | {duration} | {cache} |{cost_cell}"
+            f"| {run_label} | {ver} | {model} | {preset} | {pass_cell} |{rep_cell} {score} | {steps} | {duration} | {cache} |{cost_cell}"
         )
 
     run_ids = [r.get("run_id", "") for r in runs]
     relevant_tasks = [t for t in task_rows if t.get("run_id") in set(run_ids)]
     if include_tasks and relevant_tasks:
-        by_task: dict[str, dict[str, Mapping[str, str]]] = {}
+        by_task: dict[str, dict[str, list[Mapping[str, str]]]] = {}
         for t in relevant_tasks:
-            by_task.setdefault(t.get("task_id", ""), {})[t.get("run_id", "")] = t
+            by_task.setdefault(t.get("task_id", ""), {}).setdefault(t.get("run_id", ""), []).append(
+                t
+            )
 
         lines.extend(["", "### Per-Task Breakdown", ""])
         header_cols = ["Task"] + [f"`{r.get('run_name') or r.get('run_id', '')}`" for r in runs]
@@ -886,7 +945,9 @@ def format_experiments_markdown(
         lines.append("| " + " | ".join(":---" for _ in header_cols) + " |")
         for task_id in sorted(by_task):
             per_run = by_task[task_id]
-            cells = [f"`{task_id}`"] + [_format_task_cell(per_run.get(rid)) for rid in run_ids]
+            cells = [f"`{task_id}`"] + [
+                _format_task_cell_group(per_run.get(rid)) for rid in run_ids
+            ]
             lines.append("| " + " | ".join(cells) + " |")
 
     return "\n".join(lines)

@@ -44,6 +44,9 @@ git clone --depth 1 https://github.com/datacurve-ai/deep-swe datasets/deep-swe
 # Run the suite inside Docker
 uv run microharness --benchmark deepswe-mini --docker
 
+# Run tasks concurrently (--jobs) or across repeated trials (--repeat) for pass@k / pass^k
+uv run microharness --benchmark deepswe-mini --jobs 4 --repeat 3 --docker
+
 # Run a single task with custom budgets
 uv run microharness --benchmark deepswe-mini --task aiomonitor --max-steps 500 --timeout 7200 --docker
 
@@ -60,7 +63,7 @@ Benchmark runs automatically upsert run-level summaries (`~/.microharness/experi
 
 - `harness_version`, `git_commit`, dirty state
 - Active `preset`, `subagents`, model configuration
-- Pass/fail scores, durations, token/cache telemetry, and provider-reported USD cost (`total_cost_usd`, including backfill recovery from saved `trace.json` telemetry)
+- Pass/fail scores, `repeat` / `attempt` / `pass@k` / `pass^k`, durations, token/cache telemetry, and provider-reported USD cost (`total_cost_usd`, including backfill recovery from saved `trace.json` telemetry)
 
 ```bash
 # Inspect recent benchmark runs

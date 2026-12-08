@@ -404,6 +404,9 @@ Run the lightweight 5-task sanity test suite before launching heavy benchmarks:
 # Run the entire Mini-SWE sanity benchmark suite:
 uv run microharness --benchmark mini-swe
 
+# Run concurrently (--jobs) or repeat each task (--repeat) to measure pass@k / pass^k:
+uv run microharness --benchmark mini-swe --jobs 4 --repeat 3
+
 # Filter to a specific challenge (e.g. rate_limiter or query_builder):
 uv run microharness --benchmark mini-swe --task rate_limiter
 
@@ -445,6 +448,9 @@ git clone --depth 1 https://github.com/datacurve-ai/deep-swe datasets/deep-swe
 
 # Run the entire 16-task DeepSWE-mini benchmark suite in Docker:
 uv run main.py --benchmark deepswe-mini --docker
+
+# Run concurrently across containers and compute pass@k / pass^k:
+uv run main.py --benchmark deepswe-mini --jobs 4 --repeat 3 --docker
 
 # Run a specific task with custom step & timeout budgets:
 uv run main.py --benchmark deepswe-mini --task aiomonitor --max-steps 500 --timeout 7200 --docker

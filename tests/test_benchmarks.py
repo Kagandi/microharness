@@ -1098,6 +1098,196 @@ class TestMiniSWEBenchmarks(unittest.TestCase):
         self.assertEqual(resumed.tasks[1].total_cost_usd, 0.0115)
         self.assertEqual(resumed.total_cost_usd, 0.04)
 
+    def test_repeat_computes_pass_at_k_and_pass_pow_k_and_resumes_by_attempt(self):
+        """Invariant: --repeat expands trials deterministically, computes pass@k / pass^k, and resumes per (task_id, attempt)."""
+        task1, eval1 = create_rate_limiter_task()
+        task2, eval2 = create_circular_serializer_task()
+        task3, eval3 = create_auth_middleware_task()
+
+        # Sequence per task (repeat=3):
+        # task1: False, True, False (pass@3 hit, pass^3 miss)
+        # task2: True, True, True    (pass@3 hit, pass^3 hit)
+        # task3: False, False, error (both miss; attempt 3 errored -> rerun on resume)
+        outcomes: list[tuple[bool, str, float]] = [
+            (False, "completed", 0.0),
+            (True, "completed", 1.0),
+            (False, "completed", 0.5),
+            (True, "completed", 1.0),
+            (True, "completed", 1.0),
+            (True, "completed", 1.0),
+            (False, "completed", 0.0),
+            (False, "completed", 0.0),
+            (False, "error", 0.0),
+        ]
+        call_idx = 0
+
+        class SeqHarness:
+            def run(self, task: Task) -> RunResult:
+                nonlocal call_idx
+                passed, reason, score = outcomes[call_idx]
+                call_idx += 1
+                return RunResult(
+                    task_id=task.id,
+                    passed=passed,
+                    score=score,
+                    total_steps=0 if reason == "error" else 2,
+                    duration_s=1.0,
+                    finish_reason=reason,
+                    trace_path=f"{task.id}_{call_idx}.json",
+                    workspace_path="",
+                    total_cost_usd=0.01,
+                )
+
+        report = run_benchmark_suite(
+            harness_factory=lambda _ev: SeqHarness(),
+            tasks=[(task1, eval1), (task2, eval2), (task3, eval3)],
+            suite_name="Mini-SWE",
+            output_dir=self.tmp_dir,
+            verbose=False,
+            repeat=3,
+        )
+
+        self.assertEqual(report.repeat, 3)
+        self.assertEqual(report.unique_tasks, 3)
+        self.assertEqual(report.total_tasks, 9)
+        self.assertEqual(report.passed_tasks, 4)
+        self.assertEqual(report.pass_at_k, 66.67)
+        self.assertEqual(report.pass_pow_k, 33.33)
+        self.assertEqual(
+            [(t.task_id, t.attempt) for t in report.tasks],
+            [
+                (task1.id, 1),
+                (task1.id, 2),
+                (task1.id, 3),
+                (task2.id, 1),
+                (task2.id, 2),
+                (task2.id, 3),
+                (task3.id, 1),
+                (task3.id, 2),
+                (task3.id, 3),
+            ],
+        )
+        md = report.to_markdown()
+        self.assertIn("- **Repeats:** 3 attempt(s) x 3 task(s)", md)
+        self.assertIn("- **pass@3:** 66.7%", md)
+        self.assertIn("- **pass^3:** 33.3%", md)
+        self.assertIn("| Task ID | Attempt | Status |", md)
+
+        # Resume should ONLY rerun (task3, attempt=3) which had finish_reason="error".
+        rerun_targets: list[str] = []
+
+        class ResumeHarness:
+            def run(self, task: Task) -> RunResult:
+                rerun_targets.append(task.id)
+                return RunResult(
+                    task_id=task.id,
+                    passed=True,
+                    score=1.0,
+                    total_steps=3,
+                    duration_s=1.0,
+                    finish_reason="completed",
+                    trace_path="resumed.json",
+                    workspace_path="",
+                    total_cost_usd=0.02,
+                )
+
+        resumed = run_benchmark_suite(
+            harness_factory=lambda _ev: ResumeHarness(),
+            tasks=[(task1, eval1), (task2, eval2), (task3, eval3)],
+            suite_name="Mini-SWE",
+            output_dir=self.tmp_dir,
+            verbose=False,
+            resume=True,
+            repeat=3,
+        )
+        self.assertEqual(rerun_targets, [task3.id])
+        self.assertEqual(resumed.passed_tasks, 5)
+        self.assertEqual(resumed.pass_at_k, 100.0)
+        self.assertEqual(resumed.pass_pow_k, 33.33)
+
+    def test_parallel_jobs_runs_concurrently_and_preserves_deterministic_order(self):
+        """Invariant: jobs > 1 executes trials concurrently, isolates Task copies, and orders output deterministically."""
+        import threading
+
+        task1, eval1 = create_rate_limiter_task()
+        task2, eval2 = create_circular_serializer_task()
+        task3, eval3 = create_auth_middleware_task()
+
+        barrier = threading.Barrier(3, timeout=3.0)
+
+        class ConcurrentHarness:
+            def run(self, task: Task) -> RunResult:
+                # Proves all 3 run concurrently; sequential execution would BrokenBarrierError.
+                barrier.wait()
+                # Mutating isolated task copy must not affect siblings.
+                task.initial_files["mutated.txt"] = "x"
+                return RunResult(
+                    task_id=task.id,
+                    passed=True,
+                    score=1.0,
+                    total_steps=1,
+                    duration_s=0.1,
+                    finish_reason="completed",
+                    trace_path=f"{task.id}.json",
+                    workspace_path="",
+                    total_cost_usd=0.005,
+                )
+
+        report = run_benchmark_suite(
+            harness_factory=lambda _ev: ConcurrentHarness(),
+            tasks=[(task1, eval1), (task2, eval2), (task3, eval3)],
+            suite_name="Mini-SWE",
+            output_dir=self.tmp_dir,
+            verbose=False,
+            jobs=3,
+        )
+
+        self.assertEqual([t.task_id for t in report.tasks], [task1.id, task2.id, task3.id])
+        self.assertEqual(report.passed_tasks, 3)
+        self.assertEqual(report.total_cost_usd, 0.015)
+        self.assertNotIn("mutated.txt", task1.initial_files)
+
+    def test_runner_and_cli_reject_invalid_jobs_and_repeat_values(self):
+        """Invariant: non-positive or boolean jobs/repeat values raise ValueError instead of silent fallback."""
+        from main import _build_arg_parser, _resolve_benchmark_jobs_and_repeat, _resolve_cli_context
+
+        task1, eval1 = create_rate_limiter_task()
+        for bad in (0, -2, True, False):
+            with self.subTest(bad_jobs=bad):
+                with self.assertRaises(ValueError):
+                    run_benchmark_suite(
+                        harness_factory=lambda _e: MagicMock(),
+                        tasks=[(task1, eval1)],
+                        verbose=False,
+                        jobs=bad,  # type: ignore[arg-type]
+                    )
+            with self.subTest(bad_repeat=bad):
+                with self.assertRaises(ValueError):
+                    run_benchmark_suite(
+                        harness_factory=lambda _e: MagicMock(),
+                        tasks=[(task1, eval1)],
+                        verbose=False,
+                        repeat=bad,  # type: ignore[arg-type]
+                    )
+
+        parser = _build_arg_parser()
+        args = parser.parse_args(
+            [
+                "--benchmark",
+                "mini-swe",
+                "--jobs",
+                "4",
+                "--repeat",
+                "3",
+                "--dir",
+                self.tmp_dir,
+                "--global-dir",
+                self.tmp_dir,
+            ]
+        )
+        ctx = _resolve_cli_context(args)
+        self.assertEqual(_resolve_benchmark_jobs_and_repeat(ctx), (4, 3))
+
 
 if __name__ == "__main__":
     unittest.main()
