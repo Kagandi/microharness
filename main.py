@@ -355,6 +355,24 @@ def _add_benchmark_arguments(parser: argparse.ArgumentParser) -> None:
         help="Filter benchmark tasks by ID or comma-separated IDs (e.g. 'textual,termenv')",
     )
     parser.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help=(
+            "Number of benchmark trials to run concurrently "
+            f"(default: {get_default('benchmark_jobs')} or from config)"
+        ),
+    )
+    parser.add_argument(
+        "--repeat",
+        type=int,
+        default=None,
+        help=(
+            "Number of repeated attempts per benchmark task for pass@k / pass^k "
+            f"(default: {get_default('benchmark_repeat')} or from config)"
+        ),
+    )
+    parser.add_argument(
         "--demo",
         choices=["calculator", "greeting"],
         default=None,
@@ -739,18 +757,47 @@ class CliContext:
     def mcp_mode(self) -> str | None:
         return self.plugin_args.get("mcp_mode")
 
+    def _isolated_model(self) -> Model:
+        """Builds a fresh isolated model instance for concurrent benchmark workers when possible."""
+        if self.model_spec is None:
+            return self.model
+        registry = load_provider_registry(
+            global_dir=self.global_dir,
+            project_dir=self.target_dir,
+            inline_providers=self.config.get("providers"),
+            plugin_providers=self.plugin_provider_profiles,
+        )
+        try:
+            return build_model_from_spec(
+                self.model_spec,
+                config=self.config,
+                registry=registry,
+                cache_ttl=self.cache_ttl,
+                reasoning_effort=self.reasoning_effort,
+                global_dir=self.global_dir,
+                model_providers=self.model_providers,
+            )
+        except Exception:
+            return self.model
+
     def harness(
         self,
         evaluator: Evaluator | None = None,
         sandbox: bool = True,
         *,
         include_workspace: bool = True,
+        isolate_model: bool = False,
+        verbose_override: bool | None = None,
     ) -> Harness:
-        """Builds a harness for this context, resetting a reusable model between tasks."""
-        if isinstance(self.model, ResettableModel):
-            self.model.reset()
+        """Builds a harness for this context, resetting or isolating the model between tasks."""
+        if isolate_model:
+            active_model = self._isolated_model()
+        else:
+            active_model = self.model
+            if isinstance(active_model, ResettableModel):
+                active_model.reset()
         harness = Harness(
-            model=self.model,
+            model=active_model,
             workspace_dir=self.target_dir if include_workspace else None,
             global_dir=self.global_dir,
             runs_dir=self.runs_dir,
@@ -771,7 +818,7 @@ class CliContext:
             model_providers=self.model_providers,
             auth_flows=self.auth_flows,
             plugin_provider_profiles=self.plugin_provider_profiles,
-            verbose=self.verbose,
+            verbose=self.verbose if verbose_override is None else verbose_override,
             permission_mode=self.permission_mode,
             docker_memory=self.docker_memory,
             docker_cpus=self.docker_cpus,
@@ -910,6 +957,47 @@ def _normalize_optional_str(value: Any) -> str | None:
     return stripped or None
 
 
+def _resolve_positive_benchmark_int(raw: Any, default_key: str, label: str) -> int:
+    value = get_default(default_key) if raw is None else raw
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"--{label} must be a positive integer (>= 1), got {value!r}.")
+    return int(value)
+
+
+def _resolve_benchmark_jobs_and_repeat(context: CliContext) -> tuple[int, int]:
+    args = context.args
+    raw_jobs = getattr(args, "jobs", None) if args is not None else None
+    if raw_jobs is None:
+        raw_jobs = context.config.get("benchmark_jobs")
+    raw_repeat = getattr(args, "repeat", None) if args is not None else None
+    if raw_repeat is None:
+        raw_repeat = context.config.get("benchmark_repeat")
+    return (
+        _resolve_positive_benchmark_int(raw_jobs, "benchmark_jobs", "jobs"),
+        _resolve_positive_benchmark_int(raw_repeat, "benchmark_repeat", "repeat"),
+    )
+
+
+def _make_benchmark_harness_factory(
+    context: CliContext,
+    *,
+    jobs: int,
+) -> Callable[[Evaluator], Harness]:
+    if jobs > 1:
+        if context.model_spec is None:
+            print(
+                "⚠️ Warning: Model isolation requires model_spec; sharing context.model across concurrent workers.",
+                file=sys.stderr,
+            )
+        return lambda evaluator: context.harness(
+            evaluator,
+            include_workspace=False,
+            isolate_model=True,
+            verbose_override=False,
+        )
+    return lambda evaluator: context.harness(evaluator, include_workspace=False)
+
+
 def _run_mini_swe(context: CliContext) -> None:
     """Runs the bundled Mini-SWE suite."""
     from benchmarks.experiments import CsvExperimentTracker
@@ -918,6 +1006,7 @@ def _run_mini_swe(context: CliContext) -> None:
 
     assert context.args is not None
     args = context.args
+    jobs, repeat = _resolve_benchmark_jobs_and_repeat(context)
     suite = get_mini_swe_suite(task_filter=args.task)
     if not suite:
         print(f"❌ No benchmark tasks found matching filter: '{args.task}'")
@@ -949,15 +1038,23 @@ def _run_mini_swe(context: CliContext) -> None:
         if context.bash_timeout is not None:
             task.bash_timeout = context.bash_timeout
 
+    meta = _benchmark_metadata(context, docker=docker_active_any)
+    if jobs > 1:
+        meta["jobs"] = jobs
+    if repeat > 1:
+        meta["repeat"] = repeat
+
     run_benchmark_suite(
-        harness_factory=lambda evaluator: context.harness(evaluator, include_workspace=False),
+        harness_factory=_make_benchmark_harness_factory(context, jobs=jobs),
         tasks=suite,
         suite_name="Mini-SWE",
         output_dir=context.runs_dir,
         verbose=True,
         resume=bool(args.resume),
-        config=_benchmark_metadata(context, docker=docker_active_any),
+        config=meta,
         tracker=CsvExperimentTracker(context.global_dir),
+        jobs=jobs,
+        repeat=repeat,
     )
 
 
@@ -969,6 +1066,7 @@ def _run_deepswe_mini(context: CliContext) -> None:
 
     assert context.args is not None
     args = context.args
+    jobs, repeat = _resolve_benchmark_jobs_and_repeat(context)
     dataset_dir = _resolve_deepswe_dataset(context.target_dir or Path.cwd())
     if dataset_dir is None:
         print("❌ DeepSWE dataset not found at datasets/deep-swe/tasks")
@@ -1003,15 +1101,23 @@ def _run_deepswe_mini(context: CliContext) -> None:
         if context.bash_timeout is not None:
             task.bash_timeout = context.bash_timeout
 
+    meta = _benchmark_metadata(context, docker=True)
+    if jobs > 1:
+        meta["jobs"] = jobs
+    if repeat > 1:
+        meta["repeat"] = repeat
+
     run_benchmark_suite(
-        harness_factory=lambda evaluator: context.harness(evaluator, include_workspace=False),
+        harness_factory=_make_benchmark_harness_factory(context, jobs=jobs),
         tasks=suite,
         suite_name="DeepSWE-mini",
         output_dir=context.runs_dir,
         verbose=True,
         resume=bool(args.resume),
-        config=_benchmark_metadata(context, docker=True),
+        config=meta,
         tracker=CsvExperimentTracker(context.global_dir),
+        jobs=jobs,
+        repeat=repeat,
     )
 
 
