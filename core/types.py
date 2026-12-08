@@ -942,6 +942,8 @@ class Task:
     allow_network_tools: bool = True
     bash_timeout: float | None = None
     max_cost_usd: float | None = None
+    max_context_tokens: int | None = None
+    trigger_ratio: float | None = None
 
 
 @dataclass

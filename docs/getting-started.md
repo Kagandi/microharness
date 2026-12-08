@@ -192,7 +192,7 @@ uv run microharness --demo greeting
 | `--code-mode` | Enable standalone Python `code_mode` for batching local and plugin tools |
 | `--no-mcp`, `--mcp-mode {progressive,direct,code_mode}` | Disable MCP or choose MCP/Code Mode exposure |
 | `--background-shell`, `--no-background-shell` | Enable or disable background shell process tools (`bg_start`, `bg_status`, `bg_write`, `bg_kill`) |
-| `--benchmark {mini-swe,calculator,all,deepswe-mini}` | Run a benchmark suite (`--task` filters by comma-separated ID or `!exclude`) |
+| `--benchmark {mini-swe,compaction-stress,calculator,all,deepswe-mini}` | Run a benchmark suite (`--task` filters by comma-separated ID or `!exclude`) |
 | `--jobs N` | Run benchmark trials concurrently across `N` workers (`benchmark_jobs`, default `1`) |
 | `--repeat K` | Repeat each benchmark task `K` times to compute `pass@k` and `pass^k` (`benchmark_repeat`, default `1`) |
 | `--demo {calculator,greeting}` | Run a built-in educational demo |

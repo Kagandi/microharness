@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import sys
 import time
 import uuid
@@ -1558,6 +1559,8 @@ class Harness:
         allow_network_tools: bool | None = None,
         bash_timeout: float | None = None,
         initial_images: Sequence[ContentPart] | None = None,
+        max_context_tokens: int | None = None,
+        trigger_ratio: float | None = None,
     ) -> tuple[Environment, ToolRegistry, Memory, Tracer, AgentLoop, Path]:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         run_id = f"{task_id}_{timestamp}_{uuid.uuid4().hex[:6]}"
@@ -1696,11 +1699,33 @@ class Harness:
             if initial_images
             else effective_instruction
         )
+        effective_max_context = self.max_context_tokens
+        if max_context_tokens is not None:
+            if isinstance(max_context_tokens, bool) or max_context_tokens <= 0:
+                raise ValueError(
+                    f"max_context_tokens must be a positive integer, got {max_context_tokens!r}"
+                )
+            effective_max_context = (
+                min(effective_max_context, max_context_tokens)
+                if effective_max_context > 0
+                else max_context_tokens
+            )
+        effective_trigger_ratio = self.trigger_ratio
+        if trigger_ratio is not None:
+            if (
+                isinstance(trigger_ratio, bool)
+                or not math.isfinite(float(trigger_ratio))
+                or float(trigger_ratio) <= 0.0
+                or float(trigger_ratio) > 1.0
+            ):
+                raise ValueError(f"trigger_ratio must be in (0, 1], got {trigger_ratio!r}")
+            effective_trigger_ratio = float(trigger_ratio)
+
         memory = Memory(
             system_prompt=active_system_prompt,
             user_prompt=initial_user_prompt,
-            max_context_tokens=self.max_context_tokens,
-            trigger_ratio=self.trigger_ratio,
+            max_context_tokens=effective_max_context,
+            trigger_ratio=effective_trigger_ratio,
         )
         task = Task(
             id=task_id,
@@ -1725,6 +1750,7 @@ class Harness:
         if isinstance(subagent_tool, SubagentTool):
             subagent_tool.run_dir_getter = lambda: run_dir
             subagent_tool.max_context_tokens_getter = lambda: memory.max_context_tokens
+            subagent_tool.trigger_ratio = memory.trigger_ratio
             subagent_tool.on_file_modified = memory.record_modified_file
 
         return env, tool_registry, memory, tracer, loop, run_dir
@@ -1815,6 +1841,8 @@ class Harness:
             allow_network_tools=effective_allow_network,
             bash_timeout=effective_bash_timeout,
             initial_images=task.images,
+            max_context_tokens=task.max_context_tokens,
+            trigger_ratio=task.trigger_ratio,
         )
 
         subagent_tool = tool_registry.get("subagent")
@@ -1911,6 +1939,7 @@ class Harness:
             trace_telemetry["total_completion_tokens"] = attr.total_usage.completion_tokens
             trace_telemetry["total_cached_tokens"] = attr.total_usage.cached_tokens
             trace_telemetry["cache_hit_rate_pct"] = attr.total_usage.cache_hit_rate_pct
+            trace_telemetry["compactions"] = sum(1 for s in tracer.steps if s.compaction_applied)
             if attr.total_cost_usd is not None:
                 trace_telemetry["total_cost_usd"] = attr.total_cost_usd
             elif start_cost is not None:

@@ -688,6 +688,7 @@ Fast dev prompt.
     def test_repo_example_presets_load_cleanly(self):
         examples_dir = Path(__file__).resolve().parent.parent / "examples" / "presets"
         expected = {
+            "compaction-stress": (set(), set()),
             "hy4-skilled": (set(), {"adversarial-tests", "self-review", "spec-contract"}),
             "hy4-solo": (set(), set()),
             "main-explore": ({"explore"}, set()),
