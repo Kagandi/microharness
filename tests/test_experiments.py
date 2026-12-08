@@ -827,6 +827,117 @@ class TestExperimentTracking(unittest.TestCase):
         self.assertIn("Cost", list_out)
         self.assertIn("$0.0285", list_out)
 
+    def test_repeat_columns_legacy_attempt_dedup_and_markdown_grouping(self):
+        """Invariant: multi-attempt runs record pass@k/pass^k, migrate missing attempt keys cleanly, and format N/K PASS."""
+        tracker = CsvExperimentTracker(self.tmp_dir / "global")
+        run_dir = self.tmp_dir / "rep-exp"
+
+        # Seed a legacy tasks CSV row lacking the 'attempt' column to verify deduplicated migration.
+        tracker.tasks_csv_path.parent.mkdir(parents=True, exist_ok=True)
+        with tracker.tasks_csv_path.open("w", encoding="utf-8", newline="") as handle:
+            legacy_cols = [c for c in TASK_COLUMNS if c != "attempt"]
+            writer = csv.DictWriter(handle, fieldnames=legacy_cols)
+            writer.writeheader()
+            writer.writerow(
+                {
+                    "run_id": "rep-1",
+                    "run_name": "rep-exp",
+                    "timestamp_utc": "2026-12-08T10:00:00Z",
+                    "suite_name": "Mini-SWE",
+                    "task_id": "rate_limiter",
+                    "passed": "false",
+                    "score": "0.0000",
+                    "total_steps": "3",
+                    "duration_s": "1.00",
+                    "finish_reason": "completed",
+                }
+            )
+
+        report = BenchmarkReport(
+            suite_name="Mini-SWE",
+            total_tasks=4,
+            passed_tasks=3,
+            pass_rate=75.0,
+            mean_score=0.75,
+            total_duration_s=10.0,
+            repeat=2,
+            unique_tasks=2,
+            pass_at_k=100.0,
+            pass_pow_k=50.0,
+            tasks=[
+                TaskReport(
+                    task_id="rate_limiter",
+                    attempt=1,
+                    passed=False,
+                    score=0.0,
+                    total_steps=3,
+                    duration_s=2.0,
+                    finish_reason="completed",
+                    trace_path="t1_1.json",
+                    workspace_path="",
+                ),
+                TaskReport(
+                    task_id="rate_limiter",
+                    attempt=2,
+                    passed=True,
+                    score=1.0,
+                    total_steps=2,
+                    duration_s=2.0,
+                    finish_reason="completed",
+                    trace_path="t1_2.json",
+                    workspace_path="",
+                ),
+                TaskReport(
+                    task_id="query_builder",
+                    attempt=1,
+                    passed=True,
+                    score=1.0,
+                    total_steps=2,
+                    duration_s=2.0,
+                    finish_reason="completed",
+                    trace_path="t2_1.json",
+                    workspace_path="",
+                ),
+                TaskReport(
+                    task_id="query_builder",
+                    attempt=2,
+                    passed=True,
+                    score=1.0,
+                    total_steps=2,
+                    duration_s=2.0,
+                    finish_reason="completed",
+                    trace_path="t2_2.json",
+                    workspace_path="",
+                ),
+            ],
+            config={"model": "m1", "timestamp_utc": "2026-12-08T10:00:00Z"},
+        )
+        tracker.record_run(report, output_dir=run_dir, run_id="rep-1")
+
+        runs = load_experiment_runs(tracker.runs_csv_path)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["repeat"], "2")
+        self.assertEqual(runs[0]["pass_at_k"], "100.00")
+        self.assertEqual(runs[0]["pass_pow_k"], "50.00")
+
+        task_rows = load_experiment_tasks(tracker.tasks_csv_path, run_ids=["rep-1"])
+        self.assertEqual(len(task_rows), 4)
+        self.assertEqual(
+            [(r["task_id"], r["attempt"], r["passed"]) for r in task_rows],
+            [
+                ("rate_limiter", "1", "false"),
+                ("rate_limiter", "2", "true"),
+                ("query_builder", "1", "true"),
+                ("query_builder", "2", "true"),
+            ],
+        )
+
+        md = format_experiments_markdown(runs, task_rows)
+        self.assertIn("pass@k / pass^k", md)
+        self.assertIn("`100.00%` / `50.00%`", md)
+        self.assertIn("| `rate_limiter` | 1/2 PASS |", md)
+        self.assertIn("| `query_builder` | 2/2 PASS |", md)
+
 
 if __name__ == "__main__":
     unittest.main()
