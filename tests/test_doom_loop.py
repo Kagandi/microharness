@@ -402,6 +402,171 @@ class TestDoomLoopHook(unittest.TestCase):
         finally:
             child_env.teardown()
 
+    def test_error_signature_anti_thrash_catches_varying_edits_and_resets_on_pass_or_new_error(
+        self,
+    ):
+        """Invariant: identical normalized error signatures across intervening edits nudge then halt, while passing checks or distinct errors reset the streak."""
+        self.env.write_file("mod.py", "x = 0\n")
+
+        # 1. Persistent normalized error across alternating file edits + shifting line numbers/timings
+        script_persist = []
+        for i in range(1, 7):
+            script_persist.append(
+                (
+                    f"Edit {i}",
+                    [
+                        ToolCall(
+                            id=f"w{i}",
+                            name="write_file",
+                            arguments={"path": "mod.py", "content": f"x = {i}\n"},
+                        )
+                    ],
+                )
+            )
+            script_persist.append(
+                (
+                    f"Verify {i}",
+                    [
+                        ToolCall(
+                            id=f"b{i}",
+                            name="bash",
+                            arguments={
+                                "command": (
+                                    f"python -c \"import sys; print('FAILED mod.py:{i * 10}: AssertionError: bad value (0.{i}5s)'); sys.exit(1)\""
+                                )
+                            },
+                        )
+                    ],
+                )
+            )
+
+        harness = Harness(
+            model=MockModel(script_persist),
+            workspace_dir=self.workspace,
+            runs_dir=self.runs_dir,
+            sandbox=False,
+            verbose=False,
+        )
+        res_halt = harness.run(Task(id="thrash_halt", instruction="Fix mod.py", max_steps=20))
+        self.assertEqual(res_halt.finish_reason, DOOM_LOOP)
+        # 4th failure (step 8) injects nudge; 5th failure (step 10) blocks with DOOM_LOOP.
+        self.assertEqual(res_halt.total_steps, 10)
+        trace = json.loads(Path(res_halt.trace_path).read_text(encoding="utf-8"))
+        self.assertIn("Repeated identical error signature", trace["steps"][-1]["stop_detail"])
+
+        # 2. A passing verification resets the thrash streak completely, and distinct errors reset too.
+        script_recover = [
+            (
+                "Edit 1",
+                [
+                    ToolCall(
+                        id="w1",
+                        name="write_file",
+                        arguments={"path": "mod.py", "content": "x = 1\n"},
+                    )
+                ],
+            ),
+            (
+                "Fail A1",
+                [
+                    ToolCall(
+                        id="b1",
+                        name="bash",
+                        arguments={
+                            "command": "python -c \"print('Error: alpha at line 1'); raise SystemExit(1)\""
+                        },
+                    )
+                ],
+            ),
+            (
+                "Edit 2",
+                [
+                    ToolCall(
+                        id="w2",
+                        name="write_file",
+                        arguments={"path": "mod.py", "content": "x = 2\n"},
+                    )
+                ],
+            ),
+            (
+                "Fail A2",
+                [
+                    ToolCall(
+                        id="b2",
+                        name="bash",
+                        arguments={
+                            "command": "python -c \"print('Error: alpha at line 99'); raise SystemExit(1)\""
+                        },
+                    )
+                ],
+            ),
+            # Distinct error B resets streak
+            (
+                "Fail B1",
+                [
+                    ToolCall(
+                        id="b3",
+                        name="bash",
+                        arguments={
+                            "command": "python -c \"print('Error: beta'); raise SystemExit(1)\""
+                        },
+                    )
+                ],
+            ),
+            # Passing bash clears signature streak
+            (
+                "Pass",
+                [
+                    ToolCall(
+                        id="ok", name="bash", arguments={"command": "python -c \"print('ok')\""}
+                    )
+                ],
+            ),
+            # Re-encountering Fail A twice more must not trigger thrash_threshold=4
+            (
+                "Fail A3",
+                [
+                    ToolCall(
+                        id="b4",
+                        name="bash",
+                        arguments={
+                            "command": "python -c \"print('Error: alpha at line 3'); raise SystemExit(1)\""
+                        },
+                    )
+                ],
+            ),
+            (
+                "Fail A4",
+                [
+                    ToolCall(
+                        id="b5",
+                        name="bash",
+                        arguments={
+                            "command": "python -c \"print('Error: alpha at line 4'); raise SystemExit(1)\""
+                        },
+                    )
+                ],
+            ),
+            ("Done", []),
+        ]
+        harness_rec = Harness(
+            model=MockModel(script_recover),
+            workspace_dir=self.workspace,
+            runs_dir=self.runs_dir,
+            sandbox=False,
+            verbose=False,
+        )
+        res_rec = harness_rec.run(Task(id="thrash_reset", instruction="Fix mod.py", max_steps=15))
+        self.assertEqual(res_rec.finish_reason, "completed")
+        self.assertTrue(res_rec.passed)
+
+        # 3. Negative validation for thrash_threshold
+        for bad in (-1, True, False):
+            with self.subTest(bad_thrash=bad):
+                if isinstance(bad, bool) or bad < 0:
+                    with self.assertRaises(ValueError):
+                        make_doom_loop_hook(thrash_threshold=bad)  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()

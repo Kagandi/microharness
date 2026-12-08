@@ -822,6 +822,7 @@ class ToolRegistry:
         self.env = env
         self.max_tool_tokens = max_tool_tokens
         self.hooks = hooks if hooks is not None else HookRegistry.with_defaults()
+        self._hook_state: dict[str, Any] = {}
         self._tools: dict[str, Tool] = {}
         self._deferred: set[str] = set()
         self._discoverable_deferred: set[str] = set()
@@ -955,7 +956,12 @@ class ToolRegistry:
             for tool in self.active_tools().values()
         ]
 
-    def dispatch(self, tool_call: ToolCall, step_index: int) -> ToolResult:
+    def bind_hook_state(self, state: dict[str, Any]) -> None:
+        """Shares a loop-scoped hook state dict across pre_tool/post_tool and step hooks."""
+        self._hook_state = state
+
+    def dispatch(self, tool_call: ToolCall, step_index: int = 0) -> ToolResult:
+        hook_state = self._hook_state
         tool = self._tools.get(tool_call.name)
         if not tool:
             return ToolResult(
@@ -998,6 +1004,7 @@ class ToolRegistry:
                 step_index=step_index,
                 modifies_files=modifies,
                 path=target_path,
+                state=hook_state,
             ),
         )
         if pre_outcome.blocked:
@@ -1060,6 +1067,7 @@ class ToolRegistry:
                 step_index=step_index,
                 modifies_files=modifies,
                 path=target_path,
+                state=hook_state,
             ),
         )
         if post_outcome.messages:

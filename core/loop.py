@@ -39,6 +39,9 @@ class AgentLoop:
         )
         self.on_stream: StreamCallback | None = on_stream
         self._hook_state: dict[str, Any] = {}
+        bind_fn = getattr(tools, "bind_hook_state", None)
+        if callable(bind_fn):
+            bind_fn(self._hook_state)
         self.last_post_step_outcome: HookOutcome | None = None
 
     def step(

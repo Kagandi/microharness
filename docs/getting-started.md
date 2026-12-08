@@ -187,6 +187,7 @@ uv run microharness --demo greeting
 | `--inspection-tools` | Also expose read-only `grep`, `glob`, and `git_read` to the main agent |
 | `--trust-project-tools` | Allow project-scoped `.microharness/tools/*.py`, `plugins/`, `mcp_servers`, and command hooks |
 | `--stream`, `--no-stream` | Enable or disable live SSE token streaming (default from config) |
+| `--finish-gate`, `--no-finish-gate` | Require passing verification after edits before `finish` (`finish_verification_gate`, default `false`) |
 | `--code-mode` | Enable standalone Python `code_mode` for batching local and plugin tools |
 | `--no-mcp`, `--mcp-mode {progressive,direct,code_mode}` | Disable MCP or choose MCP/Code Mode exposure |
 | `--background-shell`, `--no-background-shell` | Enable or disable background shell process tools (`bg_start`, `bg_status`, `bg_write`, `bg_kill`) |
