@@ -244,7 +244,7 @@ def _read_csv_rows(csv_path: Path) -> tuple[list[str], list[dict[str, str]]]:
     return header, rows
 
 
-_CSV_LOCK = threading.Lock()
+_CSV_LOCK = threading.RLock()
 
 
 def _upsert_csv_rows(
@@ -450,15 +450,16 @@ class CsvExperimentTracker:
                 }
             )
 
-        _upsert_csv_rows(self.runs_csv_path, RUN_COLUMNS, [run_row], ("run_id",))
-        if task_rows:
-            _upsert_csv_rows(
-                self.tasks_csv_path,
-                TASK_COLUMNS,
-                task_rows,
-                ("run_id", "task_id", "attempt"),
-                default_keys={"attempt": "1"},
-            )
+        with _CSV_LOCK:
+            _upsert_csv_rows(self.runs_csv_path, RUN_COLUMNS, [run_row], ("run_id",))
+            if task_rows:
+                _upsert_csv_rows(
+                    self.tasks_csv_path,
+                    TASK_COLUMNS,
+                    task_rows,
+                    ("run_id", "task_id", "attempt"),
+                    default_keys={"attempt": "1"},
+                )
         return self.runs_csv_path, self.tasks_csv_path
 
 

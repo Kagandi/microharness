@@ -1288,6 +1288,77 @@ class TestMiniSWEBenchmarks(unittest.TestCase):
         ctx = _resolve_cli_context(args)
         self.assertEqual(_resolve_benchmark_jobs_and_repeat(ctx), (4, 3))
 
+    def test_cli_parallel_jobs_and_repeat_wire_isolated_factory_arguments(self):
+        """Invariant: _run_mini_swe forwards jobs/repeat, builds isolated non-verbose harnesses when jobs > 1, and warns if model_spec is absent."""
+        import contextlib
+        import dataclasses
+        import io
+        from unittest.mock import patch
+
+        from main import CliContext, _build_arg_parser, _resolve_cli_context, _run_mini_swe
+
+        parser = _build_arg_parser()
+        args = parser.parse_args(
+            [
+                "--benchmark",
+                "mini-swe",
+                "--task",
+                "rate_limiter",
+                "--jobs",
+                "3",
+                "--repeat",
+                "2",
+                "--dir",
+                self.tmp_dir,
+                "--global-dir",
+                self.tmp_dir,
+            ]
+        )
+        ctx = _resolve_cli_context(args)
+        captured_calls: list[dict] = []
+        harness_kwargs: list[dict] = []
+        stderr_buf = io.StringIO()
+
+        def fake_suite(**kwargs):
+            captured_calls.append(kwargs)
+            kwargs["harness_factory"](MagicMock())
+
+        with (
+            patch("benchmarks.runner.run_benchmark_suite", side_effect=fake_suite),
+            patch.object(
+                CliContext,
+                "harness",
+                side_effect=lambda *a, **kw: harness_kwargs.append(kw) or MagicMock(),
+            ),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            _run_mini_swe(ctx)
+
+        if ctx.model_spec is None:
+            self.assertIn("Model isolation requires model_spec", stderr_buf.getvalue())
+        else:
+            self.assertEqual(stderr_buf.getvalue(), "")
+        self.assertEqual(len(captured_calls), 1)
+        self.assertEqual(captured_calls[0]["jobs"], 3)
+        self.assertEqual(captured_calls[0]["repeat"], 2)
+        self.assertEqual(captured_calls[0]["config"]["jobs"], 3)
+        self.assertEqual(captured_calls[0]["config"]["repeat"], 2)
+        self.assertEqual(len(harness_kwargs), 1)
+        self.assertFalse(harness_kwargs[0]["include_workspace"])
+        self.assertTrue(harness_kwargs[0]["isolate_model"])
+        self.assertFalse(harness_kwargs[0]["verbose_override"])
+
+        # Explicitly removing model_spec must emit the isolation warning.
+        stderr_no_spec = io.StringIO()
+        ctx_no_spec = dataclasses.replace(ctx, model_spec=None)
+        with (
+            patch("benchmarks.runner.run_benchmark_suite", side_effect=fake_suite),
+            patch.object(CliContext, "harness", return_value=MagicMock()),
+            contextlib.redirect_stderr(stderr_no_spec),
+        ):
+            _run_mini_swe(ctx_no_spec)
+        self.assertIn("Model isolation requires model_spec", stderr_no_spec.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

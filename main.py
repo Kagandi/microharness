@@ -976,6 +976,11 @@ def _make_benchmark_harness_factory(
     jobs: int,
 ) -> Callable[[Evaluator], Harness]:
     if jobs > 1:
+        if context.model_spec is None:
+            print(
+                "⚠️ Warning: Model isolation requires model_spec; sharing context.model across concurrent workers.",
+                file=sys.stderr,
+            )
         return lambda evaluator: context.harness(
             evaluator,
             include_workspace=False,

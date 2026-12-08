@@ -22,6 +22,10 @@ DEFAULT_BENCHMARK_JOBS: int = int(_DEFAULTS["benchmark_jobs"])
 DEFAULT_BENCHMARK_REPEAT: int = int(_DEFAULTS["benchmark_repeat"])
 
 
+class _BenchmarkHalted(Exception):
+    """Internal control-flow signal raised before a queued worker starts after a halt."""
+
+
 def _validate_positive_int(value: int, name: str) -> int:
     """Validates a positive integer runtime parameter, rejecting booleans and non-positives."""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -552,6 +556,12 @@ def run_benchmark_suite(
                     print(
                         f"🔄 Resuming {suite_name}: {len(retained_tasks_map)} trial(s) already completed in previous run (retaining results)."
                     )
+                    max_retained_attempt = max((att for _, att in retained_tasks_map), default=1)
+                    if max_retained_attempt > repeat:
+                        print(
+                            f"⚠️ Warning: Previous report includes attempt(s) up to {max_retained_attempt}, "
+                            f"but repeat={repeat}; pass --repeat {max_retained_attempt} to resume all attempts."
+                        )
             except Exception as exc:
                 if verbose:
                     print(
@@ -634,7 +644,7 @@ def run_benchmark_suite(
         ) -> tuple[int, Task, int, RunResult, str | None]:
             slot, task, evaluator, attempt = spec
             if stop_event.is_set():
-                raise RuntimeError("Benchmark halted before trial start")
+                raise _BenchmarkHalted()
             if verbose:
                 att_str = f" [attempt {attempt}/{repeat}]" if repeat > 1 else ""
                 with io_lock:
@@ -668,7 +678,7 @@ def run_benchmark_suite(
                         slot, task, _, attempt = future_to_spec.pop(fut)
                         try:
                             _, _, _, run_result, halt_reason = fut.result()
-                        except RuntimeError:
+                        except _BenchmarkHalted:
                             continue
 
                         report_item = _task_report_from_run_result(
