@@ -98,6 +98,12 @@ class TaskReport:
     rate_limit_wait_s: float = 0.0
     total_cost_usd: float | None = None
     attempt: int = 1
+    subagent_steps: int = 0
+    subagent_prompt_tokens: int = 0
+    subagent_completion_tokens: int = 0
+    subagent_cached_tokens: int = 0
+    parent_cost_usd: float | None = None
+    subagent_cost_usd: float | None = None
 
 
 @dataclass
@@ -120,6 +126,9 @@ class BenchmarkReport:
     unique_tasks: int | None = None
     pass_at_k: float | None = None
     pass_pow_k: float | None = None
+    total_subagent_steps: int = 0
+    total_parent_cost_usd: float | None = None
+    total_subagent_cost_usd: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -156,6 +165,13 @@ class BenchmarkReport:
             )
         if self.total_cost_usd is not None:
             lines.append(f"- **Total Cost:** ${self.total_cost_usd:.4f}")
+        if self.total_subagent_steps > 0:
+            sub_cost_str = (
+                f", ${self.total_subagent_cost_usd:.4f}"
+                if self.total_subagent_cost_usd is not None
+                else ""
+            )
+            lines.append(f"- **Subagent Steps:** {self.total_subagent_steps}{sub_cost_str}")
         if self.config:
             lines.append("\n## Configuration\n")
             for k, v in sorted(self.config.items()):
@@ -314,6 +330,9 @@ def _build_report(
     overall_hit_rate = round(total_cached / total_prompt * 100.0, 1) if total_prompt > 0 else 0.0
     total_rl_wait = round(sum(t.rate_limit_wait_s for t in task_reports), 2)
     total_cost_usd = sum_reported_costs(t.total_cost_usd for t in task_reports)
+    total_sub_steps = sum(int(getattr(t, "subagent_steps", 0) or 0) for t in task_reports)
+    total_parent_cost = sum_reported_costs(t.parent_cost_usd for t in task_reports)
+    total_sub_cost = sum_reported_costs(t.subagent_cost_usd for t in task_reports)
 
     effective_unique = (
         unique_tasks
@@ -343,6 +362,9 @@ def _build_report(
         unique_tasks=effective_unique,
         pass_at_k=pass_at_k,
         pass_pow_k=pass_pow_k,
+        total_subagent_steps=total_sub_steps,
+        total_parent_cost_usd=total_parent_cost,
+        total_subagent_cost_usd=total_sub_cost,
     )
 
 
@@ -417,6 +439,12 @@ def _task_report_from_run_result(
         rate_limit_wait_s=run_result.rate_limit_wait_s,
         total_cost_usd=coerce_reported_cost(getattr(run_result, "total_cost_usd", None)),
         attempt=attempt,
+        subagent_steps=int(getattr(run_result, "subagent_steps", 0) or 0),
+        subagent_prompt_tokens=int(getattr(run_result, "subagent_prompt_tokens", 0) or 0),
+        subagent_completion_tokens=int(getattr(run_result, "subagent_completion_tokens", 0) or 0),
+        subagent_cached_tokens=int(getattr(run_result, "subagent_cached_tokens", 0) or 0),
+        parent_cost_usd=coerce_reported_cost(getattr(run_result, "parent_cost_usd", None)),
+        subagent_cost_usd=coerce_reported_cost(getattr(run_result, "subagent_cost_usd", None)),
     )
 
 
@@ -551,6 +579,18 @@ def run_benchmark_suite(
                             rate_limit_wait_s=float(t_dict.get("rate_limit_wait_s", 0.0)),
                             total_cost_usd=extract_reported_cost(t_dict),
                             attempt=attempt,
+                            subagent_steps=int(t_dict.get("subagent_steps", 0) or 0),
+                            subagent_prompt_tokens=int(
+                                t_dict.get("subagent_prompt_tokens", 0) or 0
+                            ),
+                            subagent_completion_tokens=int(
+                                t_dict.get("subagent_completion_tokens", 0) or 0
+                            ),
+                            subagent_cached_tokens=int(
+                                t_dict.get("subagent_cached_tokens", 0) or 0
+                            ),
+                            parent_cost_usd=coerce_reported_cost(t_dict.get("parent_cost_usd")),
+                            subagent_cost_usd=coerce_reported_cost(t_dict.get("subagent_cost_usd")),
                         )
                 if verbose and retained_tasks_map:
                     print(

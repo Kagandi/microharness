@@ -938,6 +938,136 @@ class TestExperimentTracking(unittest.TestCase):
         self.assertIn("| `rate_limiter` | 1/2 PASS |", md)
         self.assertIn("| `query_builder` | 2/2 PASS |", md)
 
+    def test_parent_subagent_attribution_and_max_cost_csv_backfill(self):
+        """Invariant: max_cost_usd, subagent step/token rollups, and parent/subagent USD costs persist and backfill cleanly."""
+        runs_root = self.tmp_dir / "runs"
+        global_dir = self.tmp_dir / "global"
+        tracker = CsvExperimentTracker(global_dir)
+
+        exp_dir = runs_root / "attr-exp"
+        trace_file = exp_dir / "t1_dir" / "trace.json"
+        trace_file.parent.mkdir(parents=True, exist_ok=True)
+        trace_file.write_text(
+            json.dumps(
+                {
+                    "task": {"id": "t1", "max_steps": 10},
+                    "finish_reason": "cost_limit",
+                    "total_steps": 3,
+                    "telemetry": {
+                        "total_prompt_tokens": 1200,
+                        "total_completion_tokens": 250,
+                        "total_cached_tokens": 300,
+                        "total_cost_usd": 0.055,
+                        "parent": {
+                            "steps": 3,
+                            "prompt_tokens": 800,
+                            "completion_tokens": 150,
+                            "cached_tokens": 200,
+                            "total_cost_usd": 0.035,
+                        },
+                        "subagents": {
+                            "steps": 4,
+                            "prompt_tokens": 400,
+                            "completion_tokens": 100,
+                            "cached_tokens": 100,
+                            "total_cost_usd": 0.02,
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        report_payload = {
+            "suite_name": "Mini-SWE",
+            "total_tasks": 1,
+            "passed_tasks": 0,
+            "pass_rate": 0.0,
+            "mean_score": 0.0,
+            "total_duration_s": 5.0,
+            "total_prompt_tokens": 1200,
+            "total_completion_tokens": 250,
+            "total_cached_tokens": 300,
+            "cache_hit_rate_pct": 25.0,
+            "config": {
+                "timestamp_utc": "2026-12-08T18:00:00Z",
+                "model": "test-model",
+                "max_cost_usd": 0.05,
+            },
+            "tasks": [
+                {
+                    "task_id": "t1",
+                    "passed": False,
+                    "score": 0.0,
+                    "total_steps": 3,
+                    "duration_s": 5.0,
+                    "finish_reason": "cost_limit",
+                    "trace_path": str(trace_file),
+                    "workspace_path": "",
+                    "prompt_tokens": 1200,
+                    "completion_tokens": 250,
+                    "cached_tokens": 300,
+                    "cache_hit_rate_pct": 25.0,
+                }
+            ],
+        }
+        (exp_dir / "mini_swe_report.json").write_text(json.dumps(report_payload), encoding="utf-8")
+
+        standalone_dir = runs_root / "standalone_attr_20261208_190000_aa11bb"
+        standalone_dir.mkdir(parents=True, exist_ok=True)
+        (standalone_dir / "trace.json").write_text(
+            json.dumps(
+                {
+                    "task": {"id": "s1", "max_steps": 5},
+                    "started_at": "2026-12-08T19:00:00Z",
+                    "finished_at": "2026-12-08T19:00:04Z",
+                    "finish_reason": "completed",
+                    "total_steps": 2,
+                    "eval_result": {"passed": True, "score": 1.0, "feedback": "ok"},
+                    "telemetry": {
+                        "total_prompt_tokens": 500,
+                        "total_completion_tokens": 80,
+                        "total_cached_tokens": 100,
+                        "total_cost_usd": 0.018,
+                        "parent": {"steps": 2, "total_cost_usd": 0.012},
+                        "subagents": {
+                            "steps": 2,
+                            "prompt_tokens": 200,
+                            "completion_tokens": 30,
+                            "cached_tokens": 50,
+                            "total_cost_usd": 0.006,
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        imported = backfill_runs(runs_root, tracker=tracker)
+        self.assertEqual(imported, 2)
+
+        runs = {r["run_name"]: r for r in load_experiment_runs(tracker.runs_csv_path)}
+        self.assertEqual(runs["attr-exp"]["max_cost_usd"], "0.05")
+        self.assertEqual(runs["attr-exp"]["total_cost_usd"], "0.055000")
+
+        tasks = {
+            (t["run_name"], t["task_id"]): t for t in load_experiment_tasks(tracker.tasks_csv_path)
+        }
+        t1 = tasks[("attr-exp", "t1")]
+        self.assertEqual(t1["finish_reason"], "cost_limit")
+        self.assertEqual(t1["subagent_steps"], "4")
+        self.assertEqual(t1["subagent_prompt_tokens"], "400")
+        self.assertEqual(t1["subagent_cached_tokens"], "100")
+        self.assertEqual(t1["subagent_completion_tokens"], "100")
+        self.assertEqual(t1["parent_cost_usd"], "0.035000")
+        self.assertEqual(t1["subagent_cost_usd"], "0.020000")
+        self.assertEqual(t1["total_cost_usd"], "0.055000")
+
+        s1 = tasks[("standalone_attr_20261208_190000_aa11bb", "s1")]
+        self.assertEqual(s1["subagent_steps"], "2")
+        self.assertEqual(s1["subagent_prompt_tokens"], "200")
+        self.assertEqual(s1["parent_cost_usd"], "0.012000")
+        self.assertEqual(s1["subagent_cost_usd"], "0.006000")
+
 
 if __name__ == "__main__":
     unittest.main()

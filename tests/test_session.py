@@ -338,6 +338,54 @@ class TestRunSteps(unittest.TestCase):
         self.assertEqual(outcome.detail, "Repeated identical failing bash call.")
         self.assertEqual(len(tracer.steps), 1)
 
+    def test_run_steps_enforces_max_cost_usd_and_ignores_missing_cost(self):
+        """Invariant: run_steps stops cleanly with cost_limit once spend >= max_cost_usd, and ignores None cost."""
+        from core.session import COST_LIMIT
+
+        loop = _traced_loop(
+            (False, _Trace("step 1")),
+            (False, _Trace("step 2")),
+            (True, _Trace("step 3")),
+        )
+        tracer = FakeTracer()
+        spend = [0.02, 0.055]
+        checks = 0
+
+        def _cost_getter():
+            nonlocal checks
+            checks += 1
+            return spend[min(len(tracer.steps) - 1, len(spend) - 1)] if tracer.steps else 0.0
+
+        outcome = run_steps(
+            MockModel([]),
+            loop,
+            tracer,
+            start_step=1,
+            max_steps=5,
+            max_cost_usd=0.05,
+            cost_getter=_cost_getter,
+        )
+        self.assertFalse(outcome.finished)
+        self.assertEqual(outcome.reason, COST_LIMIT)
+        self.assertEqual(len(tracer.steps), 2)
+        self.assertEqual(loop.step.call_count, 2)
+        self.assertTrue(any("Cost limit reached" in line for line in tracer.logs))
+
+        # Negative case: unreported cost (None) lets run complete normally under max_cost_usd.
+        loop_none = _traced_loop((False, _Trace("s1")), (True, _Trace("done")))
+        tracer_none = FakeTracer()
+        ok = run_steps(
+            MockModel([]),
+            loop_none,
+            tracer_none,
+            start_step=1,
+            max_steps=5,
+            max_cost_usd=0.05,
+            cost_getter=lambda: None,
+        )
+        self.assertTrue(ok.finished)
+        self.assertEqual(ok.reason, "completed")
+
 
 class TestSessionResolution(unittest.TestCase):
     def setUp(self):

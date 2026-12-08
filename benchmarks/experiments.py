@@ -17,7 +17,13 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from core.defaults import load_defaults
 from core.presets import AgentPreset, discover_preset_subagents, resolve_preset
 from core.subagents import BUILTIN_SUBAGENTS, Subagent, discover_subagents
-from core.usage import extract_reported_cost, sum_reported_costs
+from core.usage import (
+    TokenUsage,
+    coerce_reported_cost,
+    extract_reported_cost,
+    normalize_usage,
+    sum_reported_costs,
+)
 
 if TYPE_CHECKING:
     from benchmarks.runner import BenchmarkReport, TaskReport
@@ -50,6 +56,7 @@ RUN_COLUMNS: tuple[str, ...] = (
     "max_context_tokens",
     "trigger_ratio",
     "bash_timeout",
+    "max_cost_usd",
     "docker",
     "task_filter",
     "preset",
@@ -87,13 +94,19 @@ TASK_COLUMNS: tuple[str, ...] = (
     "passed",
     "score",
     "total_steps",
+    "subagent_steps",
     "duration_s",
     "finish_reason",
     "prompt_tokens",
     "cached_tokens",
     "completion_tokens",
     "cache_hit_rate_pct",
+    "subagent_prompt_tokens",
+    "subagent_cached_tokens",
+    "subagent_completion_tokens",
     "rate_limit_wait_s",
+    "parent_cost_usd",
+    "subagent_cost_usd",
     "total_cost_usd",
     "trace_path",
     "patch_path",
@@ -393,6 +406,7 @@ class CsvExperimentTracker:
             "max_context_tokens": _format_scalar(cfg.get("max_context_tokens")),
             "trigger_ratio": _format_scalar(cfg.get("trigger_ratio")),
             "bash_timeout": _format_scalar(cfg.get("bash_timeout")),
+            "max_cost_usd": _format_scalar(cfg.get("max_cost_usd")),
             "docker": _format_scalar(cfg.get("docker")),
             "task_filter": _format_scalar(cfg.get("task_filter")),
             "preset": _format_scalar(cfg.get("preset")),
@@ -435,13 +449,33 @@ class CsvExperimentTracker:
                     "passed": _format_scalar(t.passed),
                     "score": f"{t.score:.4f}",
                     "total_steps": str(t.total_steps),
+                    "subagent_steps": str(int(getattr(t, "subagent_steps", 0) or 0)),
                     "duration_s": f"{t.duration_s:.2f}",
                     "finish_reason": t.finish_reason,
                     "prompt_tokens": str(t.prompt_tokens),
                     "cached_tokens": str(t.cached_tokens),
                     "completion_tokens": str(t.completion_tokens),
                     "cache_hit_rate_pct": f"{t.cache_hit_rate_pct:.1f}",
+                    "subagent_prompt_tokens": str(
+                        int(getattr(t, "subagent_prompt_tokens", 0) or 0)
+                    ),
+                    "subagent_cached_tokens": str(
+                        int(getattr(t, "subagent_cached_tokens", 0) or 0)
+                    ),
+                    "subagent_completion_tokens": str(
+                        int(getattr(t, "subagent_completion_tokens", 0) or 0)
+                    ),
                     "rate_limit_wait_s": f"{t.rate_limit_wait_s:.2f}",
+                    "parent_cost_usd": (
+                        f"{t.parent_cost_usd:.6f}"
+                        if getattr(t, "parent_cost_usd", None) is not None
+                        else ""
+                    ),
+                    "subagent_cost_usd": (
+                        f"{t.subagent_cost_usd:.6f}"
+                        if getattr(t, "subagent_cost_usd", None) is not None
+                        else ""
+                    ),
                     "total_cost_usd": (
                         f"{t.total_cost_usd:.6f}" if t.total_cost_usd is not None else ""
                     ),
@@ -506,8 +540,8 @@ def _discover_report_files(runs_dir: Path) -> list[Path]:
     return valid
 
 
-def _extract_cost_from_trace_file(trace_path_raw: Any) -> float | None:
-    """Reads optional ``telemetry.total_cost_usd`` from a saved ``trace.json`` file."""
+def _load_trace_telemetry(trace_path_raw: Any) -> dict[str, Any] | None:
+    """Reads optional ``telemetry`` object from a saved ``trace.json`` file."""
     if not trace_path_raw:
         return None
     tp = Path(str(trace_path_raw))
@@ -520,7 +554,43 @@ def _extract_cost_from_trace_file(trace_path_raw: Any) -> float | None:
     if not isinstance(tr, dict):
         return None
     telemetry = tr.get("telemetry")
-    return extract_reported_cost(telemetry if isinstance(telemetry, dict) else None)
+    return telemetry if isinstance(telemetry, dict) else None
+
+
+def _extract_trace_attribution(
+    telemetry: Mapping[str, Any] | None,
+    *,
+    fallback_cost: float | None = None,
+) -> dict[str, Any]:
+    """Extracts parent/subagent step, token, and cost attribution from trace telemetry."""
+    sub_meta = telemetry.get("subagents") if isinstance(telemetry, Mapping) else None
+    if isinstance(sub_meta, Mapping):
+        sub_steps = int(sub_meta.get("steps", 0) or 0)
+        sub_usage = normalize_usage(dict(sub_meta))
+        sub_cost = extract_reported_cost(sub_meta)
+    else:
+        sub_steps = 0
+        sub_usage = TokenUsage()
+        sub_cost = None
+
+    parent_meta = telemetry.get("parent") if isinstance(telemetry, Mapping) else None
+    if isinstance(parent_meta, Mapping):
+        parent_cost = extract_reported_cost(parent_meta)
+    elif fallback_cost is not None:
+        parent_cost = (
+            round(max(0.0, fallback_cost - sub_cost), 10) if sub_cost is not None else fallback_cost
+        )
+    else:
+        parent_cost = None
+
+    return {
+        "subagent_steps": sub_steps,
+        "subagent_prompt_tokens": sub_usage.prompt_tokens,
+        "subagent_completion_tokens": sub_usage.completion_tokens,
+        "subagent_cached_tokens": sub_usage.cached_tokens,
+        "parent_cost_usd": parent_cost,
+        "subagent_cost_usd": sub_cost,
+    }
 
 
 def _report_from_dict(data: dict[str, Any]) -> BenchmarkReport:
@@ -531,9 +601,40 @@ def _report_from_dict(data: dict[str, Any]) -> BenchmarkReport:
     for t in data.get("tasks") or []:
         if not isinstance(t, dict) or not str(t.get("task_id", "")).strip():
             continue
+        telemetry = None
         task_cost = extract_reported_cost(t)
-        if task_cost is None:
-            task_cost = _extract_cost_from_trace_file(t.get("trace_path"))
+        has_explicit_attr = any(
+            k in t
+            for k in (
+                "subagent_steps",
+                "subagent_prompt_tokens",
+                "parent_cost_usd",
+                "subagent_cost_usd",
+            )
+        )
+        if task_cost is None or not has_explicit_attr:
+            telemetry = _load_trace_telemetry(t.get("trace_path"))
+        if task_cost is None and telemetry is not None:
+            task_cost = extract_reported_cost(telemetry)
+        trace_attr = (
+            _extract_trace_attribution(telemetry, fallback_cost=task_cost)
+            if telemetry is not None or not has_explicit_attr
+            else {}
+        )
+        sub_cost = (
+            coerce_reported_cost(t.get("subagent_cost_usd"))
+            if "subagent_cost_usd" in t
+            else trace_attr.get("subagent_cost_usd")
+        )
+        parent_cost = (
+            coerce_reported_cost(t.get("parent_cost_usd"))
+            if "parent_cost_usd" in t
+            else trace_attr.get("parent_cost_usd")
+        )
+        if parent_cost is None and task_cost is not None and "parent_cost_usd" not in t:
+            parent_cost = (
+                round(max(0.0, task_cost - sub_cost), 10) if sub_cost is not None else task_cost
+            )
         task_reports.append(
             TaskReport(
                 task_id=str(t["task_id"]),
@@ -553,12 +654,39 @@ def _report_from_dict(data: dict[str, Any]) -> BenchmarkReport:
                 rate_limit_wait_s=float(t.get("rate_limit_wait_s", 0.0)),
                 total_cost_usd=task_cost,
                 attempt=int(t.get("attempt", 1) or 1),
+                subagent_steps=int(
+                    t.get("subagent_steps", trace_attr.get("subagent_steps", 0)) or 0
+                ),
+                subagent_prompt_tokens=int(
+                    t.get("subagent_prompt_tokens", trace_attr.get("subagent_prompt_tokens", 0))
+                    or 0
+                ),
+                subagent_completion_tokens=int(
+                    t.get(
+                        "subagent_completion_tokens",
+                        trace_attr.get("subagent_completion_tokens", 0),
+                    )
+                    or 0
+                ),
+                subagent_cached_tokens=int(
+                    t.get("subagent_cached_tokens", trace_attr.get("subagent_cached_tokens", 0))
+                    or 0
+                ),
+                parent_cost_usd=parent_cost,
+                subagent_cost_usd=sub_cost,
             )
         )
 
     total_cost_usd = extract_reported_cost(data)
     if total_cost_usd is None:
         total_cost_usd = sum_reported_costs(t.total_cost_usd for t in task_reports)
+    total_sub_steps = sum(t.subagent_steps for t in task_reports)
+    total_parent_cost = extract_reported_cost({"total_cost_usd": data.get("total_parent_cost_usd")})
+    if total_parent_cost is None:
+        total_parent_cost = sum_reported_costs(t.parent_cost_usd for t in task_reports)
+    total_sub_cost = extract_reported_cost({"total_cost_usd": data.get("total_subagent_cost_usd")})
+    if total_sub_cost is None:
+        total_sub_cost = sum_reported_costs(t.subagent_cost_usd for t in task_reports)
 
     repeat_raw = data.get("repeat", 1)
     repeat_val = int(repeat_raw) if repeat_raw else 1
@@ -586,6 +714,9 @@ def _report_from_dict(data: dict[str, Any]) -> BenchmarkReport:
         unique_tasks=unique_val,
         pass_at_k=float(pass_at_k_raw) if pass_at_k_raw is not None else None,
         pass_pow_k=float(pass_pow_k_raw) if pass_pow_k_raw is not None else None,
+        total_subagent_steps=total_sub_steps,
+        total_parent_cost_usd=total_parent_cost,
+        total_subagent_cost_usd=total_sub_cost,
     )
 
 
@@ -667,6 +798,7 @@ def _report_from_standalone_trace(trace_file: Path, tr: dict[str, Any]) -> Bench
     )
     rl_wait = float(telemetry.get("total_rate_limit_wait_s", 0.0) or 0.0)
     cost_usd = extract_reported_cost(telemetry)
+    trace_attr = _extract_trace_attribution(telemetry, fallback_cost=cost_usd)
 
     duration_s = _infer_duration_from_trace(tr)
     steps = tr.get("total_steps")
@@ -703,6 +835,12 @@ def _report_from_standalone_trace(trace_file: Path, tr: dict[str, Any]) -> Bench
         cache_hit_rate_pct=hit_rate,
         rate_limit_wait_s=rl_wait,
         total_cost_usd=cost_usd,
+        subagent_steps=int(trace_attr["subagent_steps"]),
+        subagent_prompt_tokens=int(trace_attr["subagent_prompt_tokens"]),
+        subagent_completion_tokens=int(trace_attr["subagent_completion_tokens"]),
+        subagent_cached_tokens=int(trace_attr["subagent_cached_tokens"]),
+        parent_cost_usd=trace_attr["parent_cost_usd"],
+        subagent_cost_usd=trace_attr["subagent_cost_usd"],
     )
     return BenchmarkReport(
         suite_name=suite_name,
@@ -719,6 +857,9 @@ def _report_from_standalone_trace(trace_file: Path, tr: dict[str, Any]) -> Bench
         total_rate_limit_wait_s=rl_wait,
         total_cost_usd=cost_usd,
         config=cfg,
+        total_subagent_steps=task_rep.subagent_steps,
+        total_parent_cost_usd=task_rep.parent_cost_usd,
+        total_subagent_cost_usd=task_rep.subagent_cost_usd,
     )
 
 

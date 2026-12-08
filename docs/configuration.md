@@ -62,6 +62,7 @@ Switching models dynamically with `/model` applies the new model's context cap i
 - `"session_affinity_header"` (declared on `"vercel"` as `"x-session-id"` in `core/providers.json`; overridable in `config.json` or set to `""` to disable) sends a stable per-client session identifier header whenever prompt caching is active (`cache_ttl` is `"5m"` or `"1h"`) so multi-provider gateways pin turns to the same upstream cluster for KV-cache hits.
 - `"provider_options"` (on `models.<alias>`, `config.json`, or `providers.json`; deep-merged in precedence order `profile < config < alias`) forwards provider-specific routing/options using the profile's `"provider_options_key"` (`"providerOptions"` on `vercel` / default, `"provider"` on `openrouter`). For example, `{"gateway": {"only": ["pareto"]}}` on `vercel` or `{"only": ["anthropic"], "allow_fallbacks": false}` on `openrouter`.
 - `"max_image_bytes"` (default `5242880`), `"image_token_estimate"` (default `1024`), and `"allowed_image_mime_types"` (`["image/png", "image/jpeg", "image/gif", "image/webp"]`) are declared in `core/defaults.json`.
+- `"max_cost_usd"` (default `null` in `core/defaults.json`; override via `--max-cost USD`, preset frontmatter, `Harness(..., max_cost_usd=...)`, or `Task(..., max_cost_usd=...)`) enforces a positive cumulative USD spend ceiling across both parent steps and delegated subagent runs, stopping cleanly with `finish_reason="cost_limit"` while continuing gracefully with a warning if the provider omits cost telemetry.
 
 ### Configuration Precedence
 
