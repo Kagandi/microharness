@@ -72,6 +72,7 @@ harness = Harness(
 | `sandbox`, `docker`, `docker_image`, `docker_network` | bool / string | Execution environment defaults |
 | `max_steps`, `max_context_tokens`, `max_tool_tokens`, `bash_timeout`, `subagent_max_steps` | int / float / `null` | Budget and timeout defaults |
 | `disabled_hooks` | list / CSV | Hook names to disable (supports inline or YAML `- item` lists) |
+| `finish_verification_gate` | bool | Require a passing verification command after edits before `finish` (default `false`) |
 | `isolated` | bool | Shorthand setting all four `inherit_*` / `include_*` flags below to `false` |
 | `include_builtin_subagents` | bool | Include built-in `explore`, `reviewer`, and `worker` subagents (default `true`, or `false` when `isolated: true`) |
 | `inherit_global` | bool | Inherit global `skills/`, `tools/`, `agents/`, `commands/`, `AGENTS.md`, and `hooks` |

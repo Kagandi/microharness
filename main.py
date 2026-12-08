@@ -333,6 +333,12 @@ def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Enable or disable live SSE token streaming (--stream / --no-stream; default from config)",
     )
+    parser.add_argument(
+        "--finish-gate",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Require passing verification check after file edits before `finish` (--finish-gate / --no-finish-gate; default from config)",
+    )
 
 
 def _add_benchmark_arguments(parser: argparse.ArgumentParser) -> None:
@@ -720,6 +726,7 @@ class CliContext:
     docker_pids_limit: int | None = None
     preset: AgentPreset | None = None
     stream: bool | None = None
+    finish_verification_gate: bool | None = None
     model_providers: tuple[ModelProvider, ...] = ()
     auth_flows: tuple[AuthFlowProvider, ...] = ()
     plugin_provider_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -771,6 +778,7 @@ class CliContext:
             docker_pids_limit=self.docker_pids_limit,
             preset=self.preset,
             stream=self.stream,
+            finish_verification_gate=self.finish_verification_gate,
         )
         if self.model_spec is not None:
             harness.apply_model_context_tokens(self.model_spec)
@@ -1235,6 +1243,7 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         docker_pids_limit=docker_pids_limit,
         preset=preset,
         stream=getattr(args, "stream", None),
+        finish_verification_gate=getattr(args, "finish_gate", None),
         model_providers=model_providers,
         auth_flows=auth_flows,
         plugin_provider_profiles=plugin_provider_profiles,
@@ -2012,6 +2021,7 @@ def _run_acp_cli(
                 docker_pids_limit=context.docker_pids_limit,
                 preset=context.preset,
                 stream=context.stream,
+                finish_verification_gate=context.finish_verification_gate,
                 verbose=False,
             )
             if context.model_spec is not None:
@@ -2166,6 +2176,7 @@ def main(argv: list[str] | None = None) -> None:
         docker_pids_limit=context.docker_pids_limit,
         preset=context.preset,
         stream=context.stream,
+        finish_verification_gate=context.finish_verification_gate,
         verbose=True,
     )
     if context.model_spec is not None:

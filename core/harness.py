@@ -217,6 +217,7 @@ class Harness:
         | None = None,
         disabled_hooks: Sequence[str] | None = None,
         include_default_hooks: bool | None = None,
+        finish_verification_gate: bool | None = None,
         include_tool_docs: bool | None = None,
         include_inspection_tools: bool | None = None,
         permission_mode: str | None = None,
@@ -307,6 +308,7 @@ class Harness:
             hooks=config_hook_arg,
             disabled_hooks=disabled_hooks,
             include_default_hooks=include_default_hooks,
+            finish_verification_gate=finish_verification_gate,
             include_tool_docs=include_tool_docs,
             include_inspection_tools=include_inspection_tools,
             permission_mode=permission_mode,
@@ -366,6 +368,7 @@ class Harness:
         self.docker_cpus = cfg.docker_cpus
         self.docker_pids_limit = cfg.docker_pids_limit
         self.stream: bool = cfg.stream
+        self.finish_verification_gate: bool = cfg.finish_verification_gate
 
         self.trust_project_tools, project_claim_ignored = resolve_project_tool_trust(
             trust_project_tools, self.layers
@@ -390,6 +393,7 @@ class Harness:
                 extra_hooks=extra_hook_items,
                 disabled_hooks=cfg.disabled_hooks,
                 trust_project_hooks=self.trust_project_tools,
+                finish_verification_gate=cfg.finish_verification_gate,
             )
 
         if isinstance(self.model, CacheAwareModel):

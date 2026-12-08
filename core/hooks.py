@@ -47,10 +47,25 @@ HOOK_EVENTS: frozenset[str] = frozenset(
 
 PYTHON_SYNTAX_HOOK_NAME = "python_syntax_diagnostics"
 DOOM_LOOP_HOOK_NAME = "doom_loop_detection"
+FINISH_VERIFICATION_HOOK_NAME = "finish_verification_gate"
 DEFAULT_DOOM_LOOP_THRESHOLD: int = int(_DEFAULTS["doom_loop_threshold"])
+DEFAULT_DOOM_LOOP_THRASH_THRESHOLD: int = int(_DEFAULTS["doom_loop_thrash_threshold"])
 DEFAULT_DOOM_LOOP_MAX_NUDGES: int = int(_DEFAULTS["doom_loop_max_nudges"])
+DEFAULT_FINISH_GATE_MAX_BLOCKS: int = int(_DEFAULTS["finish_gate_max_blocks"])
+DEFAULT_FINISH_GATE_VERIFY_TOOLS: tuple[str, ...] = tuple(_DEFAULTS["finish_gate_verify_tools"])
 DEFAULT_HOOK_COMMAND_TIMEOUT: float = float(_DEFAULTS["hook_command_timeout"])
 DEFAULT_MAX_HOOK_OUTPUT_CHARS: int = int(_DEFAULTS["max_hook_output_chars"])
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_DIAG_LINE_RE = re.compile(
+    r"(error|exception|traceback|failed|assertionerror|assert|panic|ts\d{4}|syntaxerror|typeerror|nameerror|valueerror|importerror|modulenotfounderror)",
+    re.IGNORECASE,
+)
+_HEX_ADDR_RE = re.compile(r"0x[0-9a-fA-F]+")
+_ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?")
+_DURATION_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s)\b")
+_LINE_COL_RE = re.compile(r":\d+(?::\d+)?\b")
+_LINE_WORD_RE = re.compile(r"\bline\s+\d+\b", re.IGNORECASE)
 
 
 @dataclass
@@ -186,13 +201,21 @@ class Hook:
         path_glob: str | None = None,
         only_on_success: bool = False,
         timeout: float = DEFAULT_HOOK_COMMAND_TIMEOUT,
+        events: Iterable[str] | None = None,
     ):
         if event not in HOOK_EVENTS:
             raise ValueError(f"Unsupported hook event: '{event}'.")
+        extra_events = tuple(dict.fromkeys(events)) if events is not None else (event,)
+        for ev in extra_events:
+            if ev not in HOOK_EVENTS:
+                raise ValueError(f"Unsupported hook event: '{ev}'.")
+        if event not in extra_events:
+            extra_events = (event, *extra_events)
         if fn is None and (not isinstance(command, str) or not command.strip()):
             raise ValueError(f"Hook '{name}' must define either 'fn' or a non-empty 'command'.")
         self.name = name
         self.event = event
+        self.events = extra_events
         self.fn = fn
         self.command = command
         self.matcher = matcher
@@ -201,7 +224,7 @@ class Hook:
         self.timeout = float(timeout)
 
     def matches(self, ctx: HookContext) -> bool:
-        if ctx.event != self.event:
+        if ctx.event != self.event and ctx.event not in self.events:
             return False
         if self.only_on_success and ctx.exit_code is not None and ctx.exit_code != 0:
             return False
@@ -248,20 +271,57 @@ def _is_oscillating(history: Sequence[str], threshold: int) -> bool:
     return tail[0] != tail[1] and all(tail[i] == tail[i % 2] for i in range(window))
 
 
+def _normalize_error_signature(
+    tool_name: str, exit_code: int, output: str
+) -> tuple[str, int, str] | None:
+    """Builds a canonical error fingerprint from diagnostic output, stripping line/time noise."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", output or "").strip()
+    if not cleaned:
+        return None
+    non_empty = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    if not non_empty:
+        return None
+    diag_lines = [line for line in non_empty if _DIAG_LINE_RE.search(line)]
+    selected = (diag_lines or non_empty)[-5:]
+    normalized_lines: list[str] = []
+    for line in selected:
+        norm = _HEX_ADDR_RE.sub("<HEX>", line)
+        norm = _ISO_TS_RE.sub("<TS>", norm)
+        norm = _DURATION_RE.sub("<DUR>", norm)
+        norm = _LINE_COL_RE.sub(":N", norm)
+        norm = _LINE_WORD_RE.sub("line N", norm)
+        norm = " ".join(norm.lower().split())
+        if norm:
+            normalized_lines.append(norm)
+    if not normalized_lines:
+        return None
+    digest = hashlib.sha256("\n".join(normalized_lines).encode("utf-8")).hexdigest()[:16]
+    return (tool_name, exit_code, digest)
+
+
 def make_doom_loop_hook(
     threshold: int = DEFAULT_DOOM_LOOP_THRESHOLD,
     max_nudges: int = DEFAULT_DOOM_LOOP_MAX_NUDGES,
     *,
+    thrash_threshold: int = DEFAULT_DOOM_LOOP_THRASH_THRESHOLD,
     name: str = DOOM_LOOP_HOOK_NAME,
 ) -> Hook:
-    """Creates a stateful-per-loop ``post_step`` hook that detects repeated failures and edit oscillation."""
+    """Creates a stateful ``post_step`` hook detecting repeated failures, edit oscillation, and error thrashing."""
     if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold < 0:
         raise ValueError(f"Unsupported doom-loop threshold: {threshold!r}. Must be >= 0.")
     if isinstance(max_nudges, bool) or not isinstance(max_nudges, int) or max_nudges < 0:
         raise ValueError(f"Unsupported doom-loop max_nudges: {max_nudges!r}. Must be >= 0.")
+    if (
+        isinstance(thrash_threshold, bool)
+        or not isinstance(thrash_threshold, int)
+        or thrash_threshold < 0
+    ):
+        raise ValueError(
+            f"Unsupported doom-loop thrash_threshold: {thrash_threshold!r}. Must be >= 0."
+        )
 
     def _run(ctx: HookContext) -> HookDecision | None:
-        if threshold <= 0 or not ctx.tool_calls:
+        if (threshold <= 0 and thrash_threshold <= 0) or not ctx.tool_calls:
             return None
 
         state = ctx.state.setdefault(
@@ -270,11 +330,15 @@ def make_doom_loop_hook(
                 "last_failure_sig": None,
                 "failure_streak": 0,
                 "edit_history": {},
+                "error_sig": None,
+                "error_streak": 0,
                 "nudges_sent": 0,
             },
         )
         results_by_id = {r.call_id: r for r in ctx.tool_results if r.call_id}
         failing_sigs: list[tuple[str, str, int]] = []
+        step_error_sigs: list[tuple[str, int, str]] = []
+        succeeded_non_modifiers: set[str] = set()
         any_file_modified = False
         edit_reason = ""
 
@@ -313,7 +377,7 @@ def make_doom_loop_hook(
                 if digest is not None:
                     hist: list[str] = state["edit_history"].setdefault(norm_path, [])
                     hist.append(digest)
-                    if _is_oscillating(hist, threshold):
+                    if threshold > 0 and _is_oscillating(hist, threshold):
                         edit_reason = (
                             f"Edit oscillation detected on '{raw_path}' "
                             "(repeatedly reverting between prior file states)."
@@ -326,6 +390,8 @@ def make_doom_loop_hook(
                         edit_reason = (
                             f"Repeated identical edit state on '{raw_path}' ({threshold} times)."
                         )
+            elif exit_code == 0 and not is_modifier:
+                succeeded_non_modifiers.add(call.name)
             elif exit_code != 0:
                 canon_args = (
                     json.dumps(call.arguments, sort_keys=True, default=str)
@@ -333,8 +399,14 @@ def make_doom_loop_hook(
                     else str(call.arguments)
                 )
                 failing_sigs.append((call.name, canon_args, exit_code))
+                if thrash_threshold > 0 and not is_modifier:
+                    err_sig = _normalize_error_signature(
+                        call.name, exit_code, result.output if result is not None else ""
+                    )
+                    if err_sig is not None:
+                        step_error_sigs.append(err_sig)
 
-        if any_file_modified or not failing_sigs:
+        if any_file_modified or not failing_sigs or threshold <= 0:
             state["last_failure_sig"] = None
             state["failure_streak"] = 0
         else:
@@ -345,8 +417,21 @@ def make_doom_loop_hook(
                 state["last_failure_sig"] = sig
                 state["failure_streak"] = 1
 
+        if step_error_sigs:
+            combined_err_sig = tuple(step_error_sigs)
+            if combined_err_sig == state["error_sig"]:
+                state["error_streak"] += 1
+            else:
+                state["error_sig"] = combined_err_sig
+                state["error_streak"] = 1
+        elif state["error_sig"]:
+            failing_tools = {s[0] for s in state["error_sig"]}
+            if failing_tools & succeeded_non_modifiers:
+                state["error_sig"] = None
+                state["error_streak"] = 0
+
         reason = ""
-        if state["failure_streak"] >= threshold:
+        if threshold > 0 and state["failure_streak"] >= threshold:
             names = ", ".join(sorted({s[0] for s in state["last_failure_sig"] or ()}))
             reason = (
                 f"Repeated identical failing tool call ({names}) "
@@ -354,6 +439,12 @@ def make_doom_loop_hook(
             )
         elif edit_reason:
             reason = edit_reason
+        elif step_error_sigs and thrash_threshold > 0 and state["error_streak"] >= thrash_threshold:
+            names = ", ".join(sorted({s[0] for s in state["error_sig"] or ()}))
+            reason = (
+                f"Repeated identical error signature from ({names}) "
+                f"{state['error_streak']} times despite edits."
+            )
 
         if not reason:
             return None
@@ -372,6 +463,87 @@ def make_doom_loop_hook(
         return HookDecision(message=reason, block=True, stop_reason=DOOM_LOOP)
 
     return Hook(name=name, event=POST_STEP, fn=_run)
+
+
+def make_finish_verification_hook(
+    max_blocks: int = DEFAULT_FINISH_GATE_MAX_BLOCKS,
+    *,
+    verify_tools: Iterable[str] = DEFAULT_FINISH_GATE_VERIFY_TOOLS,
+    verify_command_pattern: str | None = None,
+    name: str = FINISH_VERIFICATION_HOOK_NAME,
+) -> Hook:
+    """Creates a multi-event hook gating ``finish`` until edits are followed by passing verification."""
+    if isinstance(max_blocks, bool) or not isinstance(max_blocks, int) or max_blocks < 0:
+        raise ValueError(f"Unsupported finish-gate max_blocks: {max_blocks!r}. Must be >= 0.")
+    verify_tool_set: frozenset[str] = frozenset(
+        str(t).strip() for t in verify_tools if str(t).strip()
+    )
+    compiled_pattern = re.compile(verify_command_pattern) if verify_command_pattern else None
+
+    def _run(ctx: HookContext) -> HookDecision | None:
+        state = ctx.state.setdefault(
+            name,
+            {
+                "dirty_files": [],
+                "last_verify_failed": False,
+                "last_verify_command": "",
+                "last_verify_exit_code": 0,
+                "blocks_sent": 0,
+            },
+        )
+        if ctx.event == POST_TOOL:
+            if ctx.modifies_files and (ctx.exit_code is None or ctx.exit_code == 0):
+                label = str(ctx.path or "<workspace>")
+                if label not in state["dirty_files"]:
+                    state["dirty_files"].append(label)
+                state["last_verify_failed"] = False
+            elif ctx.tool_name in verify_tool_set:
+                cmd_text = ""
+                if isinstance(ctx.tool_args, dict) and ctx.tool_args.get("command") is not None:
+                    cmd_text = str(ctx.tool_args.get("command"))
+                if compiled_pattern is not None and not compiled_pattern.search(cmd_text):
+                    return None
+                state["last_verify_command"] = " ".join(cmd_text.split())[:120]
+                code = 0 if ctx.exit_code is None else int(ctx.exit_code)
+                state["last_verify_exit_code"] = code
+                if code == 0:
+                    state["dirty_files"] = []
+                    state["last_verify_failed"] = False
+                else:
+                    state["last_verify_failed"] = True
+            return None
+
+        if ctx.event != PRE_TOOL or ctx.tool_name != "finish":
+            return None
+
+        reasons: list[str] = []
+        if state["last_verify_failed"]:
+            cmd_note = (
+                f" (`{state['last_verify_command']}`)" if state["last_verify_command"] else ""
+            )
+            reasons.append(
+                f"the most recent verification check{cmd_note} exited with code {state['last_verify_exit_code']}"
+            )
+        if state["dirty_files"]:
+            preview = ", ".join(state["dirty_files"][:5])
+            extra = (
+                f" (+{len(state['dirty_files']) - 5} more)" if len(state["dirty_files"]) > 5 else ""
+            )
+            reasons.append(f"modified file(s) [{preview}{extra}] have not been verified since edit")
+
+        if not reasons or state["blocks_sent"] >= max_blocks:
+            return None
+
+        state["blocks_sent"] += 1
+        return HookDecision(
+            block=True,
+            message=(
+                f"[Verification gate] Cannot finish yet because {' and '.join(reasons)}. "
+                "Run the relevant tests or checks and confirm they exit 0 before calling `finish`."
+            ),
+        )
+
+    return Hook(name=name, event=PRE_TOOL, events=(PRE_TOOL, POST_TOOL), fn=_run)
 
 
 def build_default_hooks() -> list[Hook]:
@@ -431,7 +603,9 @@ class HookRegistry:
         return self.get(name) is not None
 
     def list_hooks(self, event: str | None = None) -> list[HookProtocol]:
-        return [h for h in self._hooks if event is None or h.event == event]
+        if event is None:
+            return list(self._hooks)
+        return [h for h in self._hooks if h.event == event or event in getattr(h, "events", ())]
 
     def run(self, event: str, ctx: HookContext) -> HookOutcome:
         if not self._hooks:
@@ -439,7 +613,7 @@ class HookRegistry:
 
         messages: list[str] = []
         for hook in list(self._hooks):
-            if hook.event != event:
+            if hook.event != event and event not in getattr(hook, "events", ()):
                 continue
             try:
                 if not hook.matches(ctx):
@@ -506,9 +680,12 @@ def build_hook_registry(
     extra_hooks: Iterable[HookProtocol | Mapping[str, Any]] = (),
     disabled_hooks: Iterable[str] = (),
     trust_project_hooks: bool = False,
+    finish_verification_gate: bool = False,
 ) -> HookRegistry:
     """Builds a :class:`HookRegistry` from defaults, config specs, and explicit hooks."""
     registry = HookRegistry.with_defaults() if include_defaults else HookRegistry.empty()
+    if finish_verification_gate:
+        registry.register(make_finish_verification_hook())
     disabled: set[str] = {str(n).strip() for n in disabled_hooks if str(n).strip()}
     warned_untrusted = False
 
@@ -542,8 +719,28 @@ def build_hook_registry(
 
         if name == DOOM_LOOP_HOOK_NAME and "command" not in spec and "fn" not in spec:
             threshold = spec.get("threshold", DEFAULT_DOOM_LOOP_THRESHOLD)
+            thrash_threshold = spec.get("thrash_threshold", DEFAULT_DOOM_LOOP_THRASH_THRESHOLD)
             max_nudges = spec.get("max_nudges", DEFAULT_DOOM_LOOP_MAX_NUDGES)
-            registry.register(make_doom_loop_hook(threshold=threshold, max_nudges=max_nudges))
+            registry.register(
+                make_doom_loop_hook(
+                    threshold=threshold,
+                    max_nudges=max_nudges,
+                    thrash_threshold=thrash_threshold,
+                )
+            )
+            return
+
+        if name == FINISH_VERIFICATION_HOOK_NAME and "command" not in spec and "fn" not in spec:
+            max_blocks = spec.get("max_blocks", DEFAULT_FINISH_GATE_MAX_BLOCKS)
+            verify_tools = spec.get("verify_tools", DEFAULT_FINISH_GATE_VERIFY_TOOLS)
+            verify_pattern = spec.get("verify_command_pattern")
+            registry.register(
+                make_finish_verification_hook(
+                    max_blocks=max_blocks,
+                    verify_tools=verify_tools,
+                    verify_command_pattern=str(verify_pattern) if verify_pattern else None,
+                )
+            )
             return
 
         raw_timeout = spec.get("timeout", DEFAULT_HOOK_COMMAND_TIMEOUT)

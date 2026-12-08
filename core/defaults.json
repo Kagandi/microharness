@@ -54,7 +54,13 @@
   "http_retry_base_delay": 2.0,
   "http_retry_max_delay": 60.0,
   "doom_loop_threshold": 3,
+  "doom_loop_thrash_threshold": 4,
   "doom_loop_max_nudges": 1,
+  "finish_verification_gate": false,
+  "finish_gate_max_blocks": 1,
+  "finish_gate_verify_tools": [
+    "bash"
+  ],
   "hook_command_timeout": 10.0,
   "max_hook_output_chars": 2000,
   "max_empty_nudges": 3,
