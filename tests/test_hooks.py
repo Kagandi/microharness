@@ -438,6 +438,76 @@ class TestGenericHooks(unittest.TestCase):
         self.assertTrue(cli_harness.finish_verification_gate)
         self.assertIn(FINISH_VERIFICATION_HOOK_NAME, cli_harness.hooks)
 
+        # 4. verify_tools passed as bare string 'bash' and blocks_sent reset across multiple edit cycles
+        cycle_script = [
+            (
+                "Edit cycle 1",
+                [
+                    ToolCall(
+                        id="w1",
+                        name="write_file",
+                        arguments={"path": "cycle.py", "content": "x = 1\n"},
+                    )
+                ],
+            ),
+            ("Premature finish 1", [ToolCall(id="f1", name="finish", arguments={"summary": "1"})]),
+            (
+                "Verify cycle 1",
+                [ToolCall(id="b1", name="bash", arguments={"command": "python cycle.py"})],
+            ),
+            (
+                "Edit cycle 2",
+                [
+                    ToolCall(
+                        id="w2",
+                        name="write_file",
+                        arguments={"path": "cycle.py", "content": "x = 2\n"},
+                    )
+                ],
+            ),
+            ("Premature finish 2", [ToolCall(id="f2", name="finish", arguments={"summary": "2"})]),
+            (
+                "Verify cycle 2",
+                [ToolCall(id="b2", name="bash", arguments={"command": "python cycle.py"})],
+            ),
+            ("Final finish", [ToolCall(id="f3", name="finish", arguments={"summary": "done"})]),
+        ]
+        (self.workspace / ".microharness" / "config.json").write_text(
+            json.dumps(
+                {
+                    "hooks": {
+                        "pre_tool": [
+                            {
+                                "name": FINISH_VERIFICATION_HOOK_NAME,
+                                "max_blocks": 1,
+                                "verify_tools": "bash",
+                            }
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        cycle_harness = Harness(
+            model=MockModel(cycle_script),
+            workspace_dir=self.workspace,
+            global_dir=self.global_dir,
+            runs_dir=self.runs_dir,
+            sandbox=False,
+            verbose=False,
+            require_finish_tool=True,
+        )
+        cycle_res = cycle_harness.run(
+            Task(id="multi_cycle_gate", instruction="Fix cycle.py", max_steps=12)
+        )
+        self.assertEqual(cycle_res.finish_reason, "completed")
+        self.assertEqual(cycle_res.total_steps, 7)
+        cycle_trace = json.loads(Path(cycle_res.trace_path).read_text(encoding="utf-8"))
+        # Both premature finishes (steps 2 and 5) must be blocked because passing verification resets blocks_sent.
+        self.assertEqual(cycle_trace["steps"][1]["tool_results"][0]["exit_code"], 1)
+        self.assertEqual(cycle_trace["steps"][4]["tool_results"][0]["exit_code"], 1)
+        self.assertEqual(cycle_trace["steps"][6]["tool_results"][0]["exit_code"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

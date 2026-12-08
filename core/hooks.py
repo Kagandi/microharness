@@ -475,8 +475,9 @@ def make_finish_verification_hook(
     """Creates a multi-event hook gating ``finish`` until edits are followed by passing verification."""
     if isinstance(max_blocks, bool) or not isinstance(max_blocks, int) or max_blocks < 0:
         raise ValueError(f"Unsupported finish-gate max_blocks: {max_blocks!r}. Must be >= 0.")
+    verify_list = [verify_tools] if isinstance(verify_tools, str) else list(verify_tools)
     verify_tool_set: frozenset[str] = frozenset(
-        str(t).strip() for t in verify_tools if str(t).strip()
+        str(t).strip() for t in verify_list if str(t).strip()
     )
     compiled_pattern = re.compile(verify_command_pattern) if verify_command_pattern else None
 
@@ -509,6 +510,7 @@ def make_finish_verification_hook(
                 if code == 0:
                     state["dirty_files"] = []
                     state["last_verify_failed"] = False
+                    state["blocks_sent"] = 0
                 else:
                     state["last_verify_failed"] = True
             return None
