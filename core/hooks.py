@@ -66,6 +66,174 @@ _ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?")
 _DURATION_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s)\b")
 _LINE_COL_RE = re.compile(r":\d+(?::\d+)?\b")
 _LINE_WORD_RE = re.compile(r"\bline\s+\d+\b", re.IGNORECASE)
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_SHELL_SETUP_CMDS: frozenset[str] = frozenset({"cd", "export", "unset", "set", "pushd", "popd"})
+_NON_VERIFY_COMMANDS: frozenset[str] = frozenset(
+    {
+        "ls",
+        "ll",
+        "pwd",
+        "echo",
+        "printf",
+        "cat",
+        "head",
+        "tail",
+        "find",
+        "fd",
+        "grep",
+        "rg",
+        "ag",
+        "tree",
+        "stat",
+        "file",
+        "which",
+        "command",
+        "type",
+        "mkdir",
+        "rm",
+        "rmdir",
+        "cp",
+        "mv",
+        "touch",
+        "chmod",
+        "ln",
+        "true",
+        "false",
+        "wc",
+        "sort",
+        "uniq",
+        "cut",
+        "tr",
+        "basename",
+        "dirname",
+        "realpath",
+        "readlink",
+        "env",
+        "printenv",
+    }
+)
+_NON_VERIFY_GIT_SUBCOMMANDS: frozenset[str] = frozenset(
+    {
+        "status",
+        "diff",
+        "log",
+        "show",
+        "branch",
+        "checkout",
+        "switch",
+        "add",
+        "commit",
+        "stash",
+        "tag",
+        "rev-parse",
+        "remote",
+        "fetch",
+        "config",
+        "check-ignore",
+        "ls-files",
+        "ls-tree",
+    }
+)
+_GIT_VALUE_FLAGS: frozenset[str] = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
+)
+
+
+def _split_shell_segments(cmd_text: str) -> list[str]:
+    """Splits a shell command on top-level separators (``&&``, ``||``, ``;``, ``|``, newline)."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escape = False
+    i = 0
+    n = len(cmd_text)
+    while i < n:
+        ch = cmd_text[i]
+        if escape:
+            buf.append(ch)
+            escape = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            buf.append(ch)
+            escape = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_single and not in_double:
+            if cmd_text[i : i + 2] in ("&&", "||"):
+                segments.append("".join(buf).strip())
+                buf.clear()
+                i += 2
+                continue
+            if ch in (";", "|", "\n"):
+                segments.append("".join(buf).strip())
+                buf.clear()
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        segments.append("".join(buf).strip())
+    return [seg for seg in segments if seg]
+
+
+def _git_subcommand(tokens: Sequence[str]) -> str | None:
+    """Returns the git subcommand name from tokenized arguments, skipping global flags."""
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in _GIT_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith(("-C", "-c", "--git-dir=", "--work-tree=", "--namespace=")):
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return tok.lower()
+    return None
+
+
+def _is_non_verification_command(cmd_text: str) -> bool:
+    """True when every shell segment is pure VCS/inspection/cleanup rather than verification."""
+    segments = _split_shell_segments(cmd_text)
+    if not segments:
+        return True
+    saw_actionable = False
+    for seg in segments:
+        try:
+            tokens = shlex.split(seg)
+        except ValueError:
+            tokens = seg.split()
+        while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
+            tokens.pop(0)
+        if not tokens:
+            continue
+        base = os.path.basename(tokens[0]).lower()
+        if base in _SHELL_SETUP_CMDS:
+            continue
+        saw_actionable = True
+        if base == "git":
+            sub = _git_subcommand(tokens)
+            if sub in _NON_VERIFY_GIT_SUBCOMMANDS:
+                continue
+            return False
+        if base in _NON_VERIFY_COMMANDS:
+            continue
+        return False
+    return saw_actionable or True
 
 
 @dataclass
@@ -502,7 +670,10 @@ def make_finish_verification_hook(
                 cmd_text = ""
                 if isinstance(ctx.tool_args, dict) and ctx.tool_args.get("command") is not None:
                     cmd_text = str(ctx.tool_args.get("command"))
-                if compiled_pattern is not None and not compiled_pattern.search(cmd_text):
+                if compiled_pattern is not None:
+                    if not compiled_pattern.search(cmd_text):
+                        return None
+                elif ctx.tool_name == "bash" and _is_non_verification_command(cmd_text):
                     return None
                 state["last_verify_command"] = " ".join(cmd_text.split())[:120]
                 code = 0 if ctx.exit_code is None else int(ctx.exit_code)

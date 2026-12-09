@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Intra-step streaming repetition guard, `max_completion_tokens` cap, & runaway-turn memory sanitization (`core/defaults.json`, `core/config.py`, `core/presets.py`, `core/types.py`, `core/model.py`, `core/loop.py`, `core/session.py`, `core/harness.py`, `main.py`, `docs/`):** Added SSE streaming detection for intra-step no-tool word/character repetition loops (`stream_repetition_min_chars = 8192`, `stream_repetition_window_chars = 4096`, `stream_repetition_max_unique_ratio = 0.5`) and excessive no-tool text (`stream_no_tool_max_chars = 32768`), optional `"max_completion_tokens"` / `--max-completion-tokens` payload cap (`max_tokens`), compact `Memory` truncation on aborted runaway turns (`max_runaway_memory_chars = 1500`) to preserve prefix KV caches, and `RUNAWAY_GENERATION = "runaway_generation"` termination after `max_runaway_aborts = 4` (#101).
+- **Model-agnostic `skilled-solo` preset & enriched verification skills (`examples/presets/skilled-solo/`, `examples/presets/hy4-skilled/skills/`, `docs/presets.md`, `tests/test_presets.py`):** Added `examples/presets/skilled-solo` (solo loop with `finish_verification_gate: true`, `include_builtin_subagents: false`, and no pinned `model`) and updated `spec-contract` / `adversarial-tests` with canonical test-runner discovery (`tox.ini`, `.stestr.conf`, `Makefile`) and differential parity testing (#102).
+
+### Fixed
+- **`finish_verification_gate` non-verification `bash` filtering (`core/hooks.py`, `tests/test_hooks.py`, `docs/architecture.md`):** Prevented pure VCS/inspection/cleanup `bash` commands (e.g. `git status`, `git add && git commit`, `ls`, `grep`) from falsely clearing `dirty_files` or setting `last_verify_failed` when `verify_command_pattern` is unset, while still recognizing compound verification commands such as `python -c ... && git status` (#102).
+
 ## [0.6.0] - 2026-12-08
 
 ### Added

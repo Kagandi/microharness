@@ -19,5 +19,6 @@ Before editing implementation files, extract a concrete checklist from the task 
    - List every place the new feature interacts with existing behavior (e.g., operator precedence/chaining, modifier combinations, key aliases, counters/metrics, caching, reset/cleanup hooks, fallback paths).
    - Check existing implementations of sibling features in the repo so your new code hooks into the same dispatch, registry, or lifecycle paths rather than bypassing them.
 
-4. **Test Runner & Build Verification**
-   - Identify the exact build/compile/typecheck and test commands used by the repository before making edits, and verify a baseline test runs cleanly.
+4. **Canonical Test Runner & Build Verification**
+   - Inspect repository test configs (`tox.ini`, `.stestr.conf`, `Makefile`, `pyproject.toml`, `package.json`, `.github/workflows/`) to identify the **canonical** test runner before running edits (e.g., `stestr run` vs. `unittest` or `pytest`, or `go test -race`). Never rely on a subset runner that omits parts of the suite.
+   - Verify a baseline test and build/compile/typecheck run cleanly before editing.
