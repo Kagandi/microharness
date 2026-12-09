@@ -98,7 +98,7 @@ Two built-in hooks are registered automatically (disable via `disabled_hooks` or
 1. **`python_syntax_diagnostics`**: Runs `ast.parse` after `.py` edits (`write_file` / `edit_file`) and feeds syntax errors immediately back to the agent.
 2. **`doom_loop_detection`**: Detects repeated identical failing tool-call cycles (`doom_loop_threshold = 3`), SHA-256 edit oscillation, and normalized error-signature thrashing across intervening edits (`doom_loop_thrash_threshold = 4`, resetting when verification passes or the error changes) and nudges or stops runaway loops (`DOOM_LOOP`).
 
-An optional built-in **`finish_verification_gate`** (`finish_verification_gate = true` / `--finish-gate` / `hooks` config) tracks modified files across `POST_TOOL` and blocks `finish` (`PRE_TOOL`, bounded by `finish_gate_max_blocks = 1`) whenever files were edited after the last passing check or the most recent verification check failed.
+An optional built-in **`finish_verification_gate`** (`finish_verification_gate = true` / `--finish-gate` / `hooks` config) tracks modified files across `POST_TOOL` and blocks `finish` (`PRE_TOOL`, bounded by `finish_gate_max_blocks = 1`) whenever files were edited after the last passing check or the most recent verification check failed. When `verify_command_pattern` is unset, pure VCS/inspection/cleanup `bash` commands (such as `git status`, `git add && git commit`, `ls`, or `grep`) are ignored so post-edit housekeeping does not clear unverified state or falsely trigger a verification failure.
 
 Command hooks and Python hook objects can also be configured in `config.json` (project command hooks require `--trust-project-tools`).
 

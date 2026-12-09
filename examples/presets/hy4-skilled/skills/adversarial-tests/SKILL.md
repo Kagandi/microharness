@@ -14,8 +14,9 @@ After your core implementation works on basic cases, expand your tests to catch 
    - Quoted strings/paths (e.g., `"path"` or `'path'` or spaces), special characters, ANSI/escape sequences, and lowercase/uppercase/alias variants.
    - Invalid or malformed inputs producing the exact expected error/fallback behavior.
 
-3. **Cross-Feature Interactions**
+3. **Cross-Feature & Differential Parity Testing**
    - Test combining the new feature with existing operators, modifiers, fallbacks, flags, or counters (e.g., nil-coalescing/conditionals, combined modifiers, metrics/skipped counts, alias generation).
+   - When adding a bounded, streaming, or optimized mode (e.g., `--bounded-memory`, `--format-multi`, `csv-stream`), write a **differential oracle test** comparing its stdout, file outputs, and stderr byte-for-byte against the existing unbounded/legacy mode on the exact same inputs rather than only asserting against synthetic expected strings.
    - Verify existing regression tests (`P2P`) in modified and neighboring packages still pass without relaxing or deleting any assertions.
 
 4. **Lifecycle & Failure Recovery**

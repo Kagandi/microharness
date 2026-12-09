@@ -508,6 +508,79 @@ class TestGenericHooks(unittest.TestCase):
         self.assertEqual(cycle_trace["steps"][4]["tool_results"][0]["exit_code"], 1)
         self.assertEqual(cycle_trace["steps"][6]["tool_results"][0]["exit_code"], 0)
 
+    def test_finish_verification_gate_ignores_non_verification_bash_commands(self):
+        """Invariant: git housekeeping and inspection bash commands never clear dirty_files or mark verify failed."""
+        from core.hooks import FINISH_VERIFICATION_HOOK_NAME
+
+        script = [
+            (
+                "Edit code",
+                [
+                    ToolCall(
+                        id="w1",
+                        name="write_file",
+                        arguments={"path": "mod.py", "content": "x = 42\n"},
+                    )
+                ],
+            ),
+            (
+                "Git commit without tests",
+                [
+                    ToolCall(
+                        id="b1",
+                        name="bash",
+                        arguments={"command": "git status --short && ls -la && echo done"},
+                    )
+                ],
+            ),
+            (
+                "Premature finish after git/ls",
+                [ToolCall(id="f1", name="finish", arguments={"summary": "committed"})],
+            ),
+            (
+                "Failing grep should not count as verify failure",
+                [
+                    ToolCall(
+                        id="b2",
+                        name="bash",
+                        arguments={"command": "grep -q NONEXISTENT mod.py"},
+                    )
+                ],
+            ),
+            (
+                "Compound test + git status clears gate",
+                [
+                    ToolCall(
+                        id="b3",
+                        name="bash",
+                        arguments={"command": "python -c 'import mod' && git status --short"},
+                    )
+                ],
+            ),
+            ("Final finish", [ToolCall(id="f2", name="finish", arguments={"summary": "verified"})]),
+        ]
+        harness = Harness(
+            model=MockModel(script),
+            workspace_dir=self.workspace,
+            global_dir=self.global_dir,
+            runs_dir=self.runs_dir,
+            sandbox=False,
+            verbose=False,
+            finish_verification_gate=True,
+            require_finish_tool=True,
+        )
+        self.assertIn(FINISH_VERIFICATION_HOOK_NAME, harness.hooks)
+        res = harness.run(Task(id="non_verify_ignored", instruction="Fix mod.py", max_steps=10))
+        self.assertEqual(res.finish_reason, "completed")
+        self.assertEqual(res.total_steps, 6)
+
+        trace = json.loads(Path(res.trace_path).read_text(encoding="utf-8"))
+        # Step 3 finish must still be blocked because git status/ls did not clear dirty_files
+        self.assertEqual(trace["steps"][2]["tool_results"][0]["exit_code"], 1)
+        self.assertIn("mod.py", trace["steps"][2]["tool_results"][0]["output"])
+        # Step 5 compound command clears the gate so step 6 finish succeeds
+        self.assertEqual(trace["steps"][5]["tool_results"][0]["exit_code"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

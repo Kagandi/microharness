@@ -31,6 +31,7 @@ from core.protocols import (
 from core.types import (
     ASSISTANT_EXTRA_KEYS,
     HOOK_BLOCKED,
+    RUNAWAY_GENERATION,
     STREAM_DONE,
     STREAM_REASONING,
     STREAM_TEXT,
@@ -62,10 +63,16 @@ SEARCH_LIMIT: int = int(_DEFAULTS["session_search_limit"])
 
 
 DEFAULT_MAX_EMPTY_NUDGES: int = int(_DEFAULTS["max_empty_nudges"])
+DEFAULT_MAX_RUNAWAY_ABORTS: int = int(_DEFAULTS["max_runaway_aborts"])
 DEFAULT_FINISH_NUDGE = (
     "You did not call any tool in your last response. If you still have work, edits, "
     "or verification to do, continue using your tools now. Only when the entire task "
     "is complete and verified, call the `finish` tool with your final summary."
+)
+DEFAULT_RUNAWAY_NUDGE = (
+    "[Harness guard] Your previous response was aborted due to repetitive or runaway text "
+    "without a tool call. Do not narrate or repeat plans—emit your next tool call (or "
+    "`finish` if the task is complete and verified) immediately."
 )
 
 
@@ -230,6 +237,7 @@ def run_steps(
     on_finish: Callable[[str], None] | None = None,
     require_finish_tool: bool = False,
     max_empty_nudges: int = DEFAULT_MAX_EMPTY_NUDGES,
+    max_runaway_aborts: int = DEFAULT_MAX_RUNAWAY_ABORTS,
     finish_nudge: str = DEFAULT_FINISH_NUDGE,
     propagate_interrupts: bool = False,
     on_stream: StreamCallback | None = None,
@@ -247,6 +255,7 @@ def run_steps(
     step_idx = start_step
     step_attempts = 0
     consecutive_empty_nudges = 0
+    runaway_aborts = 0
     hooks = getattr(loop, "hooks", None) if isinstance(loop, AgentLoop) else None
     env = (
         getattr(getattr(loop, "tools", None), "env", None) if isinstance(loop, AgentLoop) else None
@@ -363,37 +372,66 @@ def run_steps(
                 consecutive_empty_nudges = 0
 
             if is_finished:
+                runaway_abort = step_trace.model_response.get("runaway_abort")
                 if not require_finish_tool or tool_calls:
                     if on_finish:
                         on_finish(_final_response_text(step_trace))
                     turn_outcome = StepOutcome(True, COMPLETED, step_idx)
                     return turn_outcome
 
-                consecutive_empty_nudges += 1
-                if consecutive_empty_nudges > max_empty_nudges:
+                if isinstance(runaway_abort, str) and runaway_abort:
+                    runaway_aborts += 1
+                    if runaway_aborts > max_runaway_aborts:
+                        detail = (
+                            f"Aborted after {runaway_aborts} runaway no-tool generations "
+                            f"(last: {runaway_abort})."
+                        )
+                        tracer.log(f"\n🛑 {detail}")
+                        turn_outcome = StepOutcome(
+                            False, RUNAWAY_GENERATION, step_idx, detail=detail
+                        )
+                        return turn_outcome
+
+                    cost_outcome = _check_cost_limit()
+                    if cost_outcome is not None:
+                        turn_outcome = cost_outcome
+                        return turn_outcome
+
+                    if max_steps is not None and (step_idx - start_step) >= max_steps:
+                        turn_outcome = StepOutcome(False, MAX_STEPS_EXCEEDED, step_idx)
+                        return turn_outcome
+
                     tracer.log(
-                        f"\n⚠️ Model stopped without calling finish after {max_empty_nudges} "
-                        "continuation prompts; ending run."
+                        f"\n⚠️ Step {completed_step} aborted ({runaway_abort}); nudging model to "
+                        f"emit a tool call ({runaway_aborts}/{max_runaway_aborts})..."
                     )
-                    if on_finish:
-                        on_finish(_final_response_text(step_trace))
-                    turn_outcome = StepOutcome(True, COMPLETED, step_idx)
-                    return turn_outcome
+                    loop.memory.add_user(DEFAULT_RUNAWAY_NUDGE)
+                else:
+                    consecutive_empty_nudges += 1
+                    if consecutive_empty_nudges > max_empty_nudges:
+                        tracer.log(
+                            f"\n⚠️ Model stopped without calling finish after {max_empty_nudges} "
+                            "continuation prompts; ending run."
+                        )
+                        if on_finish:
+                            on_finish(_final_response_text(step_trace))
+                        turn_outcome = StepOutcome(True, COMPLETED, step_idx)
+                        return turn_outcome
 
-                cost_outcome = _check_cost_limit()
-                if cost_outcome is not None:
-                    turn_outcome = cost_outcome
-                    return turn_outcome
+                    cost_outcome = _check_cost_limit()
+                    if cost_outcome is not None:
+                        turn_outcome = cost_outcome
+                        return turn_outcome
 
-                if max_steps is not None and (step_idx - start_step) >= max_steps:
-                    turn_outcome = StepOutcome(False, MAX_STEPS_EXCEEDED, step_idx)
-                    return turn_outcome
+                    if max_steps is not None and (step_idx - start_step) >= max_steps:
+                        turn_outcome = StepOutcome(False, MAX_STEPS_EXCEEDED, step_idx)
+                        return turn_outcome
 
-                tracer.log(
-                    f"\n↪️ No tool call at step {completed_step}; prompting model to continue or call "
-                    f"finish ({consecutive_empty_nudges}/{max_empty_nudges})..."
-                )
-                loop.memory.add_user(finish_nudge)
+                    tracer.log(
+                        f"\n↪️ No tool call at step {completed_step}; prompting model to continue or call "
+                        f"finish ({consecutive_empty_nudges}/{max_empty_nudges})..."
+                    )
+                    loop.memory.add_user(finish_nudge)
             else:
                 cost_outcome = _check_cost_limit()
                 if cost_outcome is not None:

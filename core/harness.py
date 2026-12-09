@@ -214,6 +214,7 @@ class Harness:
         bash_timeout: float | None = None,
         subagent_max_steps: int | None = None,
         max_cost_usd: float | None = None,
+        max_completion_tokens: int | None = None,
         hooks: HookRegistry
         | Mapping[str, Any]
         | Iterable[HookProtocol | Mapping[str, Any]]
@@ -309,6 +310,7 @@ class Harness:
             bash_timeout=bash_timeout,
             subagent_max_steps=subagent_max_steps,
             max_cost_usd=max_cost_usd,
+            max_completion_tokens=max_completion_tokens,
             hooks=config_hook_arg,
             disabled_hooks=disabled_hooks,
             include_default_hooks=include_default_hooks,
@@ -357,6 +359,7 @@ class Harness:
         self.bash_timeout = cfg.bash_timeout
         self.subagent_max_steps = cfg.subagent_max_steps
         self.max_cost_usd: float | None = cfg.max_cost_usd
+        self.max_completion_tokens: int | None = cfg.max_completion_tokens
         self.include_tool_docs = cfg.include_tool_docs
         self.include_inspection_tools = cfg.include_inspection_tools
         self.permission_mode = cfg.permission_mode
@@ -405,6 +408,10 @@ class Harness:
             self.model.set_cache_ttl(self.cache_ttl)
         if isinstance(self.model, ReasoningAwareModel):
             self.model.set_reasoning_effort(self.reasoning_effort)
+        if self.max_completion_tokens is not None:
+            set_limit = getattr(self.model, "set_max_completion_tokens", None)
+            if callable(set_limit):
+                set_limit(self.max_completion_tokens)
 
         self.custom_tools = tools if tools is not None else custom_tools
         self.extra_tools = list(extra_tools or [])
@@ -688,6 +695,10 @@ class Harness:
             return False, f"Failed to switch model to '{spec}': {exc}", self.model
 
         self.model = new_model
+        if self.max_completion_tokens is not None:
+            set_limit = getattr(new_model, "set_max_completion_tokens", None)
+            if callable(set_limit):
+                set_limit(self.max_completion_tokens)
         if self.active_loop is not None:
             self.active_loop.model = new_model
         applied = self.apply_model_context_tokens(target_spec)

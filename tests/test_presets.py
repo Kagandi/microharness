@@ -695,6 +695,7 @@ Fast dev prompt.
             "main-reviewer": ({"reviewer"}, set()),
             "plan-explore-workers": ({"explore", "worker"}, set()),
             "single-agent": (set(), set()),
+            "skilled-solo": (set(), {"adversarial-tests", "self-review", "spec-contract"}),
         }
         actual_dirs = {p.name for p in examples_dir.iterdir() if p.is_dir()}
         self.assertEqual(actual_dirs, set(expected.keys()))
@@ -707,6 +708,10 @@ Fast dev prompt.
             skills = set(discover_preset_skills(preset).keys())
             self.assertEqual(subagents, expected_subagents)
             self.assertEqual(skills, expected_skills)
+
+        skilled_solo = load_preset(examples_dir / "skilled-solo", scope="path")
+        self.assertNotIn("model", skilled_solo.config)
+        self.assertTrue(skilled_solo.config["finish_verification_gate"])
 
 
 if __name__ == "__main__":
