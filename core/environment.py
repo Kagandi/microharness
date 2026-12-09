@@ -28,6 +28,21 @@ class ContainerEnvironment(Protocol):
         ...
 
 
+_DOCKER_FATAL_MARKERS: tuple[str, ...] = (
+    "is not running",
+    "no such container",
+    "cannot connect to the docker daemon",
+    "docker daemon is not running",
+    "is marked for removal",
+)
+
+
+def _looks_like_docker_infra_error(output: str) -> bool:
+    """Returns True when subprocess output matches a Docker daemon/container lifecycle failure."""
+    lower = output.lower()
+    return any(marker in lower for marker in _DOCKER_FATAL_MARKERS)
+
+
 def _decode_timeout_output(
     exc: subprocess.TimeoutExpired,
     timeout: float,
@@ -1030,6 +1045,24 @@ class DockerEnvironment(Environment):
         """Returns True if the Docker container is currently active."""
         return self._container_started
 
+    def _confirm_container_stopped(self) -> bool:
+        """Verifies via ``docker inspect`` whether the container stopped or disappeared."""
+        try:
+            res = subprocess.run(
+                ["docker", "inspect", "-f", "{{.State.Running}}", self.container_name],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+        except Exception:
+            return False
+        if res.returncode != 0 or res.stdout.strip().lower() != "true":
+            self._container_started = False
+            return True
+        return False
+
     def _cleanup_timed_out_exec(self, exec_id: str) -> str | None:
         """Terminates in-container processes tagged with exec_id after a timeout."""
         target = shlex.quote(f"_MH_EXEC_ID={exec_id}")
@@ -1053,13 +1086,15 @@ class DockerEnvironment(Environment):
             "done"
         )
         try:
-            subprocess.run(
+            cleanup_res = subprocess.run(
                 ["docker", "exec", self.container_name, "/bin/sh", "-c", cleanup_script],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=5.0,
                 check=False,
             )
+            if cleanup_res.returncode == 125 and self._confirm_container_stopped():
+                return "container is no longer running"
             return None
         except subprocess.TimeoutExpired:
             try:
@@ -1103,7 +1138,15 @@ class DockerEnvironment(Environment):
             if process.returncode == 127 and "bash: not found" in (process.stdout or ""):
                 cmd[cmd.index("/bin/bash")] = "/bin/sh"
                 process = _run_command_process(cmd, timeout=timeout)
-            return process.returncode, process.stdout
+            output = process.stdout or ""
+            if process.returncode == 125 or (
+                process.returncode != 0 and _looks_like_docker_infra_error(output)
+            ):
+                if self._confirm_container_stopped():
+                    cleaned = output.rstrip()
+                    marker = "[Error: Docker container is not running]"
+                    return process.returncode, f"{cleaned}\n{marker}" if cleaned else marker
+            return process.returncode, output
         except subprocess.TimeoutExpired as exc:
             note = self._cleanup_timed_out_exec(exec_id)
             return _decode_timeout_output(exc, timeout, note=note)

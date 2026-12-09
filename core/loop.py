@@ -11,7 +11,15 @@ from core.memory import Memory
 from core.model import AssistantMetadataModel, Model, UsageReportingModel
 from core.protocols import StreamCallback, StreamingModel
 from core.tools import ToolRegistry
-from core.types import HOOK_BLOCKED, STREAM_DONE, ContentPart, StepTrace, StreamEvent, ToolResult
+from core.types import (
+    ENVIRONMENT_ERROR,
+    HOOK_BLOCKED,
+    STREAM_DONE,
+    ContentPart,
+    StepTrace,
+    StreamEvent,
+    ToolResult,
+)
 from core.usage import normalize_usage
 
 _MAX_RUNAWAY_MEMORY_CHARS: int = int(load_defaults()["max_runaway_memory_chars"])
@@ -23,6 +31,13 @@ def _truncate_runaway_text(text: str, reason: str, limit: int = _MAX_RUNAWAY_MEM
     if len(text) <= limit:
         return f"{text}{marker}"
     return f"{text[:limit]}{marker}"
+
+
+def _env_stopped_detail(env: Any) -> str | None:
+    """Returns a non-empty failure detail when the execution environment is no longer running."""
+    if env is not None and not getattr(env, "is_running", True):
+        return "Container or execution environment is no longer running."
+    return None
 
 
 class AgentLoop:
@@ -69,6 +84,20 @@ class AgentLoop:
         start_time = time.time()
         self.last_post_step_outcome = None
         env = getattr(self.tools, "env", None)
+
+        stopped_detail = _env_stopped_detail(env)
+        if stopped_detail is not None:
+            trace = StepTrace(
+                step_index=step_index,
+                prompt_messages=[msg.to_dict() for msg in self.memory.get_messages()],
+                model_response={"content": stopped_detail, "tool_calls": []},
+                tool_results=[],
+                compaction_applied=False,
+                duration_s=time.time() - start_time,
+                stop_reason=ENVIRONMENT_ERROR,
+                stop_detail=stopped_detail,
+            )
+            return True, trace
 
         if self.hooks is not None:
             pre_step = self.hooks.run(
@@ -220,7 +249,12 @@ class AgentLoop:
         if tool_image_parts:
             self.memory.add_tool_images(tool_image_parts, sources=tool_image_sources)
 
-        if not terminated and self.hooks is not None:
+        post_stopped_detail = _env_stopped_detail(env)
+        if post_stopped_detail is not None:
+            terminated = True
+            stop_reason = ENVIRONMENT_ERROR
+            stop_detail = post_stopped_detail
+        elif not terminated and self.hooks is not None:
             post_outcome = self.hooks.run(
                 POST_STEP,
                 HookContext(

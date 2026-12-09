@@ -65,6 +65,7 @@ STREAM_USAGE = "usage"
 STREAM_DONE = "done"
 
 DOOM_LOOP = "doom_loop"
+ENVIRONMENT_ERROR = "environment_error"
 HOOK_BLOCKED = "hook_blocked"
 RUNAWAY_GENERATION = "runaway_generation"
 
@@ -975,7 +976,7 @@ class RunResult:
     score: float
     total_steps: int
     duration_s: float
-    finish_reason: str  # "completed" | "max_steps_exceeded" | "timeout" | "cost_limit" | "error" | "interrupted" | "rate_limited" | "doom_loop" | "hook_blocked" | "runaway_generation"
+    finish_reason: str  # "completed" | "max_steps_exceeded" | "timeout" | "cost_limit" | "error" | "environment_error" | "interrupted" | "rate_limited" | "doom_loop" | "hook_blocked" | "runaway_generation"
     trace_path: str
     workspace_path: str
     eval_result: EvalResult | None = None

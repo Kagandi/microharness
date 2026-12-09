@@ -567,6 +567,83 @@ class TestDoomLoopHook(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         make_doom_loop_hook(thrash_threshold=bad)  # type: ignore[arg-type]
 
+    def test_dead_container_fast_fails_with_environment_error(self):
+        """Invariant: An environment that stops running mid-run stops immediately as environment_error, not doom_loop."""
+        from unittest.mock import patch
+
+        from core.environment import GuardedEnvironment
+        from core.types import ENVIRONMENT_ERROR
+
+        class _DyingEnv(Environment):
+            def __init__(self, workspace_dir: Path):
+                super().__init__(workspace_dir=workspace_dir)
+                self._running = True
+
+            @property
+            def is_running(self) -> bool:
+                return self._running
+
+            def execute_bash(self, command: str, timeout: float = 30.0) -> tuple[int, str]:
+                if "pytest" in command:
+                    self._running = False
+                    return 1, "[Error: Docker container is not running]"
+                return super().execute_bash(command, timeout=timeout)
+
+        dying_env = GuardedEnvironment(_DyingEnv(self.workspace), mode="auto")
+        repeated_script = [
+            (f"Attempt {i}", [ToolCall(id=f"c{i}", name="bash", arguments={"command": "pytest"})])
+            for i in range(1, 6)
+        ] + [("Done", [])]
+        model = MockModel(repeated_script)
+        harness = Harness(
+            model=model,
+            workspace_dir=self.workspace,
+            runs_dir=self.runs_dir,
+            sandbox=False,
+            verbose=False,
+        )
+        with patch.object(harness, "_create_environment", return_value=dying_env):
+            res = harness.run(
+                Task(id="dead_container_mid_step", instruction="Run tests", max_steps=10)
+            )
+        self.assertEqual(res.finish_reason, ENVIRONMENT_ERROR)
+        self.assertFalse(res.passed)
+        self.assertEqual(res.total_steps, 1)
+        self.assertEqual(model.step_idx, 1)
+        trace = json.loads(Path(res.trace_path).read_text(encoding="utf-8"))
+        self.assertEqual(trace["finish_reason"], ENVIRONMENT_ERROR)
+        self.assertEqual(trace["steps"][0]["stop_reason"], ENVIRONMENT_ERROR)
+
+    def test_already_stopped_environment_aborts_before_llm_call(self):
+        """Invariant: When env.is_running is already False at step start, run stops before calling the model."""
+        from unittest.mock import patch
+
+        from core.environment import GuardedEnvironment
+        from core.types import ENVIRONMENT_ERROR
+
+        class _DeadEnv(Environment):
+            @property
+            def is_running(self) -> bool:
+                return False
+
+        dead_env = GuardedEnvironment(_DeadEnv(self.workspace), mode="auto")
+        model = MockModel([("Should never run", [])])
+        harness = Harness(
+            model=model,
+            workspace_dir=self.workspace,
+            runs_dir=self.runs_dir,
+            sandbox=False,
+            verbose=False,
+        )
+        with patch.object(harness, "_create_environment", return_value=dead_env):
+            res = harness.run(
+                Task(id="dead_container_pre_step", instruction="Run tests", max_steps=5)
+            )
+        self.assertEqual(res.finish_reason, ENVIRONMENT_ERROR)
+        self.assertFalse(res.passed)
+        self.assertEqual(res.total_steps, 0)
+        self.assertEqual(model.step_idx, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

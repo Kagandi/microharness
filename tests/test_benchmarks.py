@@ -553,6 +553,83 @@ class TestMiniSWEBenchmarks(unittest.TestCase):
         t3_rep = next(t for t in report.tasks if t.task_id == task3.id)
         self.assertTrue(t3_rep.passed)
 
+    def test_benchmark_suite_resume_reruns_environment_error_even_with_steps(self):
+        """Invariant: resume re-runs tasks with finish_reason='environment_error' even when total_steps > 0, while retaining doom_loop."""
+        from unittest.mock import MagicMock
+
+        from core.types import ENVIRONMENT_ERROR, RunResult
+
+        task1, eval1 = create_rate_limiter_task()
+        task2, eval2 = create_circular_serializer_task()
+
+        report_file = Path(self.tmp_dir) / "mini_swe_report.json"
+        initial_report_data = {
+            "suite_name": "Mini-SWE",
+            "total_tasks": 2,
+            "passed_tasks": 0,
+            "pass_rate": 0.0,
+            "mean_score": 0.0,
+            "total_duration_s": 20.0,
+            "tasks": [
+                {
+                    "task_id": task1.id,
+                    "passed": False,
+                    "score": 0.0,
+                    "total_steps": 17,
+                    "duration_s": 12.0,
+                    "finish_reason": ENVIRONMENT_ERROR,
+                    "trace_path": "/t1/trace.json",
+                    "workspace_path": "/t1/ws",
+                    "patch_path": None,
+                    "feedback": "Container stopped",
+                },
+                {
+                    "task_id": task2.id,
+                    "passed": False,
+                    "score": 0.0,
+                    "total_steps": 10,
+                    "duration_s": 8.0,
+                    "finish_reason": "doom_loop",
+                    "trace_path": "/t2/trace.json",
+                    "workspace_path": "/t2/ws",
+                    "patch_path": None,
+                    "feedback": "Repeated loop",
+                },
+            ],
+        }
+        report_file.write_text(json.dumps(initial_report_data), encoding="utf-8")
+
+        mock_harness = MagicMock()
+        mock_harness.run.side_effect = lambda t: RunResult(
+            task_id=t.id,
+            passed=True,
+            score=1.0,
+            total_steps=5,
+            duration_s=4.0,
+            finish_reason="completed",
+            trace_path=f"/{t.id}/trace.json",
+            workspace_path=f"/{t.id}/ws",
+        )
+        factory = MagicMock(return_value=mock_harness)
+
+        report = run_benchmark_suite(
+            harness_factory=factory,
+            tasks=[(task1, eval1), (task2, eval2)],
+            suite_name="Mini-SWE",
+            output_dir=self.tmp_dir,
+            verbose=False,
+            resume=True,
+        )
+
+        self.assertEqual(factory.call_count, 1)
+        self.assertEqual([call.args[0].id for call in mock_harness.run.call_args_list], [task1.id])
+        t1_rep = next(t for t in report.tasks if t.task_id == task1.id)
+        t2_rep = next(t for t in report.tasks if t.task_id == task2.id)
+        self.assertTrue(t1_rep.passed)
+        self.assertEqual(t1_rep.finish_reason, "completed")
+        self.assertFalse(t2_rep.passed)
+        self.assertEqual(t2_rep.finish_reason, "doom_loop")
+
     def test_benchmark_report_token_aggregation_and_scorecard(self):
         """Invariant: BenchmarkReport computes aggregate token usage, cache hit rate, and displays them in scorecard."""
         from benchmarks.runner import TaskReport, _build_report
