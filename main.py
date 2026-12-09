@@ -294,6 +294,12 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Maximum cumulative USD spend allowed per task including subagents (e.g. 0.50)",
     )
+    parser.add_argument(
+        "--max-completion-tokens",
+        type=int,
+        default=None,
+        help="Maximum completion/output tokens per model request (e.g. 32768, 65536)",
+    )
 
 
 def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
@@ -760,6 +766,7 @@ class CliContext:
     stream: bool | None = None
     finish_verification_gate: bool | None = None
     max_cost_usd: float | None = None
+    max_completion_tokens: int | None = None
     model_providers: tuple[ModelProvider, ...] = ()
     auth_flows: tuple[AuthFlowProvider, ...] = ()
     plugin_provider_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -842,6 +849,7 @@ class CliContext:
             stream=self.stream,
             finish_verification_gate=self.finish_verification_gate,
             max_cost_usd=self.max_cost_usd,
+            max_completion_tokens=self.max_completion_tokens,
         )
         if self.model_spec is not None:
             harness.apply_model_context_tokens(self.model_spec)
@@ -1372,6 +1380,13 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         default=get_default("max_cost_usd"),
         treat_empty_as_default=True,
     )
+    raw_max_comp = getattr(args, "max_completion_tokens", None)
+    max_completion_tokens = _parse_optional_positive_number(
+        raw_max_comp if raw_max_comp is not None else config.get("max_completion_tokens"),
+        "max_completion_tokens",
+        default=get_default("max_completion_tokens"),
+        treat_empty_as_default=True,
+    )
 
     return CliContext(
         args=args,
@@ -1410,6 +1425,7 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         stream=getattr(args, "stream", None),
         finish_verification_gate=getattr(args, "finish_gate", None),
         max_cost_usd=max_cost_usd,
+        max_completion_tokens=max_completion_tokens,
         model_providers=model_providers,
         auth_flows=auth_flows,
         plugin_provider_profiles=plugin_provider_profiles,

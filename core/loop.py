@@ -5,6 +5,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from core.defaults import load_defaults
 from core.hooks import POST_STEP, PRE_STEP, HookContext, HookOutcome, HookRegistry
 from core.memory import Memory
 from core.model import AssistantMetadataModel, Model, UsageReportingModel
@@ -12,6 +13,16 @@ from core.protocols import StreamCallback, StreamingModel
 from core.tools import ToolRegistry
 from core.types import HOOK_BLOCKED, STREAM_DONE, ContentPart, StepTrace, StreamEvent, ToolResult
 from core.usage import normalize_usage
+
+_MAX_RUNAWAY_MEMORY_CHARS: int = int(load_defaults()["max_runaway_memory_chars"])
+
+
+def _truncate_runaway_text(text: str, reason: str, limit: int = _MAX_RUNAWAY_MEMORY_CHARS) -> str:
+    """Compacts a runaway generation before committing it to Memory."""
+    marker = f"\n\n[Truncated by harness: {reason}]"
+    if len(text) <= limit:
+        return f"{text}{marker}"
+    return f"{text[:limit]}{marker}"
 
 
 class AgentLoop:
@@ -110,12 +121,26 @@ class AgentLoop:
             if isinstance(self.model, AssistantMetadataModel)
             else {}
         )
+        abort_probe = getattr(self.model, "get_last_runaway_abort", None)
+        runaway_abort: str | None = abort_probe() if callable(abort_probe) else None
 
-        # 4. Record assistant thought / intent into memory
+        # 4. Record assistant thought / intent into memory (compacting runaway prose)
+        memory_content = content
+        memory_extra_fields: dict[str, Any] | None = assistant_fields or None
+        if runaway_abort and not tool_calls:
+            memory_content = _truncate_runaway_text(content, runaway_abort)
+            if assistant_fields:
+                sanitized_fields = dict(assistant_fields)
+                for key in ("reasoning", "reasoning_content"):
+                    val = sanitized_fields.get(key)
+                    if isinstance(val, str) and len(val) > _MAX_RUNAWAY_MEMORY_CHARS:
+                        sanitized_fields[key] = _truncate_runaway_text(val, runaway_abort)
+                memory_extra_fields = sanitized_fields
+
         self.memory.add_assistant(
-            content=content,
+            content=memory_content,
             tool_calls=tool_calls,
-            extra_fields=assistant_fields or None,
+            extra_fields=memory_extra_fields,
         )
 
         step_usage: dict[str, Any] = {}
@@ -145,10 +170,17 @@ class AgentLoop:
                         metadata={"terminated": True},
                     ),
                 )
+            trace_response: dict[str, Any] = {
+                "content": memory_content if runaway_abort else content,
+                "tool_calls": [],
+                **assistant_fields,
+            }
+            if runaway_abort:
+                trace_response["runaway_abort"] = runaway_abort
             trace = StepTrace(
                 step_index=step_index,
                 prompt_messages=prompt_snapshot,
-                model_response={"content": content, "tool_calls": [], **assistant_fields},
+                model_response=trace_response,
                 tool_results=[],
                 compaction_applied=compaction_applied,
                 duration_s=time.time() - start_time,

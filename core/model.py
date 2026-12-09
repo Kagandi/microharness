@@ -180,6 +180,15 @@ strip_json_comments = config.strip_json_comments
 
 _MODEL_METADATA_TIMEOUT_S: float = float(_DEFAULTS["model_metadata_timeout"])
 DEFAULT_MODEL_TIMEOUT_S: float = float(_DEFAULTS["model_timeout"])
+DEFAULT_STREAM_NO_TOOL_MAX_CHARS: int = int(_DEFAULTS["stream_no_tool_max_chars"])
+DEFAULT_STREAM_REPETITION_MIN_CHARS: int = int(_DEFAULTS["stream_repetition_min_chars"])
+DEFAULT_STREAM_REPETITION_WINDOW_CHARS: int = int(_DEFAULTS["stream_repetition_window_chars"])
+DEFAULT_STREAM_REPETITION_NGRAM_WORDS: int = int(_DEFAULTS["stream_repetition_ngram_words"])
+DEFAULT_STREAM_REPETITION_NGRAM_CHARS: int = int(_DEFAULTS["stream_repetition_ngram_chars"])
+DEFAULT_STREAM_REPETITION_MAX_UNIQUE_RATIO: float = float(
+    _DEFAULTS["stream_repetition_max_unique_ratio"]
+)
+_REPETITION_CHECK_INTERVAL_CHARS: int = 1024
 _CONTEXT_WINDOW_KEYS: tuple[str, ...] = (
     "max_model_len",
     "context_length",
@@ -211,6 +220,45 @@ def _extract_context_window(entry: Any) -> int | None:
             if hit is not None:
                 return hit
     return None
+
+
+def _tail_from_parts(parts: list[str], limit: int) -> str:
+    """Collects at most the trailing ``limit`` characters from ``parts`` without joining all history."""
+    if not parts or limit <= 0:
+        return ""
+    collected: list[str] = []
+    remaining = limit
+    for chunk in reversed(parts):
+        if len(chunk) >= remaining:
+            collected.append(chunk[-remaining:])
+            break
+        collected.append(chunk)
+        remaining -= len(chunk)
+    collected.reverse()
+    return "".join(collected)
+
+
+def _is_repetitive_tail(
+    tail: str,
+    *,
+    ngram_words: int = DEFAULT_STREAM_REPETITION_NGRAM_WORDS,
+    ngram_chars: int = DEFAULT_STREAM_REPETITION_NGRAM_CHARS,
+    max_unique_ratio: float = DEFAULT_STREAM_REPETITION_MAX_UNIQUE_RATIO,
+) -> bool:
+    """Returns True when a streamed tail collapses into repetitive word or character loops."""
+    words = tail.split()
+    if len(words) >= ngram_words * 8:
+        shingles = [tuple(words[i : i + ngram_words]) for i in range(len(words) - ngram_words + 1)]
+        return (len(set(shingles)) / len(shingles)) <= max_unique_ratio
+    compact = "".join(words)
+    if len(compact) >= ngram_chars * 4:
+        stride = max(1, ngram_chars // 6)
+        grams = [
+            compact[i : i + ngram_chars] for i in range(0, len(compact) - ngram_chars + 1, stride)
+        ]
+        if grams:
+            return (len(set(grams)) / len(grams)) <= max_unique_ratio
+    return False
 
 
 def iter_sse_data(
@@ -415,6 +463,11 @@ class _StreamAccumulator:
     tool_id_to_index: dict[str, int] = field(default_factory=dict)
     last_usage: dict[str, Any] | None = None
     emitted_any: bool = False
+    has_tools: bool = False
+    content_chars: int = 0
+    reasoning_chars: int = 0
+    last_rep_check_chars: int = 0
+    runaway_abort_reason: str | None = None
 
     @property
     def has_content_or_tools(self) -> bool:
@@ -456,6 +509,13 @@ class HttpChatModel(UsageTelemetry):
         supports_streaming: bool | None = None,
         supports_stream_usage: bool | None = None,
         supports_vision: bool | None = None,
+        max_completion_tokens: int | None = None,
+        stream_no_tool_max_chars: int = DEFAULT_STREAM_NO_TOOL_MAX_CHARS,
+        stream_repetition_min_chars: int = DEFAULT_STREAM_REPETITION_MIN_CHARS,
+        stream_repetition_window_chars: int = DEFAULT_STREAM_REPETITION_WINDOW_CHARS,
+        stream_repetition_ngram_words: int = DEFAULT_STREAM_REPETITION_NGRAM_WORDS,
+        stream_repetition_ngram_chars: int = DEFAULT_STREAM_REPETITION_NGRAM_CHARS,
+        stream_repetition_max_unique_ratio: float = DEFAULT_STREAM_REPETITION_MAX_UNIQUE_RATIO,
     ):
         clean_url = base_url.rstrip("/")
         # Automatically handle both base URL and full /chat/completions URL
@@ -558,8 +618,20 @@ class HttpChatModel(UsageTelemetry):
             else config._coerce_bool(_DEFAULTS["supports_vision"])
         )
         self._init_cache_telemetry(cache_ttl)
+        self.max_completion_tokens: int | None = _strict_positive_int(max_completion_tokens)
+        if max_completion_tokens is not None and self.max_completion_tokens is None:
+            raise ValueError(
+                f"Unsupported max_completion_tokens: {max_completion_tokens!r}. Must be > 0."
+            )
+        self.stream_no_tool_max_chars = max(0, int(stream_no_tool_max_chars))
+        self.stream_repetition_min_chars = max(0, int(stream_repetition_min_chars))
+        self.stream_repetition_window_chars = max(256, int(stream_repetition_window_chars))
+        self.stream_repetition_ngram_words = max(2, int(stream_repetition_ngram_words))
+        self.stream_repetition_ngram_chars = max(8, int(stream_repetition_ngram_chars))
+        self.stream_repetition_max_unique_ratio = float(stream_repetition_max_unique_ratio)
         self._cancel_probe: Callable[[], bool] | None = None
         self._last_assistant_fields: dict[str, Any] = {}
+        self._last_runaway_abort: str | None = None
         self._context_window_probed: bool = False
         self._cached_context_window: int | None = None
         self._streaming_rejected: bool = False
@@ -670,6 +742,21 @@ class HttpChatModel(UsageTelemetry):
     def get_reasoning_effort(self) -> str | None:
         """Returns the current reasoning effort level or None."""
         return self.reasoning_effort
+
+    def set_max_completion_tokens(self, limit: int | None) -> int | None:
+        """Configures an optional completion-token ceiling for subsequent requests."""
+        if limit is None:
+            self.max_completion_tokens = None
+            return None
+        parsed = _strict_positive_int(limit)
+        if parsed is None:
+            raise ValueError(f"Unsupported max_completion_tokens: {limit!r}. Must be > 0.")
+        self.max_completion_tokens = parsed
+        return parsed
+
+    def get_last_runaway_abort(self) -> str | None:
+        """Returns the runaway-generation abort reason from the last step, or None."""
+        return self._last_runaway_abort
 
     def _build_headers(self) -> dict[str, str]:
         headers = {
@@ -821,6 +908,9 @@ class HttpChatModel(UsageTelemetry):
             else:
                 payload["tools"] = tools
             payload["tool_choice"] = "auto"
+
+        if self.max_completion_tokens is not None:
+            payload["max_tokens"] = self.max_completion_tokens
 
         if stream:
             payload["stream"] = True
@@ -1131,6 +1221,7 @@ class HttpChatModel(UsageTelemetry):
         raw_content = delta.get("content")
         if isinstance(raw_content, str) and raw_content:
             acc.content_parts.append(raw_content)
+            acc.content_chars += len(raw_content)
             emit(StreamEvent(kind=STREAM_TEXT, text=raw_content))
         elif isinstance(raw_content, list):
             parts = [
@@ -1144,18 +1235,21 @@ class HttpChatModel(UsageTelemetry):
             if parts:
                 chunk_text = "".join(parts)
                 acc.content_parts.append(chunk_text)
+                acc.content_chars += len(chunk_text)
                 emit(StreamEvent(kind=STREAM_TEXT, text=chunk_text))
 
         rc_delta = ""
         raw_rc = delta.get("reasoning_content")
         if isinstance(raw_rc, str) and raw_rc:
             acc.reasoning_content_parts.append(raw_rc)
+            acc.reasoning_chars += len(raw_rc)
             rc_delta = raw_rc
 
         r_delta = ""
         raw_r = delta.get("reasoning")
         if isinstance(raw_r, str) and raw_r:
             acc.reasoning_parts.append(raw_r)
+            acc.reasoning_chars += len(raw_r)
             r_delta = raw_r
         elif raw_r is not None and not isinstance(raw_r, str):
             acc.reasoning_opaque = copy.deepcopy(raw_r)
@@ -1237,6 +1331,40 @@ class HttpChatModel(UsageTelemetry):
                         )
                     )
 
+    def _check_stream_runaway(self, acc: _StreamAccumulator) -> str | None:
+        """Detects intra-step no-tool repetition loops or runaway prose during SSE streaming."""
+        if acc.tool_calls:
+            return None
+        if (
+            acc.has_tools
+            and self.stream_no_tool_max_chars > 0
+            and acc.content_chars >= self.stream_no_tool_max_chars
+        ):
+            return f"no-tool text exceeded {self.stream_no_tool_max_chars} chars"
+        total_chars = acc.content_chars + acc.reasoning_chars
+        if (
+            self.stream_repetition_min_chars <= 0
+            or total_chars - acc.last_rep_check_chars < _REPETITION_CHECK_INTERVAL_CHARS
+        ):
+            return None
+        acc.last_rep_check_chars = total_chars
+        checks: list[tuple[str, int, list[str]]] = [
+            ("text", acc.content_chars, acc.content_parts),
+            ("reasoning", acc.reasoning_chars, acc.reasoning_content_parts or acc.reasoning_parts),
+        ]
+        for label, count, parts in checks:
+            if count < self.stream_repetition_min_chars:
+                continue
+            tail = _tail_from_parts(parts, self.stream_repetition_window_chars)
+            if _is_repetitive_tail(
+                tail,
+                ngram_words=self.stream_repetition_ngram_words,
+                ngram_chars=self.stream_repetition_ngram_chars,
+                max_unique_ratio=self.stream_repetition_max_unique_ratio,
+            ):
+                return f"repetitive {label} generation"
+        return None
+
     def _consume_sse_response(
         self,
         resp: Any,
@@ -1311,6 +1439,12 @@ class HttpChatModel(UsageTelemetry):
                 ) from exc
             if isinstance(chunk, dict):
                 self._process_sse_chunk(chunk, acc, on_event)
+                abort_reason = self._check_stream_runaway(acc)
+                if abort_reason is not None:
+                    acc.runaway_abort_reason = abort_reason
+                    break
+
+        self._last_runaway_abort = acc.runaway_abort_reason
 
         assistant_fields: dict[str, Any] = {}
         if acc.reasoning_content_parts:
@@ -1357,7 +1491,7 @@ class HttpChatModel(UsageTelemetry):
         for attempt in range(self.retry.max_attempts):
             self._raise_if_cancelled("before retry attempt")
             request = self._build_signed_request(body_bytes, headers)
-            acc = _StreamAccumulator()
+            acc = _StreamAccumulator(has_tools=bool(tools))
             try:
                 with urllib.request.urlopen(
                     request, timeout=self._request_timeout(attempt)
@@ -1407,6 +1541,7 @@ class HttpChatModel(UsageTelemetry):
     ) -> tuple[str, list[ToolCall]]:
         """Generates a completion via SSE streaming, falling back cleanly when unsupported."""
         self._last_assistant_fields = {}
+        self._last_runaway_abort = None
         if not self.supports_streaming or self._streaming_rejected:
             return self._generate_blocking_with_events(messages, tools, on_event)
 
@@ -1436,6 +1571,7 @@ class HttpChatModel(UsageTelemetry):
         self, messages: list[Message], tools: list[dict[str, Any]]
     ) -> tuple[str, list[ToolCall]]:
         self._last_assistant_fields = {}
+        self._last_runaway_abort = None
         headers = self._build_headers()
         payload = self._build_payload(messages, tools)
         res_body = self._send_request(payload, headers)

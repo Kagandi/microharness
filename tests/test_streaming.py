@@ -1477,8 +1477,124 @@ class TestStreamingFrontendsAndLoop(unittest.TestCase):
                 res_q = harness_q.run(Task(id="tq", instruction="hi"))
             self.assertEqual(res_q.finish_reason, "completed")
             sent_q = json.loads(mock_open_q.call_args[0][0].data.decode("utf-8"))
-            self.assertNotIn("stream", sent_q)
+            self.assertEqual(sent_q.get("stream"), None)
             self.assertEqual(buf_q.getvalue(), "")
+
+    def test_stream_runaway_guard_and_max_completion_tokens(self):
+        """Invariant: SSE runaway/repetition guard aborts loops early without breaking long normal/tool streams."""
+        # 1. max_completion_tokens payload wiring and validation
+        with self.assertRaises(ValueError):
+            _make_model(max_completion_tokens=0)
+        with self.assertRaises(ValueError):
+            _make_model(max_completion_tokens=True)  # type: ignore[arg-type]
+
+        capped = _make_model(max_completion_tokens=4096)
+        payload_capped = capped._build_payload([Message(role="user", content="hi")], [])
+        self.assertEqual(payload_capped["max_tokens"], 4096)
+        uncapped = _make_model()
+        self.assertNotIn(
+            "max_tokens", uncapped._build_payload([Message(role="user", content="hi")], [])
+        )
+
+        # 2. Repetitive no-tool prose aborts early before reading trailing sentinel chunk
+        rep_model = _make_model(
+            stream_repetition_min_chars=512,
+            stream_repetition_window_chars=512,
+            stream_no_tool_max_chars=50000,
+        )
+        rep_chunk = "Call write_file. Write file. Tool next. Add tests. Writing now. " * 4
+        lines_rep = _sse_lines(
+            *[{"choices": [{"delta": {"content": rep_chunk}}]} for _ in range(12)],
+            {"choices": [{"delta": {"content": "SHOULD_NOT_REACH"}}]},
+            "[DONE]",
+        )
+        with patch("urllib.request.urlopen", return_value=_FakeSSEResponse(lines_rep)):
+            out_rep, tc_rep = rep_model.generate_stream(
+                [Message(role="user", content="fix")],
+                [{"type": "function", "function": {"name": "bash"}}],
+            )
+        self.assertEqual(tc_rep, [])
+        self.assertEqual(rep_model.get_last_runaway_abort(), "repetitive text generation")
+        self.assertNotIn("SHOULD_NOT_REACH", out_rep)
+
+        # 3. Unbroken low-whitespace repetition aborts cleanly
+        unbroken_chunk = "abcdef1234567890" * 16
+        lines_unbroken = _sse_lines(
+            *[{"choices": [{"delta": {"content": unbroken_chunk}}]} for _ in range(6)],
+            {"choices": [{"delta": {"content": "TRAILING_MARKER"}}]},
+            "[DONE]",
+        )
+        with patch("urllib.request.urlopen", return_value=_FakeSSEResponse(lines_unbroken)):
+            out_unbroken, _ = rep_model.generate_stream([Message(role="user", content="fix")], [])
+        self.assertEqual(rep_model.get_last_runaway_abort(), "repetitive text generation")
+        self.assertNotIn("TRAILING_MARKER", out_unbroken)
+
+        # 4. Un-tooled char cap triggers only when tools were provided
+        cap_model = _make_model(
+            stream_no_tool_max_chars=300,
+            stream_repetition_min_chars=0,
+        )
+        diverse_lines = _sse_lines(
+            {"choices": [{"delta": {"content": "Alpha beta gamma delta epsilon zeta. " * 6}}]},
+            {"choices": [{"delta": {"content": "Theta iota kappa lambda mu nu xi. " * 6}}]},
+            {"choices": [{"delta": {"content": "UNREACHED_TAIL"}}]},
+            "[DONE]",
+        )
+        with patch("urllib.request.urlopen", return_value=_FakeSSEResponse(diverse_lines)):
+            out_cap, _ = cap_model.generate_stream(
+                [Message(role="user", content="fix")],
+                [{"type": "function", "function": {"name": "bash"}}],
+            )
+        self.assertEqual(cap_model.get_last_runaway_abort(), "no-tool text exceeded 300 chars")
+        self.assertNotIn("UNREACHED_TAIL", out_cap)
+
+        # Negative A: without tools, long diverse prose is allowed
+        with patch("urllib.request.urlopen", return_value=_FakeSSEResponse(diverse_lines)):
+            out_no_tools, _ = cap_model.generate_stream([Message(role="user", content="essay")], [])
+        self.assertIsNone(cap_model.get_last_runaway_abort())
+        self.assertIn("UNREACHED_TAIL", out_no_tools)
+
+        # Negative B: once tool_calls begin, long repetitive arguments are never aborted
+        tool_lines = _sse_lines(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 0, "id": "c1", "function": {"name": "write_file"}}
+                            ]
+                        }
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "function": {
+                                        "arguments": json.dumps(
+                                            {"path": "a.txt", "content": rep_chunk * 4}
+                                        )
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+            "[DONE]",
+        )
+        with patch("urllib.request.urlopen", return_value=_FakeSSEResponse(tool_lines)):
+            _, tc_ok = cap_model.generate_stream(
+                [Message(role="user", content="write")],
+                [{"type": "function", "function": {"name": "write_file"}}],
+            )
+        self.assertIsNone(cap_model.get_last_runaway_abort())
+        self.assertEqual(len(tc_ok), 1)
+        self.assertEqual(tc_ok[0].name, "write_file")
 
 
 if __name__ == "__main__":

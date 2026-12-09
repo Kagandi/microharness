@@ -28,6 +28,7 @@ DEFAULT_MAX_CONTEXT_TOKENS: int = int(get_default("max_context_tokens"))
 DEFAULT_TRIGGER_RATIO: float = float(get_default("trigger_ratio"))
 DEFAULT_SUBAGENT_MAX_STEPS: int | None = get_default("subagent_max_steps")
 DEFAULT_MAX_COST_USD: float | None = get_default("max_cost_usd")
+DEFAULT_MAX_COMPLETION_TOKENS: int | None = get_default("max_completion_tokens")
 
 GLOBAL_CONFIG_FILENAME = "config.json"
 PROJECT_CONFIG_RELPATH = ".microharness/config.json"
@@ -323,6 +324,7 @@ class HarnessConfig:
     bash_timeout: float | None = None
     subagent_max_steps: int | None = None
     max_cost_usd: float | None = None
+    max_completion_tokens: int | None = None
     hooks: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None
     disabled_hooks: Sequence[str] | None = None
     include_default_hooks: bool | None = None
@@ -385,6 +387,14 @@ class HarnessConfig:
             "max_cost_usd",
             as_float=True,
             default=DEFAULT_MAX_COST_USD,
+            treat_empty_as_default=True,
+        )
+        max_completion_tokens: int | None = _parse_optional_positive_number(
+            self.max_completion_tokens
+            if self.max_completion_tokens is not None
+            else layers.merged.get("max_completion_tokens"),
+            "max_completion_tokens",
+            default=DEFAULT_MAX_COMPLETION_TOKENS,
             treat_empty_as_default=True,
         )
 
@@ -478,6 +488,7 @@ class HarnessConfig:
             bash_timeout=bash_timeout,
             subagent_max_steps=subagent_max_steps,
             max_cost_usd=max_cost_usd,
+            max_completion_tokens=max_completion_tokens,
             hooks=tuple(hook_specs),
             disabled_hooks=tuple(disabled_seen),
             include_default_hooks=c.pick(
@@ -558,6 +569,7 @@ class ResolvedConfig:
     bash_timeout: float
     subagent_max_steps: int | None
     max_cost_usd: float | None = None
+    max_completion_tokens: int | None = None
     hooks: tuple[dict[str, Any], ...] = ()
     disabled_hooks: tuple[str, ...] = ()
     include_default_hooks: bool = True

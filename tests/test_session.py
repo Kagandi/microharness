@@ -386,6 +386,94 @@ class TestRunSteps(unittest.TestCase):
         self.assertTrue(ok.finished)
         self.assertEqual(ok.reason, "completed")
 
+    def test_run_steps_compacts_runaway_memory_and_stops_after_max_runaway_aborts(self):
+        """Invariant: AgentLoop truncates runaway content in Memory and run_steps stops after max_runaway_aborts."""
+        from core.environment import Environment
+        from core.loop import AgentLoop
+        from core.memory import Memory
+        from core.session import DEFAULT_RUNAWAY_NUDGE
+        from core.tools import ToolRegistry
+        from core.types import RUNAWAY_GENERATION, ToolCall
+
+        class _RunawayModel(MockModel):
+            def __init__(self, script_with_aborts):
+                super().__init__([(txt, tcs) for txt, tcs, _ in script_with_aborts])
+                self._aborts = [ab for _, _, ab in script_with_aborts]
+                self._last_abort: str | None = None
+
+            def generate(self, messages, tools):
+                idx = self.step_idx
+                self._last_abort = self._aborts[idx] if idx < len(self._aborts) else None
+                return super().generate(messages, tools)
+
+            def get_last_runaway_abort(self) -> str | None:
+                return self._last_abort
+
+        huge_loop = "Call write_file now. " * 200  # 4200 chars > 1500 memory cap
+        model = _RunawayModel(
+            [
+                (huge_loop, [], "repetitive text generation"),
+                ("Recovered", [ToolCall(id="t1", name="echo_ok", arguments={})], None),
+                (huge_loop, [], "repetitive text generation"),
+            ]
+        )
+
+        class _EchoTool:
+            name = "echo_ok"
+            description = "ok"
+            parameters = {"type": "object", "properties": {}, "required": []}
+
+            def execute(self):
+                return 0, "ok"
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            env = Environment(workspace_dir=Path(tmp_dir))
+            reg = ToolRegistry(env=env)
+            reg.register(_EchoTool())
+            mem = Memory(system_prompt="sys", user_prompt="task")
+            loop = AgentLoop(model=model, memory=mem, tools=reg)
+            tracer = FakeTracer()
+
+            outcome = run_steps(
+                model,
+                loop,
+                tracer,
+                start_step=1,
+                max_steps=10,
+                require_finish_tool=True,
+                max_runaway_aborts=1,
+            )
+
+            self.assertFalse(outcome.finished)
+            self.assertEqual(outcome.reason, RUNAWAY_GENERATION)
+            self.assertEqual(len(tracer.steps), 3)
+            self.assertEqual(
+                tracer.steps[0].model_response["runaway_abort"], "repetitive text generation"
+            )
+            # Memory must contain truncated marker (not full 4200 chars) and the sharp runaway nudge
+            assistant_msgs = [m for m in mem.get_messages() if m.role == "assistant"]
+            self.assertIn(
+                "[Truncated by harness: repetitive text generation]", assistant_msgs[0].content
+            )
+            self.assertLess(len(assistant_msgs[0].content), 1600)
+            user_msgs = [m for m in mem.get_messages() if m.role == "user"]
+            self.assertEqual(user_msgs[1].content, DEFAULT_RUNAWAY_NUDGE)
+
+            # Negative case: require_finish_tool=False ends immediately on single step without runaway nudge
+            mem_free = Memory(system_prompt="sys", user_prompt="chat")
+            m_free = _RunawayModel([(huge_loop, [], "repetitive text generation")])
+            ok_free = run_steps(
+                m_free,
+                AgentLoop(model=m_free, memory=mem_free, tools=ToolRegistry(env=env)),
+                FakeTracer(),
+                start_step=1,
+                max_steps=5,
+                require_finish_tool=False,
+                max_runaway_aborts=1,
+            )
+            self.assertTrue(ok_free.finished)
+            self.assertEqual(ok_free.reason, "completed")
+
 
 class TestSessionResolution(unittest.TestCase):
     def setUp(self):

@@ -65,6 +65,7 @@ _FRONTMATTER_INT_KEYS: frozenset[str] = frozenset(
     {
         "max_tool_tokens",
         "max_context_tokens",
+        "max_completion_tokens",
         "max_step_retries",
         "subagent_max_steps",
         "docker_pids_limit",

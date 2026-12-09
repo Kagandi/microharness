@@ -66,6 +66,7 @@ STREAM_DONE = "done"
 
 DOOM_LOOP = "doom_loop"
 HOOK_BLOCKED = "hook_blocked"
+RUNAWAY_GENERATION = "runaway_generation"
 
 PERMISSION_MODES: frozenset[str] = frozenset({"auto", "ask", "read-only"})
 _PERMISSION_MODE_ALIASES: dict[str, str] = {
@@ -974,7 +975,7 @@ class RunResult:
     score: float
     total_steps: int
     duration_s: float
-    finish_reason: str  # "completed" | "max_steps_exceeded" | "timeout" | "cost_limit" | "error" | "interrupted" | "rate_limited" | "doom_loop" | "hook_blocked"
+    finish_reason: str  # "completed" | "max_steps_exceeded" | "timeout" | "cost_limit" | "error" | "interrupted" | "rate_limited" | "doom_loop" | "hook_blocked" | "runaway_generation"
     trace_path: str
     workspace_path: str
     eval_result: EvalResult | None = None
