@@ -1113,6 +1113,78 @@ class TestDockerResourceLimitsAndGuardedEnvironment(unittest.TestCase):
             isinstance(GuardedEnvironment(self.inner, mode="auto"), ContainerEnvironment)
         )
 
+    def test_docker_execute_bash_marks_stopped_on_daemon_error(self):
+        """Invariant: Docker daemon/exec errors verified by docker inspect flip is_running to False."""
+        from unittest.mock import MagicMock, patch
+
+        d_env = DockerEnvironment.__new__(DockerEnvironment)
+        d_env.container_name = "dead_mid_run"
+        d_env._container_started = True
+
+        exec_fail = MagicMock(
+            returncode=125,
+            stdout="Error response from daemon: Container dead_mid_run is not running\n",
+        )
+        inspect_stopped = MagicMock(returncode=0, stdout="false\n")
+
+        with patch("subprocess.run", side_effect=[exec_fail, inspect_stopped]) as mock_run:
+            code, out = d_env.execute_bash("pytest")
+
+        self.assertEqual(code, 125)
+        self.assertIn("[Error: Docker container is not running]", out)
+        self.assertFalse(d_env.is_running)
+        self.assertEqual(mock_run.call_count, 2)
+        self.assertEqual(
+            mock_run.call_args_list[1][0][0],
+            ["docker", "inspect", "-f", "{{.State.Running}}", "dead_mid_run"],
+        )
+
+        # Subsequent calls short-circuit without invoking subprocess again.
+        with patch("subprocess.run") as no_call:
+            code2, out2 = d_env.execute_bash("pytest")
+        self.assertEqual(code2, 1)
+        self.assertEqual(out2, "[Error: Docker container is not running]")
+        no_call.assert_not_called()
+
+    def test_docker_execute_bash_does_not_false_positive_when_inspect_running(self):
+        """Invariant: In-container stderr matching fatal markers leaves is_running=True if inspect reports running."""
+        from unittest.mock import MagicMock, patch
+
+        d_env = DockerEnvironment.__new__(DockerEnvironment)
+        d_env.container_name = "healthy_container"
+        d_env._container_started = True
+
+        cmd_fail = MagicMock(returncode=1, stdout="No such container")
+        inspect_running = MagicMock(returncode=0, stdout="true\n")
+
+        with patch("subprocess.run", side_effect=[cmd_fail, inspect_running]) as mock_run:
+            code, out = d_env.execute_bash("echo 'No such container' && exit 1")
+
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "No such container")
+        self.assertTrue(d_env.is_running)
+        self.assertEqual(mock_run.call_count, 2)
+
+    def test_docker_cleanup_timeout_marks_stopped_on_exit_125(self):
+        """Invariant: Cleanup exec returning Docker exit 125 marks container stopped when inspect confirms."""
+        import subprocess
+        from unittest.mock import MagicMock, patch
+
+        d_env = DockerEnvironment.__new__(DockerEnvironment)
+        d_env.container_name = "vanished_container"
+        d_env._container_started = True
+
+        exec_timeout = subprocess.TimeoutExpired(cmd=["docker", "exec"], timeout=1.0)
+        cleanup_125 = MagicMock(returncode=125)
+        inspect_missing = MagicMock(returncode=1, stdout="")
+
+        with patch("subprocess.run", side_effect=[exec_timeout, cleanup_125, inspect_missing]):
+            code, out = d_env.execute_bash("sleep 5", timeout=1.0)
+
+        self.assertEqual(code, 124)
+        self.assertIn("container is no longer running", out)
+        self.assertFalse(d_env.is_running)
+
 
 if __name__ == "__main__":
     unittest.main()

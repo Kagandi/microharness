@@ -30,6 +30,7 @@ from core.protocols import (
 )
 from core.types import (
     ASSISTANT_EXTRA_KEYS,
+    ENVIRONMENT_ERROR,
     HOOK_BLOCKED,
     RUNAWAY_GENERATION,
     STREAM_DONE,
@@ -260,6 +261,11 @@ def run_steps(
     env = (
         getattr(getattr(loop, "tools", None), "env", None) if isinstance(loop, AgentLoop) else None
     )
+
+    if env is not None and not getattr(env, "is_running", True):
+        detail = "Container or execution environment is no longer running."
+        tracer.log(f"\n🛑 Stopping loop ({ENVIRONMENT_ERROR}): {detail}")
+        return StepOutcome(False, ENVIRONMENT_ERROR, step_idx, detail=detail)
 
     if isinstance(hooks, HookRegistry):
         pre_turn = hooks.run(PRE_TURN, HookContext(event=PRE_TURN, env=env, step_index=step_idx))

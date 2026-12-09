@@ -557,9 +557,11 @@ def run_benchmark_suite(
                     # or aborted before executing any steps.
                     # Retain tasks that passed, OR completed normal evaluation without an error
                     # (do not re-run legitimate attempts just because the agent did not pass).
-                    is_error = finish_reason in ("error", "rate_limited") or (
-                        not is_passed and total_steps == 0
-                    )
+                    is_error = finish_reason in (
+                        "error",
+                        "environment_error",
+                        "rate_limited",
+                    ) or (not is_passed and total_steps == 0)
                     if is_passed or not is_error:
                         retained_tasks_map[(task_id, attempt)] = TaskReport(
                             task_id=task_id,
