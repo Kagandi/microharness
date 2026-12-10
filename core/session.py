@@ -87,6 +87,104 @@ class StepOutcome:
     detail: str | None = None
 
 
+@dataclass(frozen=True)
+class StepContinuationDecision:
+    """Decision on whether a completed step ends the turn, continues, or needs a nudge."""
+
+    action: str
+    message: str = ""
+    nudge_prompt: str = ""
+    stop_reason: str | None = None
+
+
+class TurnContinuationState:
+    """Tracks empty-turn and runaway-generation nudges across steps in a single turn."""
+
+    def __init__(
+        self,
+        *,
+        require_finish_tool: bool = False,
+        max_empty_nudges: int = DEFAULT_MAX_EMPTY_NUDGES,
+        max_runaway_aborts: int = DEFAULT_MAX_RUNAWAY_ABORTS,
+        finish_nudge: str = DEFAULT_FINISH_NUDGE,
+    ):
+        self.require_finish_tool = bool(require_finish_tool)
+        self.max_empty_nudges = max_empty_nudges
+        self.max_runaway_aborts = max_runaway_aborts
+        self.finish_nudge = finish_nudge
+        self.consecutive_empty_nudges = 0
+        self.runaway_aborts = 0
+
+    def evaluate(
+        self,
+        *,
+        is_finished: bool,
+        step_trace: Any,
+        completed_step: int,
+        has_remaining_steps: bool,
+    ) -> StepContinuationDecision:
+        """Evaluates whether the turn finished, continues, or requires a continuation nudge."""
+        tool_calls = step_trace.model_response.get("tool_calls") or []
+        if tool_calls:
+            self.consecutive_empty_nudges = 0
+
+        if not is_finished:
+            return StepContinuationDecision(action="continue")
+
+        runaway_abort = step_trace.model_response.get("runaway_abort")
+        if not self.require_finish_tool or tool_calls:
+            return StepContinuationDecision(action="finished")
+
+        if isinstance(runaway_abort, str) and runaway_abort:
+            self.runaway_aborts += 1
+            if self.runaway_aborts > self.max_runaway_aborts:
+                detail = (
+                    f"Aborted after {self.runaway_aborts} runaway no-tool generations "
+                    f"(last: {runaway_abort})."
+                )
+                return StepContinuationDecision(
+                    action="stop_runaway",
+                    message=detail,
+                    stop_reason=RUNAWAY_GENERATION,
+                )
+            if not has_remaining_steps:
+                return StepContinuationDecision(
+                    action="max_steps",
+                    stop_reason=MAX_STEPS_EXCEEDED,
+                )
+            return StepContinuationDecision(
+                action="nudge_runaway",
+                message=(
+                    f"Step {completed_step} aborted ({runaway_abort}); nudging model to "
+                    f"emit a tool call ({self.runaway_aborts}/{self.max_runaway_aborts})..."
+                ),
+                nudge_prompt=DEFAULT_RUNAWAY_NUDGE,
+            )
+
+        self.consecutive_empty_nudges += 1
+        if self.consecutive_empty_nudges > self.max_empty_nudges:
+            return StepContinuationDecision(
+                action="stop_empty",
+                message=(
+                    f"Model stopped without calling finish after {self.max_empty_nudges} "
+                    "continuation prompts; ending run."
+                ),
+            )
+        if not has_remaining_steps:
+            return StepContinuationDecision(
+                action="max_steps",
+                stop_reason=MAX_STEPS_EXCEEDED,
+            )
+        return StepContinuationDecision(
+            action="nudge_empty",
+            message=(
+                f"No tool call at step {completed_step}; prompting model to continue or call "
+                f"finish ({self.consecutive_empty_nudges}/{self.max_empty_nudges})..."
+            ),
+            nudge_prompt=self.finish_nudge,
+        )
+
+
 class CliStreamRenderer:
     """Streams incremental reasoning, assistant prose, and tool-call announcements to stdout."""
 
@@ -197,10 +295,8 @@ def rate_limit_wait(model: Model) -> float:
         return 0.0
 
 
-def _final_response_text(step_trace: Any) -> str:
-    content = step_trace.model_response.get("content", "")
-    if isinstance(content, str) and content.strip():
-        return content
+def extract_finish_tool_output(step_trace: Any) -> str | None:
+    """Returns the output from a successful ``finish`` tool call in ``step_trace``, if any."""
     results = getattr(step_trace, "tool_results", None) or []
     tool_calls = step_trace.model_response.get("tool_calls") or []
     finish_ids = {
@@ -211,7 +307,9 @@ def _final_response_text(step_trace: Any) -> str:
     if finish_ids:
         for res in results:
             if isinstance(res, dict) and res.get("call_id") in finish_ids:
-                return str(res.get("output", ""))
+                if int(res.get("exit_code", 0) or 0) == 0:
+                    return str(res.get("output", ""))
+                return None
     for idx, tc in enumerate(tool_calls):
         if (
             isinstance(tc, dict)
@@ -219,7 +317,20 @@ def _final_response_text(step_trace: Any) -> str:
             and idx < len(results)
             and isinstance(results[idx], dict)
         ):
-            return str(results[idx].get("output", ""))
+            if int(results[idx].get("exit_code", 0) or 0) == 0:
+                return str(results[idx].get("output", ""))
+            return None
+    return None
+
+
+def _final_response_text(step_trace: Any) -> str:
+    content = step_trace.model_response.get("content", "")
+    if isinstance(content, str) and content.strip():
+        return content
+    finish_output = extract_finish_tool_output(step_trace)
+    if finish_output is not None:
+        return finish_output
+    results = getattr(step_trace, "tool_results", None) or []
     if results and isinstance(results[-1], dict):
         return str(results[-1].get("output", ""))
     return content if isinstance(content, str) else ""
@@ -255,8 +366,12 @@ def run_steps(
     """
     step_idx = start_step
     step_attempts = 0
-    consecutive_empty_nudges = 0
-    runaway_aborts = 0
+    continuation = TurnContinuationState(
+        require_finish_tool=require_finish_tool,
+        max_empty_nudges=max_empty_nudges,
+        max_runaway_aborts=max_runaway_aborts,
+        finish_nudge=finish_nudge,
+    )
     hooks = getattr(loop, "hooks", None) if isinstance(loop, AgentLoop) else None
     env = (
         getattr(getattr(loop, "tools", None), "env", None) if isinstance(loop, AgentLoop) else None
@@ -373,76 +488,48 @@ def run_steps(
             if isinstance(post_outcome, HookOutcome) and post_outcome.messages:
                 tracer.log(f"\n↪️ {post_outcome.combined_message}")
 
-            tool_calls = step_trace.model_response.get("tool_calls") or []
-            if tool_calls:
-                consecutive_empty_nudges = 0
+            has_remaining = max_steps is None or (step_idx - start_step) < max_steps
+            decision = continuation.evaluate(
+                is_finished=is_finished,
+                step_trace=step_trace,
+                completed_step=completed_step,
+                has_remaining_steps=has_remaining,
+            )
+            if decision.action == "finished":
+                if on_finish:
+                    on_finish(_final_response_text(step_trace))
+                turn_outcome = StepOutcome(True, COMPLETED, step_idx)
+                return turn_outcome
 
-            if is_finished:
-                runaway_abort = step_trace.model_response.get("runaway_abort")
-                if not require_finish_tool or tool_calls:
-                    if on_finish:
-                        on_finish(_final_response_text(step_trace))
-                    turn_outcome = StepOutcome(True, COMPLETED, step_idx)
-                    return turn_outcome
+            if decision.action == "stop_runaway":
+                tracer.log(f"\n🛑 {decision.message}")
+                turn_outcome = StepOutcome(
+                    False, RUNAWAY_GENERATION, step_idx, detail=decision.message
+                )
+                return turn_outcome
 
-                if isinstance(runaway_abort, str) and runaway_abort:
-                    runaway_aborts += 1
-                    if runaway_aborts > max_runaway_aborts:
-                        detail = (
-                            f"Aborted after {runaway_aborts} runaway no-tool generations "
-                            f"(last: {runaway_abort})."
-                        )
-                        tracer.log(f"\n🛑 {detail}")
-                        turn_outcome = StepOutcome(
-                            False, RUNAWAY_GENERATION, step_idx, detail=detail
-                        )
-                        return turn_outcome
+            if decision.action == "stop_empty":
+                tracer.log(f"\n⚠️ {decision.message}")
+                if on_finish:
+                    on_finish(_final_response_text(step_trace))
+                turn_outcome = StepOutcome(True, COMPLETED, step_idx)
+                return turn_outcome
 
-                    cost_outcome = _check_cost_limit()
-                    if cost_outcome is not None:
-                        turn_outcome = cost_outcome
-                        return turn_outcome
+            cost_outcome = _check_cost_limit()
+            if cost_outcome is not None:
+                turn_outcome = cost_outcome
+                return turn_outcome
 
-                    if max_steps is not None and (step_idx - start_step) >= max_steps:
-                        turn_outcome = StepOutcome(False, MAX_STEPS_EXCEEDED, step_idx)
-                        return turn_outcome
+            if decision.action == "max_steps":
+                turn_outcome = StepOutcome(False, MAX_STEPS_EXCEEDED, step_idx)
+                return turn_outcome
 
-                    tracer.log(
-                        f"\n⚠️ Step {completed_step} aborted ({runaway_abort}); nudging model to "
-                        f"emit a tool call ({runaway_aborts}/{max_runaway_aborts})..."
-                    )
-                    loop.memory.add_user(DEFAULT_RUNAWAY_NUDGE)
-                else:
-                    consecutive_empty_nudges += 1
-                    if consecutive_empty_nudges > max_empty_nudges:
-                        tracer.log(
-                            f"\n⚠️ Model stopped without calling finish after {max_empty_nudges} "
-                            "continuation prompts; ending run."
-                        )
-                        if on_finish:
-                            on_finish(_final_response_text(step_trace))
-                        turn_outcome = StepOutcome(True, COMPLETED, step_idx)
-                        return turn_outcome
-
-                    cost_outcome = _check_cost_limit()
-                    if cost_outcome is not None:
-                        turn_outcome = cost_outcome
-                        return turn_outcome
-
-                    if max_steps is not None and (step_idx - start_step) >= max_steps:
-                        turn_outcome = StepOutcome(False, MAX_STEPS_EXCEEDED, step_idx)
-                        return turn_outcome
-
-                    tracer.log(
-                        f"\n↪️ No tool call at step {completed_step}; prompting model to continue or call "
-                        f"finish ({consecutive_empty_nudges}/{max_empty_nudges})..."
-                    )
-                    loop.memory.add_user(finish_nudge)
-            else:
-                cost_outcome = _check_cost_limit()
-                if cost_outcome is not None:
-                    turn_outcome = cost_outcome
-                    return turn_outcome
+            if decision.action == "nudge_runaway":
+                tracer.log(f"\n⚠️ {decision.message}")
+                loop.memory.add_user(decision.nudge_prompt)
+            elif decision.action == "nudge_empty":
+                tracer.log(f"\n↪️ {decision.message}")
+                loop.memory.add_user(decision.nudge_prompt)
 
         turn_outcome = StepOutcome(False, MAX_STEPS_EXCEEDED, step_idx)
         return turn_outcome

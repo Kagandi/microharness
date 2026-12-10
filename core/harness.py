@@ -5,7 +5,7 @@ import sys
 import time
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -1577,7 +1577,7 @@ class Harness:
         max_context_tokens: int | None = None,
         trigger_ratio: float | None = None,
     ) -> tuple[Environment, ToolRegistry, Memory, Tracer, AgentLoop, Path]:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         run_id = f"{task_id}_{timestamp}_{uuid.uuid4().hex[:6]}"
         run_dir = self.runs_dir / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -2125,6 +2125,7 @@ class Harness:
             system_prompt=self._default_system_prompt(),
             initial_instruction="",
             initial_files={},
+            require_finish_tool=self.require_finish_tool,
         )
         previous_confirm_handler = (
             env.confirm_handler if isinstance(env, GuardedEnvironment) else None
@@ -2180,6 +2181,7 @@ class Harness:
                 cache_stats=self.get_cache_stats,
                 step_index=turns.step_index,
                 stream=self.stream,
+                require_finish_tool=self.require_finish_tool,
             )
             router.ctx.runner = runner
 

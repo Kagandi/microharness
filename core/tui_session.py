@@ -17,6 +17,7 @@ from core.hooks import POST_TURN, PRE_TURN, HookContext, HookOutcome, HookRegist
 from core.loop import AgentLoop
 from core.memory import Memory
 from core.protocols import CancellableModel, Model, ModelCancelledError, StreamingModel
+from core.session import TurnContinuationState, extract_finish_tool_output
 from core.tracer import Tracer, _format_action_summary, _pair_calls_with_results, _preview
 from core.types import (
     STREAM_DONE,
@@ -39,18 +40,26 @@ ERROR_PREVIEW_CHARS = 60
 
 def replay_messages(state: Any, messages: list[Message]) -> None:
     """Re-renders a restored conversation into the TUI transcript."""
+    tool_outputs_by_id = {
+        msg.tool_call_id: render_content_text(msg.content)
+        for msg in messages
+        if msg.role == "tool" and msg.tool_call_id
+    }
     for message in messages:
         if message.role == "user" and message.content:
             rendered = render_content_text(message.content)
             if rendered:
                 state.add_user(rendered)
         elif message.role == "assistant":
-            if message.content:
-                rendered = render_content_text(message.content)
-                if rendered:
-                    state.add_agent(rendered)
+            rendered = render_content_text(message.content) if message.content else ""
+            if rendered:
+                state.add_agent(rendered)
             for call in message.tool_calls or []:
                 state.add_action(_format_action_summary(call.name, call.arguments, color=False))
+                if call.name == "finish" and not rendered.strip():
+                    finish_text = tool_outputs_by_id.get(call.id, "").strip()
+                    if finish_text:
+                        state.add_agent(finish_text)
 
 
 class TuiTurnRunner:
@@ -68,6 +77,7 @@ class TuiTurnRunner:
         cache_stats: Callable[[], dict[str, Any]],
         step_index: int = 1,
         stream: bool = DEFAULT_STREAM,
+        require_finish_tool: bool = False,
     ):
         self.model = model
         self.loop = loop
@@ -78,7 +88,9 @@ class TuiTurnRunner:
         self.cache_stats = cache_stats
         self.step_index = step_index
         self.stream = bool(stream)
+        self.require_finish_tool = bool(require_finish_tool)
         self._last_stream_redraw: float = 0.0
+        self._hit_max_steps: bool = False
 
     def refresh(self) -> None:
         """Updates the status area and requests a redraw from the main UI thread."""
@@ -91,6 +103,8 @@ class TuiTurnRunner:
     def run_turn(self, max_steps: int = MAX_STEPS_PER_TURN) -> None:
         """Runs one agent turn, honouring Esc cancellation and Ctrl+C interrupts."""
         turn_start = self.step_index
+        self._hit_max_steps = False
+        continuation = TurnContinuationState(require_finish_tool=self.require_finish_tool)
         self.state.turn_active = True
         self._install_cancel_probe()
         hooks = getattr(self.loop, "hooks", None)
@@ -105,12 +119,23 @@ class TuiTurnRunner:
                     detail = pre_turn.combined_message or "Turn blocked by pre_turn hook."
                     self.state.add_system(f"⚠️ {detail}")
                     return
+            stopped_early = False
             while (self.step_index - turn_start) < max_steps:
                 if self.tui.check_cancel_requested():
                     self.abort_turn("cancelled by user (Esc)", at_step=self.step_index)
-                    return
-                if not self._step_once():
-                    return
+                    stopped_early = True
+                    break
+                has_remaining = (self.step_index + 1 - turn_start) < max_steps
+                if not self._step_once(
+                    continuation=continuation,
+                    has_remaining_steps=has_remaining,
+                ):
+                    stopped_early = not self._hit_max_steps
+                    break
+            if not stopped_early:
+                self.state.add_system(
+                    f"⚠️ Stopped turn (max_steps): Reached {max_steps} steps without finishing."
+                )
         finally:
             if isinstance(hooks, HookRegistry):
                 hooks.run(
@@ -155,7 +180,12 @@ class TuiTurnRunner:
             elif getattr(self.tui, "stdscr", None):
                 self.tui.draw(self.tui.stdscr)
 
-    def _step_once(self) -> bool:
+    def _step_once(
+        self,
+        continuation: TurnContinuationState | None = None,
+        *,
+        has_remaining_steps: bool = True,
+    ) -> bool:
         """Runs a single step and renders it. Returns False when the turn should stop."""
         use_stream = self.stream and isinstance(self.model, StreamingModel)
         prev_on_stream = getattr(self.loop, "on_stream", None) if use_stream else None
@@ -193,6 +223,7 @@ class TuiTurnRunner:
         is_finished, step_trace = step_result
 
         self.tracer.record_step(step_trace)
+        completed_step = self.step_index
         self.step_index += 1
         self.render_step(step_trace)
 
@@ -209,11 +240,35 @@ class TuiTurnRunner:
 
         self.refresh()
 
-        if is_finished:
-            return False
         if self.tui.check_cancel_requested():
             self.abort_turn("cancelled by user (Esc)", at_step=self.step_index)
             return False
+
+        active_continuation = continuation or TurnContinuationState(
+            require_finish_tool=self.require_finish_tool
+        )
+        decision = active_continuation.evaluate(
+            is_finished=is_finished,
+            step_trace=step_trace,
+            completed_step=completed_step,
+            has_remaining_steps=has_remaining_steps,
+        )
+        if decision.action == "finished":
+            return False
+        if decision.action == "max_steps":
+            self._hit_max_steps = True
+            return False
+        if decision.action in ("stop_empty", "stop_runaway"):
+            prefix = "🛑" if decision.action == "stop_runaway" else "⚠️"
+            self.state.add_system(f"{prefix} {decision.message}")
+            self.refresh()
+            return False
+        if decision.action in ("nudge_empty", "nudge_runaway"):
+            prefix = "⚠️" if decision.action == "nudge_runaway" else "↪️"
+            self.state.add_system(f"{prefix} {decision.message}")
+            self.memory.add_user(decision.nudge_prompt)
+            self.refresh()
+
         return True
 
     def render_step(self, step_trace: StepTrace) -> None:
@@ -230,6 +285,9 @@ class TuiTurnRunner:
             self.state.add_thought(_preview(text, THOUGHT_PREVIEW_CHARS))
         for call, result in _pair_calls_with_results(tool_calls, step_trace.tool_results):
             self._render_action(call, result, step_trace.duration_s)
+        finish_output = extract_finish_tool_output(step_trace)
+        if finish_output and finish_output.strip():
+            self.state.add_agent(finish_output.strip())
 
     def _render_action(
         self, call: dict[str, Any] | None, result: dict[str, Any] | None, duration: float

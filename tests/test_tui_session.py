@@ -80,7 +80,7 @@ class TuiSessionTestCase(unittest.TestCase):
         self.model = MockModel([])
         self.tui = FakeTui()
 
-    def _runner(self, step_results, tui=None, model=None):
+    def _runner(self, step_results, tui=None, model=None, *, require_finish_tool=False):
         loop = MagicMock()
         loop.step.side_effect = step_results
         return TuiTurnRunner(
@@ -91,6 +91,7 @@ class TuiSessionTestCase(unittest.TestCase):
             state=self.state,
             tui=tui or self.tui,
             cache_stats=lambda: {"cache_ttl": "5m"},
+            require_finish_tool=require_finish_tool,
         )
 
 
@@ -112,13 +113,89 @@ class TestTurnExecution(TuiSessionTestCase):
         self.assertFalse(self.state.turn_active)
 
     def test_turn_respects_the_step_budget(self):
-        """Invariant: a runaway model cannot exceed the per-turn step ceiling."""
+        """Invariant: a runaway model cannot exceed the per-turn step ceiling and surfaces the stop reason."""
         runner = self._runner([(False, _trace()) for _ in range(10)])
 
         runner.run_turn(max_steps=4)
 
         self.assertEqual(runner.step_index, 5)
         self.assertEqual(runner.loop.step.call_count, 4)
+        self.assertTrue(
+            any("Stopped turn (max_steps)" in msg for msg in self.state.systems),
+            f"Expected explicit max_steps message, got {self.state.systems}",
+        )
+
+    def test_require_finish_tool_nudges_narration_until_finish_summary(self):
+        """Invariant: TuiTurnRunner nudges no-tool progress messages and renders finish summary."""
+        narration = _trace(content="Pinning base image to bookworm.")
+        finish_step = _trace(
+            content="",
+            tool_calls=[
+                {"id": "f1", "name": "finish", "arguments": {"summary": "Pinned and verified."}}
+            ],
+            results=[{"call_id": "f1", "exit_code": 0, "output": "Pinned and verified."}],
+        )
+        runner = self._runner(
+            [(True, narration), (True, finish_step)],
+            require_finish_tool=True,
+        )
+
+        runner.run_turn(max_steps=5)
+
+        self.assertEqual(runner.loop.step.call_count, 2)
+        self.assertEqual(
+            self.state.agents,
+            ["Pinning base image to bookworm.", "Pinned and verified."],
+        )
+        self.assertTrue(
+            any("prompting model to continue or call finish (1/3)" in m for m in self.state.systems)
+        )
+        self.assertEqual(self.memory.messages[-1].role, "user")
+        self.assertIn("call the `finish` tool", self.memory.messages[-1].content)
+
+    def test_require_finish_tool_stops_after_max_empty_nudges_without_orphan_at_max_steps(self):
+        """Invariant: hitting max_steps during nudging stops cleanly without adding an orphan nudge."""
+        runner = self._runner(
+            [(True, _trace(content="Still planning.")) for _ in range(4)],
+            require_finish_tool=True,
+        )
+
+        runner.run_turn(max_steps=2)
+
+        self.assertEqual(runner.loop.step.call_count, 2)
+        user_msgs = [m.content for m in self.memory.messages if m.role == "user"]
+        self.assertEqual(len(user_msgs), 1)
+        self.assertTrue(any("Stopped turn (max_steps)" in m for m in self.state.systems))
+
+    def test_require_finish_tool_aborts_after_excessive_empty_nudges(self):
+        """Invariant: repeated no-tool replies stop after max_empty_nudges with an explicit notice."""
+        runner = self._runner(
+            [(True, _trace(content="Talking again.")) for _ in range(5)],
+            require_finish_tool=True,
+        )
+
+        runner.run_turn(max_steps=10)
+
+        self.assertEqual(runner.loop.step.call_count, 4)
+        self.assertTrue(
+            any(
+                "without calling finish after 3 continuation prompts" in m
+                for m in self.state.systems
+            )
+        )
+
+    def test_require_finish_tool_nudges_and_stops_on_runaway_aborts(self):
+        """Invariant: runaway_abort steps are nudged up to max_runaway_aborts and then stopped explicitly."""
+        aborted = _trace(content="looping...")
+        aborted.model_response["runaway_abort"] = "repetition"
+        runner = self._runner([(True, aborted) for _ in range(6)], require_finish_tool=True)
+
+        runner.run_turn(max_steps=10)
+
+        self.assertEqual(runner.loop.step.call_count, 5)
+        self.assertTrue(
+            any("Aborted after 5 runaway no-tool generations" in m for m in self.state.systems)
+        )
 
     def test_tool_calls_render_as_actions_not_agent_text(self):
         """Invariant: a step with tool calls shows actions and hides the final answer."""
@@ -279,6 +356,24 @@ class TestReplayMessages(TuiSessionTestCase):
         self.assertIn("> do it", self.state.systems)
         self.assertEqual(self.state.agents, ["on it"])
         self.assertEqual(self.state.actions, ["$ ls"])
+
+    def test_replays_finish_tool_summary_when_assistant_content_is_empty(self):
+        """Invariant: resuming a session where finish carried the final answer restores it to chat."""
+        messages = [
+            Message(role="user", content="wrap up"),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    ToolCall(id="f1", name="finish", arguments={"summary": "All checks pass."})
+                ],
+            ),
+            Message(role="tool", tool_call_id="f1", content="All checks pass."),
+        ]
+
+        replay_messages(self.state, messages)
+
+        self.assertEqual(self.state.agents, ["All checks pass."])
 
     def test_empty_messages_are_a_noop(self):
         """Invariant: resuming with no messages renders nothing."""
