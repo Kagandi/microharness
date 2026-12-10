@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import shlex
 import sys
 import time
 import uuid
@@ -33,6 +34,13 @@ from core.config import (
 )
 from core.discovery import discover_workspace_files
 from core.environment import DockerEnvironment, Environment, GuardedEnvironment
+from core.escalation import (
+    AttemptSummary,
+    build_escalation_handoff_prompt,
+    combine_attempt_attributions,
+    format_escalation_target_label,
+    select_escalation_reason,
+)
 from core.evaluator import Evaluator
 from core.hooks import HookProtocol, HookRegistry, build_hook_registry, parse_hook_specs
 from core.interactive import (
@@ -151,6 +159,7 @@ from core.types import (
     build_multimodal_content,
 )
 from core.usage import (
+    TokenUsage,
     extract_reported_cost,
     summarize_run_attribution,
     summarize_run_cost,
@@ -245,6 +254,12 @@ class Harness:
         docker_pids_limit: int | None = None,
         preset: AgentPreset | str | Path | None = None,
         stream: bool | None = None,
+        escalate_model: Model | str | Mapping[str, Any] | None = None,
+        escalate_reasoning_effort: str | None = None,
+        escalate_on: Sequence[str] | str | None = None,
+        escalate_clean_workspace: bool | None = None,
+        escalate_max_handoff_diff_chars: int | None = None,
+        escalate_max_handoff_output_chars: int | None = None,
     ):
         self.model = model
         self.explicit_workspace_dir = Path(workspace_dir).resolve() if workspace_dir else None
@@ -291,6 +306,9 @@ class Harness:
         if mcp_servers is not None:
             merged_plugin_options["mcp_servers"] = mcp_servers
 
+        is_explicit_escalate_model_obj = escalate_model is not None and not isinstance(
+            escalate_model, (str, Mapping)
+        )
         cfg = HarnessConfig(
             sandbox=sandbox,
             docker=docker,
@@ -329,6 +347,12 @@ class Harness:
             docker_cpus=docker_cpus,
             docker_pids_limit=docker_pids_limit,
             stream=stream,
+            escalate_model=None if is_explicit_escalate_model_obj else escalate_model,
+            escalate_reasoning_effort=escalate_reasoning_effort,
+            escalate_on=escalate_on,
+            escalate_clean_workspace=escalate_clean_workspace,
+            escalate_max_handoff_diff_chars=escalate_max_handoff_diff_chars,
+            escalate_max_handoff_output_chars=escalate_max_handoff_output_chars,
         ).resolve(self.layers)
 
         self.sandbox = cfg.sandbox
@@ -377,6 +401,17 @@ class Harness:
         self.docker_pids_limit = cfg.docker_pids_limit
         self.stream: bool = cfg.stream
         self.finish_verification_gate: bool = cfg.finish_verification_gate
+        self._explicit_escalate_model: Model | None = (
+            escalate_model if is_explicit_escalate_model_obj else None
+        )
+        self.escalate_model: Model | str | dict[str, Any] | None = (
+            escalate_model if is_explicit_escalate_model_obj else cfg.escalate_model
+        )
+        self.escalate_reasoning_effort: str | None = cfg.escalate_reasoning_effort
+        self.escalate_on: tuple[str, ...] = cfg.escalate_on
+        self.escalate_clean_workspace: bool = cfg.escalate_clean_workspace
+        self.escalate_max_handoff_diff_chars: int = cfg.escalate_max_handoff_diff_chars
+        self.escalate_max_handoff_output_chars: int = cfg.escalate_max_handoff_output_chars
 
         self.trust_project_tools, project_claim_ignored = resolve_project_tool_trust(
             trust_project_tools, self.layers
@@ -1810,9 +1845,125 @@ class Harness:
         )
         return outcome.finished, outcome.reason, outcome.next_step
 
+    def _has_escalation_target(self) -> bool:
+        """Returns True when a task-boundary escalation model or reasoning effort is configured."""
+        return (
+            self._explicit_escalate_model is not None
+            or self.escalate_model is not None
+            or self.escalate_reasoning_effort is not None
+        )
+
+    def _resolve_escalation_runtime(
+        self,
+        *,
+        base_model: Model,
+        base_effort: str | None,
+        base_max_context: int,
+        task_max_context: int | None,
+    ) -> tuple[bool, str, Model, str | None, int]:
+        """Resolves the model, reasoning effort, and context cap for escalated Attempt 2."""
+        target_effort = (
+            self.escalate_reasoning_effort
+            if self.escalate_reasoning_effort is not None
+            else base_effort
+        )
+        preset_cap = resolve_preset_context_cap(self.preset)
+
+        def _cap_context(raw_cap: int | None, fallback: int) -> int:
+            resolved = raw_cap if type(raw_cap) is int and raw_cap > 0 else fallback
+            if preset_cap is not None:
+                resolved = min(resolved, preset_cap)
+            if type(task_max_context) is int and task_max_context > 0:
+                resolved = min(resolved, task_max_context)
+            return resolved
+
+        if self._explicit_escalate_model is not None:
+            new_model = self._explicit_escalate_model
+            if self.escalate_reasoning_effort is not None and isinstance(
+                new_model, ReasoningAwareModel
+            ):
+                new_model.set_reasoning_effort(target_effort)
+            if self.max_completion_tokens is not None:
+                set_limit = getattr(new_model, "set_max_completion_tokens", None)
+                if callable(set_limit):
+                    set_limit(self.max_completion_tokens)
+            detected = (
+                new_model.get_context_window()
+                if isinstance(new_model, ContextWindowAwareModel)
+                else None
+            )
+            return True, "", new_model, target_effort, _cap_context(detected, base_max_context)
+
+        if isinstance(self.escalate_model, (str, Mapping)):
+            raw_spec: str | dict[str, Any] = (
+                self.escalate_model
+                if isinstance(self.escalate_model, str)
+                else dict(self.escalate_model)
+            )
+            ok, target_spec, error = self._canonical_model_spec(raw_spec)
+            if not ok or target_spec is None:
+                return False, error, base_model, base_effort, base_max_context
+            try:
+                new_model = build_model_from_spec(
+                    spec=target_spec,
+                    config=self.merged_config,
+                    registry=self.provider_registry,
+                    cache_ttl=self.cache_ttl,
+                    reasoning_effort=target_effort,
+                    global_dir=self.global_dir,
+                    model_providers=self.model_providers,
+                )
+            except Exception as exc:
+                return (
+                    False,
+                    f"Failed to build escalation model '{self.escalate_model}': {exc}",
+                    base_model,
+                    base_effort,
+                    base_max_context,
+                )
+            if self.max_completion_tokens is not None:
+                set_limit = getattr(new_model, "set_max_completion_tokens", None)
+                if callable(set_limit):
+                    set_limit(self.max_completion_tokens)
+            cap = self._resolve_model_context_cap(target_spec, new_model)
+            return True, "", new_model, target_effort, _cap_context(cap, base_max_context)
+
+        if isinstance(base_model, ReasoningAwareModel):
+            base_model.set_reasoning_effort(target_effort)
+        return True, "", base_model, target_effort, base_max_context
+
+    def _reset_workspace_for_escalation(
+        self,
+        env: Environment,
+        task: Task,
+        *,
+        use_sandbox: bool,
+        checkpoint_mgr: CheckpointManager | None,
+    ) -> None:
+        """Restores the workspace to its pre-Attempt-1 state when ``escalate_clean_workspace`` is on."""
+        if use_sandbox and self._initial_git_head:
+            code, obj_type = env.execute_bash(
+                f"git cat-file -t {shlex.quote(self._initial_git_head)}"
+            )
+            if code == 0 and obj_type.strip() == "commit":
+                env.execute_bash(
+                    f"git reset --hard {shlex.quote(self._initial_git_head)} && git clean -fd -e .logs"
+                )
+                if task.initial_files:
+                    env.populate_files(task.initial_files)
+                return
+
+        if checkpoint_mgr is not None and checkpoint_mgr.has_checkpoints:
+            checkpoint_mgr.undo()
+        if task.initial_files:
+            env.populate_files(task.initial_files)
+
     def run(self, task: Task) -> RunResult:
         """One-shot batch execution mode (e.g. for benchmarks or tests)."""
         run_start = time.time()
+        base_model = self.model
+        base_effort = self.reasoning_effort
+        base_max_context = self.max_context_tokens
         start_rl_wait = self._rate_limit_wait()
         start_cost = extract_reported_cost(self.get_cache_stats())
         system_prompt = task.system_prompt or self._default_system_prompt()
@@ -1843,13 +1994,15 @@ class Harness:
             if task.max_cost_usd is not None
             else self.max_cost_usd
         )
+        force_sandbox = bool(task.initial_files) or bool(task.init_workdir)
+        use_sandbox = self.sandbox or force_sandbox or (self.explicit_workspace_dir is None)
 
         env, tool_registry, _, tracer, loop, run_dir = self._setup_run(
             task_id=task.id,
             system_prompt=system_prompt,
             initial_instruction=task.instruction,
             initial_files=task.initial_files,
-            force_sandbox=bool(task.initial_files) or bool(task.init_workdir),
+            force_sandbox=force_sandbox,
             docker_image=task.docker_image,
             init_workdir=task.init_workdir,
             require_finish_tool=require_finish,
@@ -1862,31 +2015,64 @@ class Harness:
         )
 
         subagent_tool = tool_registry.get("subagent")
-
-        def _subagent_cost_snapshot() -> float | None:
-            if isinstance(subagent_tool, SubagentTool) and getattr(
-                subagent_tool, "has_reported_cost", False
-            ):
-                return float(getattr(subagent_tool, "total_cost_usd", 0.0) or 0.0)
-            return None
-
-        def _current_task_cost() -> float | None:
-            return summarize_run_cost(
-                (step.usage for step in tracer.steps),
-                self.get_cache_stats(),
-                start_cost_usd=start_cost,
-                subagent_cost_usd=_subagent_cost_snapshot(),
+        escalation_checkpoint: CheckpointManager | None = None
+        if (
+            self.escalate_clean_workspace
+            and self._has_escalation_target()
+            and self.checkpoint_manager is None
+        ):
+            escalation_checkpoint = CheckpointManager(
+                workspace_dir=env.workspace_dir,
+                storage_dir=run_dir / "escalation_checkpoint",
             )
 
-        if isinstance(subagent_tool, SubagentTool) and effective_max_cost is not None:
+        def _subagent_snapshot() -> tuple[int, TokenUsage | None, float | None]:
+            if not isinstance(subagent_tool, SubagentTool):
+                return 0, None, None
+            steps = int(getattr(subagent_tool, "total_steps", 0) or 0)
+            usage = subagent_tool.total_usage
+            cost = (
+                float(getattr(subagent_tool, "total_cost_usd", 0.0) or 0.0)
+                if getattr(subagent_tool, "has_reported_cost", False)
+                else None
+            )
+            return steps, usage, cost
+
+        def _make_attempt_cost_getter(
+            step_offset: int,
+            attempt_start_cost: float | None,
+        ) -> Callable[[], float | None]:
+            def _cost() -> float | None:
+                _, _, sub_cost = _subagent_snapshot()
+                return summarize_run_cost(
+                    (step.usage for step in tracer.steps[step_offset:]),
+                    self.get_cache_stats(),
+                    start_cost_usd=attempt_start_cost,
+                    subagent_cost_usd=sub_cost,
+                )
+
+            return _cost
+
+        def _bind_subagent_budget(
+            attempt_cost_fn: Callable[[], float | None],
+            budget_usd: float | None,
+        ) -> None:
+            if not isinstance(subagent_tool, SubagentTool):
+                return
+            if budget_usd is None:
+                subagent_tool.remaining_cost_getter = None
+                return
 
             def _remaining_subagent_cost() -> float | None:
-                spent = _current_task_cost()
+                spent = attempt_cost_fn()
                 if spent is None:
-                    return effective_max_cost
-                return max(0.0, effective_max_cost - spent)
+                    return budget_usd
+                return max(0.0, budget_usd - spent)
 
             subagent_tool.remaining_cost_getter = _remaining_subagent_cost
+
+        attempt1_cost_getter = _make_attempt_cost_getter(0, start_cost)
+        _bind_subagent_budget(attempt1_cost_getter, effective_max_cost)
 
         try:
             if self.verbose:
@@ -1907,8 +2093,10 @@ class Harness:
 
             if self.checkpoint_manager is not None:
                 self.checkpoint_manager.create(label=task.id)
+            elif escalation_checkpoint is not None:
+                escalation_checkpoint.create(label=f"{task.id}:attempt1")
 
-            is_finished, finish_reason, _ = self._execute_steps(
+            _, finish_reason1, _ = self._execute_steps(
                 loop=loop,
                 tracer=tracer,
                 start_step=1,
@@ -1916,41 +2104,243 @@ class Harness:
                 deadline=task_deadline,
                 require_finish_tool=require_finish,
                 max_cost_usd=effective_max_cost,
-                cost_getter=_current_task_cost if effective_max_cost is not None else None,
+                cost_getter=attempt1_cost_getter if effective_max_cost is not None else None,
             )
+
+            attempt1_duration = time.time() - run_start
+            attempt1_steps = list(tracer.steps)
+            attempt1_stop_detail = attempt1_steps[-1].stop_detail if attempt1_steps else None
+            patch_diff = env.get_git_patch(base_ref=self._initial_git_head)
+            eval_result = self._evaluate(env, tracer)
+
+            c_stats1 = self.get_cache_stats()
+            if not isinstance(c_stats1, dict):
+                c_stats1 = {"cache_ttl": self.cache_ttl}
+            sub_steps1, sub_usage1, sub_cost1 = _subagent_snapshot()
+            attr1 = summarize_run_attribution(
+                (step.usage for step in attempt1_steps),
+                c_stats1,
+                start_cost_usd=start_cost,
+                subagent_usage=sub_usage1,
+                subagent_cost_usd=sub_cost1,
+            )
+            attempt1_rl_wait = max(0.0, self._rate_limit_wait() - start_rl_wait)
+            attempt1_passed = eval_result.passed if eval_result else (finish_reason1 == "completed")
+
+            escalation_reason = select_escalation_reason(
+                passed=attempt1_passed,
+                finish_reason=finish_reason1,
+                escalate_on=self.escalate_on,
+                has_target=self._has_escalation_target(),
+                eval_result=eval_result,
+                hook_state=loop._hook_state,
+            )
+
+            remaining_cost_budget: float | None = effective_max_cost
+            if escalation_reason is not None and effective_max_cost is not None:
+                if attr1.total_cost_usd is not None and attr1.total_cost_usd >= effective_max_cost:
+                    tracer.log(
+                        f"\n⚠️ Escalation skipped ({escalation_reason}): "
+                        f"max_cost_usd=${effective_max_cost:.4f} already reached "
+                        f"(${attr1.total_cost_usd:.4f} spent in Attempt 1)."
+                    )
+                    escalation_reason = None
+                elif attr1.total_cost_usd is not None:
+                    remaining_cost_budget = round(
+                        max(0.0, effective_max_cost - attr1.total_cost_usd), 10
+                    )
+
+            if (
+                escalation_reason is not None
+                and task_deadline is not None
+                and time.time() >= task_deadline
+            ):
+                tracer.log(
+                    f"\n⚠️ Escalation skipped ({escalation_reason}): task timeout already reached."
+                )
+                escalation_reason = None
+
+            escalated = False
+            escalated_from: str | None = None
+            escalated_to: str | None = None
+            attempts_meta: list[dict[str, Any]] | None = None
+            finish_reason = finish_reason1
+            c_stats_final = c_stats1
+            final_start_cost = start_cost
+            attr = attr1
+            sub_steps = sub_steps1
+            task_rl_wait = attempt1_rl_wait
+
+            if escalation_reason is not None:
+                ok_esc, err_esc, esc_model, esc_effort, esc_max_context = (
+                    self._resolve_escalation_runtime(
+                        base_model=base_model,
+                        base_effort=base_effort,
+                        base_max_context=loop.memory.max_context_tokens,
+                        task_max_context=task.max_context_tokens,
+                    )
+                )
+                if not ok_esc:
+                    tracer.log(f"\n⚠️ Escalation skipped ({escalation_reason}): {err_esc}")
+                    escalation_reason = None
+                else:
+                    escalated = True
+                    escalated_from = format_escalation_target_label(base_model, base_effort)
+                    escalated_to = format_escalation_target_label(
+                        esc_model,
+                        esc_effort,
+                        fallback_spec=(
+                            self.escalate_model
+                            if isinstance(self.escalate_model, (str, Mapping))
+                            else None
+                        ),
+                    )
+                    tracer.log(
+                        f"\n🔼 Escalating task '{task.id}' (reason: {escalation_reason}): "
+                        f"{escalated_from} -> {escalated_to}"
+                    )
+
+                    if self.escalate_clean_workspace:
+                        self._reset_workspace_for_escalation(
+                            env,
+                            task,
+                            use_sandbox=use_sandbox,
+                            checkpoint_mgr=(
+                                self.checkpoint_manager
+                                if self.checkpoint_manager is not None
+                                else escalation_checkpoint
+                            ),
+                        )
+                        tracer.log("🧹 Reset workspace to clean pre-task state for Attempt 2.")
+
+                    handoff_prompt = build_escalation_handoff_prompt(
+                        original_instruction=tracer.task.instruction,
+                        finish_reason=finish_reason1,
+                        step_count=len(attempt1_steps),
+                        eval_result=eval_result,
+                        steps=attempt1_steps,
+                        patch_diff=patch_diff,
+                        clean_workspace=self.escalate_clean_workspace,
+                        stop_detail=attempt1_stop_detail,
+                        max_output_chars=self.escalate_max_handoff_output_chars,
+                        max_diff_chars=self.escalate_max_handoff_diff_chars,
+                    )
+                    handoff_content: MessageContent = (
+                        build_multimodal_content(handoff_prompt, task.images)
+                        if task.images
+                        else handoff_prompt
+                    )
+                    memory2 = Memory(
+                        system_prompt=loop.memory.system_prompt,
+                        user_prompt=handoff_content,
+                        max_context_tokens=esc_max_context,
+                        trigger_ratio=loop.memory.trigger_ratio,
+                    )
+
+                    self.model = esc_model
+                    self.reasoning_effort = esc_effort
+                    self.max_context_tokens = esc_max_context
+                    if isinstance(esc_model, DeadlineAwareModel):
+                        esc_model.set_deadline(task_deadline)
+
+                    if isinstance(subagent_tool, SubagentTool):
+                        subagent_tool.total_usage = TokenUsage()
+                        subagent_tool.total_steps = 0
+                        subagent_tool.total_cost_usd = 0.0
+                        subagent_tool.has_reported_cost = False
+                        subagent_tool.max_context_tokens_getter = lambda: memory2.max_context_tokens
+                        subagent_tool.trigger_ratio = memory2.trigger_ratio
+                        subagent_tool.on_file_modified = memory2.record_modified_file
+
+                    attempt2_step_offset = len(attempt1_steps)
+                    attempt2_start_cost = extract_reported_cost(self.get_cache_stats())
+                    attempt2_start_rl = self._rate_limit_wait()
+                    attempt2_start_time = time.time()
+                    attempt2_cost_getter = _make_attempt_cost_getter(
+                        attempt2_step_offset, attempt2_start_cost
+                    )
+                    _bind_subagent_budget(attempt2_cost_getter, remaining_cost_budget)
+
+                    loop2 = AgentLoop(model=esc_model, memory=memory2, tools=tool_registry)
+                    self.active_loop = loop2
+
+                    _, finish_reason, _ = self._execute_steps(
+                        loop=loop2,
+                        tracer=tracer,
+                        start_step=attempt2_step_offset + 1,
+                        max_steps=task.max_steps,
+                        deadline=task_deadline,
+                        require_finish_tool=require_finish,
+                        max_cost_usd=remaining_cost_budget,
+                        cost_getter=(
+                            attempt2_cost_getter if remaining_cost_budget is not None else None
+                        ),
+                    )
+                    attempt2_duration = time.time() - attempt2_start_time
+                    attempt2_steps = tracer.steps[attempt2_step_offset:]
+
+                    patch_diff = env.get_git_patch(base_ref=self._initial_git_head)
+                    eval_result = self._evaluate(env, tracer)
+
+                    c_stats2 = self.get_cache_stats()
+                    if not isinstance(c_stats2, dict):
+                        c_stats2 = {"cache_ttl": self.cache_ttl}
+                    sub_steps2, sub_usage2, sub_cost2 = _subagent_snapshot()
+                    attr2 = summarize_run_attribution(
+                        (step.usage for step in attempt2_steps),
+                        c_stats2,
+                        start_cost_usd=attempt2_start_cost,
+                        subagent_usage=sub_usage2,
+                        subagent_cost_usd=sub_cost2,
+                    )
+                    attempt2_rl_wait = max(0.0, self._rate_limit_wait() - attempt2_start_rl)
+                    attempt2_passed = (
+                        eval_result.passed if eval_result else (finish_reason == "completed")
+                    )
+
+                    attr = combine_attempt_attributions(attr1, attr2)
+                    sub_steps = sub_steps1 + sub_steps2
+                    task_rl_wait = attempt1_rl_wait + attempt2_rl_wait
+                    c_stats_final = c_stats2
+                    final_start_cost = attempt2_start_cost
+                    attempts_meta = [
+                        AttemptSummary(
+                            attempt=1,
+                            model=escalated_from,
+                            reasoning_effort=base_effort,
+                            finish_reason=finish_reason1,
+                            passed=attempt1_passed,
+                            steps=len(attempt1_steps),
+                            duration_s=attempt1_duration,
+                            attribution=attr1,
+                            subagent_steps=sub_steps1,
+                            rate_limit_wait_s=attempt1_rl_wait,
+                        ).to_trace_dict(),
+                        AttemptSummary(
+                            attempt=2,
+                            model=escalated_to,
+                            reasoning_effort=esc_effort,
+                            finish_reason=finish_reason,
+                            passed=attempt2_passed,
+                            steps=len(attempt2_steps),
+                            duration_s=attempt2_duration,
+                            attribution=attr2,
+                            subagent_steps=sub_steps2,
+                            rate_limit_wait_s=attempt2_rl_wait,
+                        ).to_trace_dict(),
+                    ]
 
             total_duration = time.time() - run_start
             total_steps = len(tracer.steps)
-
-            patch_diff = env.get_git_patch(base_ref=self._initial_git_head)
-            eval_result = self._evaluate(env, tracer)
             patch_path = self._write_patch(patch_diff, run_dir)
 
-            c_stats = self.get_cache_stats()
-            if not isinstance(c_stats, dict):
-                c_stats = {"cache_ttl": self.cache_ttl}
-            sub_usage = (
-                subagent_tool.total_usage if isinstance(subagent_tool, SubagentTool) else None
-            )
-            sub_steps = (
-                int(getattr(subagent_tool, "total_steps", 0) or 0)
-                if isinstance(subagent_tool, SubagentTool)
-                else 0
-            )
-            attr = summarize_run_attribution(
-                (step.usage for step in tracer.steps),
-                c_stats,
-                start_cost_usd=start_cost,
-                subagent_usage=sub_usage,
-                subagent_cost_usd=_subagent_cost_snapshot(),
-            )
             if effective_max_cost is not None and attr.total_cost_usd is None:
                 tracer.log(
                     f"\n⚠️ max_cost_usd=${effective_max_cost:.4f} was configured, "
                     "but no provider cost telemetry was reported; spend limit was not triggered."
                 )
 
-            trace_telemetry = dict(c_stats)
+            trace_telemetry = dict(c_stats_final)
             trace_telemetry["total_prompt_tokens"] = attr.total_usage.prompt_tokens
             trace_telemetry["total_completion_tokens"] = attr.total_usage.completion_tokens
             trace_telemetry["total_cached_tokens"] = attr.total_usage.cached_tokens
@@ -1958,7 +2348,7 @@ class Harness:
             trace_telemetry["compactions"] = sum(1 for s in tracer.steps if s.compaction_applied)
             if attr.total_cost_usd is not None:
                 trace_telemetry["total_cost_usd"] = attr.total_cost_usd
-            elif start_cost is not None:
+            elif final_start_cost is not None or escalated:
                 trace_telemetry.pop("total_cost_usd", None)
 
             parent_meta: dict[str, Any] = {
@@ -1975,6 +2365,13 @@ class Harness:
                 subagent_meta["total_cost_usd"] = attr.subagent_cost_usd
             trace_telemetry["parent"] = parent_meta
             trace_telemetry["subagents"] = subagent_meta
+            if escalated:
+                trace_telemetry["escalated"] = True
+                trace_telemetry["escalation_reason"] = escalation_reason
+                trace_telemetry["escalated_from"] = escalated_from
+                trace_telemetry["escalated_to"] = escalated_to
+                if attempts_meta is not None:
+                    trace_telemetry["attempts"] = attempts_meta
 
             json_trace_path, md_trace_path = tracer.finalize(
                 finish_reason=finish_reason,
@@ -1985,7 +2382,6 @@ class Harness:
 
             passed = eval_result.passed if eval_result else (finish_reason == "completed")
             score = eval_result.score if eval_result else (1.0 if passed else 0.0)
-            task_rl_wait = max(0.0, self._rate_limit_wait() - start_rl_wait)
 
             return RunResult(
                 task_id=task.id,
@@ -2010,14 +2406,27 @@ class Harness:
                 subagent_cached_tokens=attr.subagent_usage.cached_tokens,
                 parent_cost_usd=attr.parent_cost_usd,
                 subagent_cost_usd=attr.subagent_cost_usd,
+                escalated=escalated,
+                escalation_reason=escalation_reason if escalated else None,
+                escalated_from=escalated_from,
+                escalated_to=escalated_to,
             )
         finally:
             if isinstance(subagent_tool, SubagentTool):
                 subagent_tool.remaining_cost_getter = None
             if isinstance(self.model, DeadlineAwareModel):
                 self.model.set_deadline(None)
+            self.model = base_model
+            self.reasoning_effort = base_effort
+            self.max_context_tokens = base_max_context
+            if isinstance(base_model, ReasoningAwareModel):
+                base_model.set_reasoning_effort(base_effort)
+            if isinstance(base_model, DeadlineAwareModel):
+                base_model.set_deadline(None)
             if self.checkpoint_manager is not None:
                 self.checkpoint_manager.cleanup()
+            if escalation_checkpoint is not None:
+                escalation_checkpoint.cleanup()
             self._teardown_tool_providers()
             env.teardown()
 

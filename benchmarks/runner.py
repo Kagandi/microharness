@@ -104,6 +104,10 @@ class TaskReport:
     subagent_cached_tokens: int = 0
     parent_cost_usd: float | None = None
     subagent_cost_usd: float | None = None
+    escalated: bool = False
+    escalation_reason: str | None = None
+    escalated_from: str | None = None
+    escalated_to: str | None = None
 
 
 @dataclass
@@ -129,6 +133,7 @@ class BenchmarkReport:
     total_subagent_steps: int = 0
     total_parent_cost_usd: float | None = None
     total_subagent_cost_usd: float | None = None
+    escalated_tasks: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -172,21 +177,26 @@ class BenchmarkReport:
                 else ""
             )
             lines.append(f"- **Subagent Steps:** {self.total_subagent_steps}{sub_cost_str}")
+        if self.escalated_tasks > 0:
+            lines.append(f"- **Escalated Tasks:** {self.escalated_tasks}/{len(self.tasks)}")
         if self.config:
             lines.append("\n## Configuration\n")
             for k, v in sorted(self.config.items()):
                 lines.append(f"- **{k}:** `{v}`")
 
         show_cost = any(t.total_cost_usd is not None for t in self.tasks)
+        show_esc = any(t.escalated for t in self.tasks)
         attempt_hdr = " Attempt |" if multi_attempt else ""
         attempt_align = " :---: |" if multi_attempt else ""
         cost_hdr = " Cost |" if show_cost else ""
         cost_align = " :---: |" if show_cost else ""
+        esc_hdr = " Escalation |" if show_esc else ""
+        esc_align = " :---: |" if show_esc else ""
         lines.extend(
             [
                 "\n## Task Scorecard\n",
-                f"| Task ID |{attempt_hdr} Status | Score | Steps | Duration | RL Wait | Tokens (In / Out) | Cache Hit |{cost_hdr} Trace |",
-                f"| :--- |{attempt_align} :---: | :---: | :---: | :---: | :---: | :---: | :---: |{cost_align} :---: |",
+                f"| Task ID |{attempt_hdr} Status | Score | Steps | Duration | RL Wait | Tokens (In / Out) | Cache Hit |{cost_hdr}{esc_hdr} Trace |",
+                f"| :--- |{attempt_align} :---: | :---: | :---: | :---: | :---: | :---: | :---: |{cost_align}{esc_align} :---: |",
             ]
         )
         for t in self.tasks:
@@ -201,8 +211,11 @@ class BenchmarkReport:
                 if show_cost
                 else ""
             )
+            esc_cell = (
+                f" {(t.escalation_reason or 'yes') if t.escalated else '-'} |" if show_esc else ""
+            )
             lines.append(
-                f"| `{t.task_id}` |{attempt_cell} {status_str} | {t.score:.2f} | {t.total_steps} | {t.duration_s:.1f}s | {rl_str} | {tokens_str} | {hit_str} |{cost_cell} `{trace_short}` |"
+                f"| `{t.task_id}` |{attempt_cell} {status_str} | {t.score:.2f} | {t.total_steps} | {t.duration_s:.1f}s | {rl_str} | {tokens_str} | {hit_str} |{cost_cell}{esc_cell} `{trace_short}` |"
             )
         lines.append("")
         return "\n".join(lines)
@@ -212,7 +225,8 @@ class BenchmarkReport:
         show_cost = (
             any(t.total_cost_usd is not None for t in self.tasks) or self.total_cost_usd is not None
         )
-        width = (128 if show_cost else 118) + (6 if multi_attempt else 0)
+        show_esc = any(t.escalated for t in self.tasks)
+        width = (128 if show_cost else 118) + (6 if multi_attempt else 0) + (20 if show_esc else 0)
         print("\n" + "=" * width)
         print(f"📊 {self.suite_name.upper()} BENCHMARK SCORECARD".center(width))
         print("=" * width)
@@ -224,6 +238,11 @@ class BenchmarkReport:
                 cfg_parts.append(f"Provider: {self.config['provider']}")
             if self.config.get("reasoning_effort"):
                 cfg_parts.append(f"Reasoning: {str(self.config['reasoning_effort']).upper()}")
+            if self.config.get("escalate_model") or self.config.get("escalate_reasoning_effort"):
+                esc_target = self.config.get("escalate_model") or self.config.get("model") or "same"
+                esc_eff = self.config.get("escalate_reasoning_effort")
+                esc_suffix = f" ({str(esc_eff).upper()})" if esc_eff else ""
+                cfg_parts.append(f"Escalate: {esc_target}{esc_suffix}")
             if self.config.get("max_steps"):
                 cfg_parts.append(f"Max Steps: {self.config['max_steps']}")
             if self.config.get("jobs") and int(self.config["jobs"]) > 1:
@@ -235,9 +254,10 @@ class BenchmarkReport:
                 print("-" * width)
         attempt_hdr = f"{'Att':<5} " if multi_attempt else ""
         cost_hdr = f"{'Cost':<10} " if show_cost else ""
+        esc_hdr = f"{'Esc':<20} " if show_esc else ""
         header = (
             f"{'Task ID':<28} {attempt_hdr}{'Status':<10} {'Score':<6} {'Steps':<6} {'Duration':<9} "
-            f"{'RL Wait':<9} {'Tokens (In / Out)':<20} {'Cache Hit':<10} {cost_hdr}{'Trace'}"
+            f"{'RL Wait':<9} {'Tokens (In / Out)':<20} {'Cache Hit':<10} {cost_hdr}{esc_hdr}{'Trace'}"
         )
         print(header)
         print("-" * width)
@@ -253,9 +273,11 @@ class BenchmarkReport:
                 if show_cost
                 else ""
             )
+            esc_val = (t.escalation_reason or "yes") if t.escalated else "-"
+            esc_col = f"{esc_val[:19]:<20} " if show_esc else ""
             line = (
                 f"{t.task_id:<28} {attempt_col}{status_str:<10} {t.score:<6.2f} {t.total_steps:<6} {t.duration_s:<8.1f}s "
-                f"{rl_wait_str:<9} {tokens_str:<20} {hit_str:<10} {cost_col}{trace_short}"
+                f"{rl_wait_str:<9} {tokens_str:<20} {hit_str:<10} {cost_col}{esc_col}{trace_short}"
             )
             print(line)
         print("-" * width)
@@ -263,6 +285,8 @@ class BenchmarkReport:
             f"Result: {self.passed_tasks}/{self.total_tasks} passed ({self.pass_rate:.1f}%) "
             f"| Mean Score: {self.mean_score:.2f} | Total Time: {self.total_duration_s:.1f}s"
         )
+        if self.escalated_tasks > 0:
+            summary += f" | Escalated: {self.escalated_tasks}"
         if multi_attempt and self.pass_at_k is not None and self.pass_pow_k is not None:
             summary += (
                 f" | pass@{self.repeat}: {self.pass_at_k:.1f}% "
@@ -333,6 +357,7 @@ def _build_report(
     total_sub_steps = sum(int(getattr(t, "subagent_steps", 0) or 0) for t in task_reports)
     total_parent_cost = sum_reported_costs(t.parent_cost_usd for t in task_reports)
     total_sub_cost = sum_reported_costs(t.subagent_cost_usd for t in task_reports)
+    escalated_tasks = sum(1 for t in task_reports if getattr(t, "escalated", False))
 
     effective_unique = (
         unique_tasks
@@ -365,6 +390,7 @@ def _build_report(
         total_subagent_steps=total_sub_steps,
         total_parent_cost_usd=total_parent_cost,
         total_subagent_cost_usd=total_sub_cost,
+        escalated_tasks=escalated_tasks,
     )
 
 
@@ -445,6 +471,10 @@ def _task_report_from_run_result(
         subagent_cached_tokens=int(getattr(run_result, "subagent_cached_tokens", 0) or 0),
         parent_cost_usd=coerce_reported_cost(getattr(run_result, "parent_cost_usd", None)),
         subagent_cost_usd=coerce_reported_cost(getattr(run_result, "subagent_cost_usd", None)),
+        escalated=bool(getattr(run_result, "escalated", False)),
+        escalation_reason=getattr(run_result, "escalation_reason", None),
+        escalated_from=getattr(run_result, "escalated_from", None),
+        escalated_to=getattr(run_result, "escalated_to", None),
     )
 
 
@@ -593,6 +623,10 @@ def run_benchmark_suite(
                             ),
                             parent_cost_usd=coerce_reported_cost(t_dict.get("parent_cost_usd")),
                             subagent_cost_usd=coerce_reported_cost(t_dict.get("subagent_cost_usd")),
+                            escalated=bool(t_dict.get("escalated", False)),
+                            escalation_reason=t_dict.get("escalation_reason"),
+                            escalated_from=t_dict.get("escalated_from"),
+                            escalated_to=t_dict.get("escalated_to"),
                         )
                 if verbose and retained_tasks_map:
                     print(

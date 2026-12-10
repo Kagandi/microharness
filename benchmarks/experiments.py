@@ -102,6 +102,9 @@ RUN_COLUMNS: tuple[str, ...] = (
     "cache_hit_rate_pct",
     "rate_limit_wait_s",
     "total_cost_usd",
+    "escalated_tasks",
+    "escalate_model",
+    "escalate_reasoning_effort",
     "report_path",
 )
 
@@ -123,6 +126,10 @@ TASK_COLUMNS: tuple[str, ...] = (
     "subagent_steps",
     "duration_s",
     "finish_reason",
+    "escalated",
+    "escalation_reason",
+    "escalated_from",
+    "escalated_to",
     "prompt_tokens",
     "cached_tokens",
     "completion_tokens",
@@ -454,6 +461,14 @@ class CsvExperimentTracker:
             "total_cost_usd": (
                 f"{report.total_cost_usd:.6f}" if report.total_cost_usd is not None else ""
             ),
+            "escalated_tasks": str(
+                int(
+                    getattr(report, "escalated_tasks", 0)
+                    or sum(1 for t in report.tasks if getattr(t, "escalated", False))
+                )
+            ),
+            "escalate_model": _format_scalar(cfg.get("escalate_model")),
+            "escalate_reasoning_effort": _format_scalar(cfg.get("escalate_reasoning_effort")),
             "report_path": report_path,
         }
 
@@ -478,6 +493,10 @@ class CsvExperimentTracker:
                     "subagent_steps": str(int(getattr(t, "subagent_steps", 0) or 0)),
                     "duration_s": f"{t.duration_s:.2f}",
                     "finish_reason": t.finish_reason,
+                    "escalated": _format_scalar(bool(getattr(t, "escalated", False))),
+                    "escalation_reason": _format_scalar(getattr(t, "escalation_reason", None)),
+                    "escalated_from": _format_scalar(getattr(t, "escalated_from", None)),
+                    "escalated_to": _format_scalar(getattr(t, "escalated_to", None)),
                     "prompt_tokens": str(t.prompt_tokens),
                     "cached_tokens": str(t.cached_tokens),
                     "completion_tokens": str(t.completion_tokens),
@@ -700,6 +719,21 @@ def _report_from_dict(data: dict[str, Any]) -> BenchmarkReport:
                 ),
                 parent_cost_usd=parent_cost,
                 subagent_cost_usd=sub_cost,
+                escalated=bool(
+                    t.get("escalated", telemetry.get("escalated", False) if telemetry else False)
+                ),
+                escalation_reason=t.get(
+                    "escalation_reason",
+                    telemetry.get("escalation_reason") if telemetry else None,
+                ),
+                escalated_from=t.get(
+                    "escalated_from",
+                    telemetry.get("escalated_from") if telemetry else None,
+                ),
+                escalated_to=t.get(
+                    "escalated_to",
+                    telemetry.get("escalated_to") if telemetry else None,
+                ),
             )
         )
 
@@ -743,6 +777,9 @@ def _report_from_dict(data: dict[str, Any]) -> BenchmarkReport:
         total_subagent_steps=total_sub_steps,
         total_parent_cost_usd=total_parent_cost,
         total_subagent_cost_usd=total_sub_cost,
+        escalated_tasks=int(
+            data.get("escalated_tasks", sum(1 for tr in task_reports if tr.escalated)) or 0
+        ),
     )
 
 
@@ -872,6 +909,10 @@ def _report_from_standalone_trace(trace_file: Path, tr: dict[str, Any]) -> Bench
         subagent_cached_tokens=int(trace_attr["subagent_cached_tokens"]),
         parent_cost_usd=trace_attr["parent_cost_usd"],
         subagent_cost_usd=trace_attr["subagent_cost_usd"],
+        escalated=bool(telemetry.get("escalated", False)),
+        escalation_reason=telemetry.get("escalation_reason"),
+        escalated_from=telemetry.get("escalated_from"),
+        escalated_to=telemetry.get("escalated_to"),
     )
     return BenchmarkReport(
         suite_name=suite_name,
@@ -891,6 +932,7 @@ def _report_from_standalone_trace(trace_file: Path, tr: dict[str, Any]) -> Bench
         total_subagent_steps=task_rep.subagent_steps,
         total_parent_cost_usd=task_rep.parent_cost_usd,
         total_subagent_cost_usd=task_rep.subagent_cost_usd,
+        escalated_tasks=1 if task_rep.escalated else 0,
     )
 
 

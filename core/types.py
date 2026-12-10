@@ -993,3 +993,7 @@ class RunResult:
     subagent_cached_tokens: int = 0
     parent_cost_usd: float | None = None
     subagent_cost_usd: float | None = None
+    escalated: bool = False
+    escalation_reason: str | None = None
+    escalated_from: str | None = None
+    escalated_to: str | None = None

@@ -25,7 +25,9 @@ from core.commands import Command, _load_command
 from core.config import (
     _coerce_bool,
     _coerce_string_list,
+    _parse_non_negative_int,
     _parse_optional_positive_number,
+    normalize_escalate_on,
     read_jsonc,
 )
 from core.discovery import discover_resources
@@ -59,6 +61,7 @@ _FRONTMATTER_BOOL_KEYS: frozenset[str] = frozenset(
         "enable_entrypoint_plugins",
         "enable_code_mode",
         "checkpoints",
+        "escalate_clean_workspace",
     }
 )
 _FRONTMATTER_INT_KEYS: frozenset[str] = frozenset(
@@ -70,6 +73,12 @@ _FRONTMATTER_INT_KEYS: frozenset[str] = frozenset(
         "subagent_max_steps",
         "docker_pids_limit",
         "max_steps",
+    }
+)
+_FRONTMATTER_NON_NEG_INT_KEYS: frozenset[str] = frozenset(
+    {
+        "escalate_max_handoff_diff_chars",
+        "escalate_max_handoff_output_chars",
     }
 )
 _FRONTMATTER_FLOAT_KEYS: frozenset[str] = frozenset(
@@ -93,6 +102,7 @@ _FRONTMATTER_STR_KEYS: frozenset[str] = frozenset(
         "docker_network",
         "docker_memory",
         "runs_dir",
+        "escalate_model",
     }
 )
 _PRESET_CONTROL_KEYS: frozenset[str] = frozenset(
@@ -203,6 +213,9 @@ def _extract_frontmatter_config(fields: dict[str, Any]) -> dict[str, Any]:
         raw = str(fields[key]).strip() if fields[key] is not None else ""
         if not raw or (key in ("model", "provider", "cache_ttl") and raw.lower() in INHERIT_VALUES):
             continue
+        if key == "escalate_model" and raw.lower() in {"null", "none", "~", "off"}:
+            cfg[key] = None
+            continue
         cfg[key] = raw
 
     for effort_key in ("reasoning_effort", "effort", "thinking", "reasoning"):
@@ -212,6 +225,20 @@ def _extract_frontmatter_config(fields: dict[str, Any]) -> dict[str, Any]:
         if not raw_effort or raw_effort.lower() in INHERIT_VALUES:
             continue
         cfg["reasoning_effort"] = raw_effort
+        break
+
+    for esc_effort_key in ("escalate_reasoning_effort", "escalate_effort"):
+        if esc_effort_key not in fields:
+            continue
+        raw_esc_effort = (
+            str(fields[esc_effort_key]).strip() if fields[esc_effort_key] is not None else ""
+        )
+        if not raw_esc_effort or raw_esc_effort.lower() in INHERIT_VALUES:
+            continue
+        if raw_esc_effort.lower() in {"null", "none", "~", "off"}:
+            cfg["escalate_reasoning_effort"] = None
+        else:
+            cfg["escalate_reasoning_effort"] = raw_esc_effort
         break
 
     for key in bool_keys:
@@ -230,6 +257,17 @@ def _extract_frontmatter_config(fields: dict[str, Any]) -> dict[str, Any]:
         else:
             cfg[key] = _parse_optional_positive_number(fields[key], key)
 
+    for key in _FRONTMATTER_NON_NEG_INT_KEYS:
+        if key not in fields:
+            continue
+        raw_val = str(fields[key]).strip() if fields[key] is not None else ""
+        if not raw_val:
+            continue
+        if raw_val.lower() in {"null", "none", "~"}:
+            cfg[key] = None
+        else:
+            cfg[key] = _parse_non_negative_int(fields[key], key, default=0)
+
     for key in float_keys:
         if key not in fields:
             continue
@@ -247,6 +285,15 @@ def _extract_frontmatter_config(fields: dict[str, Any]) -> dict[str, Any]:
             if isinstance(raw_disabled, str):
                 raw_disabled = [p.strip() for p in raw_disabled.strip("[]").split(",") if p.strip()]
             cfg[list_key] = _coerce_string_list(raw_disabled, list_key)
+
+    if "escalate_on" in fields:
+        raw_esc_on = fields["escalate_on"]
+        if isinstance(raw_esc_on, str) and raw_esc_on.strip().lower() in {"null", "~"}:
+            cfg["escalate_on"] = None
+        elif raw_esc_on is None:
+            cfg["escalate_on"] = None
+        else:
+            cfg["escalate_on"] = list(normalize_escalate_on(raw_esc_on))
 
     return cfg
 
