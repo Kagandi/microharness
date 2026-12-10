@@ -106,6 +106,8 @@ uv run microharness experiments export --suite DeepSWE-mini --min-tasks 15
 
 Recorded runs from `~/.microharness/experiments.csv` under Docker sandboxing (`--max-steps 500`). On `arm64` hosts, `narwhals-rolling-window-suite` is skipped automatically (`15/16` tasks). The preset definitions used in these evaluations live under [`examples/presets/`](https://github.com/Kagandi/microharness/tree/main/examples/presets) (see [Agent Config Presets](presets.md#reference-benchmark-presets-examplespresets)).
 
+![DeepSWE-mini Progression by Harness Version and Model](assets/deepswe_progression.svg)
+
 <!-- BENCHMARK_RESULTS:START -->
 | Run | Version | Model | Preset | Pass Rate | Mean Score | Steps | Duration | Cache Hit | Cost |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -113,27 +115,28 @@ Recorded runs from `~/.microharness/experiments.csv` under Docker sandboxing (`-
 | `exp-hy4-solo-v0123` | `0.1.23` | `tencent/hy4-flash` (`high`) | `hy4-solo` | **10/15 (66.67%)** | `0.9918` | `1500` | 3.18h (11437s) | `97.6%` | — |
 | `deepseek-flash-suite` | pre-`0.1.22` | `deepseek-flash` (`high`) | — | **11/16 (68.75%)** | `0.8683` | `1868` | 4.36h (15687s) | `98.1%` | — |
 | `muse-ember-1.1-deepswe-mini` | `0.5.0` | `meta/muse-ember-1.1` (`high`) | — | **11/15 (73.33%)** | `0.9967` | `1100` | 3.23h (11645s) | `80.4%` | `$0.0000` |
+| `muse-ember-1.1-skilled-solo-deepswe-mini` | `0.6.0` | `meta/muse-ember-1.1` (`high`) | `skilled-solo` | **12/15 (80.00%)** | `0.9981` | `1126` | 1467.0s | `85.6%` | `$0.0000` |
 
 ### Per-Task Breakdown
 
-| Task | `exp-hy4-skilled-v0123` | `exp-hy4-solo-v0123` | `deepseek-flash-suite` | `muse-ember-1.1-deepswe-mini` |
-| :--- | :--- | :--- | :--- | :--- |
-| `aiomonitor-task-snapshots-diff` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) |
-| `bandit-structured-nosec-directives` | PASS (1.00) | FAIL (0.99) | FAIL (1.00) | FAIL (1.00) |
-| `dasel-html-document-format` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) |
-| `dynamodb-toolbox-lazy-recursive-schemas` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) |
-| `expr-try-catch-errors` | PASS (1.00) | FAIL (1.00) | PASS (1.00) | PASS (1.00) |
-| `ipython-session-bundle-replay` | PASS (1.00) | FAIL (0.98) | PASS (1.00) | PASS (1.00) |
-| `koota-composite-trait-aspects` | FAIL (0.99) | PASS (1.00) | FAIL (0.00) | PASS (1.00) |
-| `narwhals-rolling-window-suite` | — | — | FAIL (0.00) | — |
-| `ofetch-per-origin-circuit-breaker` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) |
-| `prometheus-transactional-reload-status` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) |
-| `prometheus-typed-label-sorting` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) |
-| `scc-bounded-memory-spilling` | PASS (1.00) | PASS (1.00) | PASS (1.00) | FAIL (0.99) |
-| `termenv-preserve-ansi-resets` | FAIL (0.97) | FAIL (0.99) | PASS (1.00) | FAIL (0.98) |
-| `textual-kitty-key-phases` | FAIL (0.97) | FAIL (0.91) | FAIL (0.94) | FAIL (0.99) |
-| `valibot-recursive-schema-composition` | PASS (1.00) | PASS (1.00) | FAIL (0.96) | PASS (1.00) |
-| `yaegi-go-embed-directives` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) |
+| Task | `exp-hy4-skilled-v0123` | `exp-hy4-solo-v0123` | `deepseek-flash-suite` | `muse-ember-1.1-deepswe-mini` | `muse-ember-1.1-skilled-solo-deepswe-mini` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `aiomonitor-task-snapshots-diff` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) |
+| `bandit-structured-nosec-directives` | PASS (1.00) | FAIL (0.99) | FAIL (1.00) | FAIL (1.00) | FAIL (0.99) |
+| `dasel-html-document-format` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) |
+| `dynamodb-toolbox-lazy-recursive-schemas` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) |
+| `expr-try-catch-errors` | PASS (1.00) | FAIL (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) |
+| `ipython-session-bundle-replay` | PASS (1.00) | FAIL (0.98) | PASS (1.00) | PASS (1.00) | PASS (1.00) |
+| `koota-composite-trait-aspects` | FAIL (0.99) | PASS (1.00) | FAIL (0.00) | PASS (1.00) | PASS (1.00) |
+| `narwhals-rolling-window-suite` | — | — | FAIL (0.00) | — | — |
+| `ofetch-per-origin-circuit-breaker` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) |
+| `prometheus-transactional-reload-status` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) |
+| `prometheus-typed-label-sorting` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) |
+| `scc-bounded-memory-spilling` | PASS (1.00) | PASS (1.00) | PASS (1.00) | FAIL (0.99) | FAIL (0.99) |
+| `termenv-preserve-ansi-resets` | FAIL (0.97) | FAIL (0.99) | PASS (1.00) | FAIL (0.98) | FAIL (0.99) |
+| `textual-kitty-key-phases` | FAIL (0.97) | FAIL (0.91) | FAIL (0.94) | FAIL (0.99) | PASS (1.00) |
+| `valibot-recursive-schema-composition` | PASS (1.00) | PASS (1.00) | FAIL (0.96) | PASS (1.00) | PASS (1.00) |
+| `yaegi-go-embed-directives` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) |
 <!-- BENCHMARK_RESULTS:END -->
 
 ### Cost & Token Economics
@@ -143,7 +146,8 @@ Published `DeepSWE-mini` runs prioritize affordable fast models over flagship pr
 - **`exp-hy4-skilled-v0123`** (`tencent/hy4-flash`, `$0.035/$0.0015/$0.1405` per 1M tokens): **`$0.3409` total** (`$0.0284/pass`) across 15 tasks (`100.81M` prompt tokens, `97.6%` cached, `769.7k` completion tokens). Removing bloated main-loop schemas (`--no-tool-docs` + opt-in `--inspection-tools` in `v0.1.23`) lifted the exact same 3-skill preset from `7/15 (46.7%, $0.3655)` in `v0.1.22` to **`12/15 (80.0%, $0.3409)`** in fewer steps (`1,236` vs. `1,500` for `hy4-solo`).
 - **`exp-hy4-solo-v0123`** (`tencent/hy4-flash`): **`$0.3759` total** (`$0.0376/pass`) across 15 tasks (`115.56M` prompt tokens, `97.6%` cached, `782.9k` completion tokens).
 - **`deepseek-flash-suite`** (`deepseek-flash` off-peak `$0.15/$0.003/$0.60`): **`$1.3198`** across the 15 ARM64-compatible tasks (`11/15`, `$1.44–$2.87` across all 16 tasks off-peak → peak).
-- **`muse-ember-1.1-deepswe-mini`** (`meta/muse-ember-1.1`, bare default, Vercel AI Gateway `$0/$0`): **`$0.0000` actual** (`$4.4323` counterfactual at `meta/muse-ember` rates `$0.10/$0.004/$0.50`) across 15 tasks (`11/15`, `139.18M` prompt tokens, `80.4%` cached, `2.52M` completion tokens, `1,100` steps). Re-running the 4 baseline failures + `yaegi-go-embed-directives` with [`skilled-solo`](presets.md#reference-benchmark-presets-examplespresets) and the #101/#102 guards flipped `scc-bounded-memory-spilling` to `PASS (1.00)`, improved `termenv-preserve-ansi-resets` (`0.9754 -> 0.9918`), and cut `yaegi-go-embed-directives` output tokens by `95.5%` (`1.71M -> 76.7k`) and duration by `75.6%` (`4,277s -> 1,046s`), reducing 5-task counterfactual spend from `$2.66` to `$0.81`.
+- **`muse-ember-1.1-deepswe-mini`** (`meta/muse-ember-1.1`, bare default, Vercel AI Gateway `$0/$0`): **`$0.0000` actual** (`$4.4323` counterfactual at `meta/muse-ember` rates `$0.10/$0.004/$0.50`) across 15 tasks (`11/15`, `139.18M` prompt tokens, `80.4%` cached, `2.52M` completion tokens, `1,100` steps).
+- **`muse-ember-1.1-skilled-solo-deepswe-mini`** (`meta/muse-ember-1.1`, [`skilled-solo`](presets.md#reference-benchmark-presets-examplespresets) on `main` `f5d35e4`, `--jobs 2`, Vercel AI Gateway `$0/$0`): **`$0.0000` actual** (`$2.5899` counterfactual at `$0.10/$0.004/$0.50`, `-41.6%` vs. bare) across 15 tasks, lifting pass rate to **`12/15 (80.00%)`** with the highest mean score (`0.9981`), cutting completion tokens by **`65.8%`** (`2.52M -> 863.1k`, including `1.71M -> 63.2k` with `0` compactions on `yaegi-go-embed-directives`), and lifting cache hit rate from `80.4%` to **`85.6%`** (`120.81M` prompt tokens, `1,126` steps). *(Table duration `1467.0s` reflects the final `--resume` pass for the last 2 tasks; cumulative per-task execution time across all 15 tasks was `11,352s` under `--jobs 2`.)*
 
 ### Methodology & Reading Benchmark Numbers
 
@@ -152,7 +156,7 @@ Published `DeepSWE-mini` runs prioritize affordable fast models over flagship pr
 
 ### Updating Published Results
 
-After completing a new benchmark sweep, regenerate the summary and per-task tables directly from your local experiment CSVs (without exposing local trace or workspace paths) by running:
+After completing a new benchmark sweep, regenerate the summary/per-task tables and the progression SVG directly from your local experiment CSVs (without exposing local trace or workspace paths). Batched subset runs can also be combined into deduplicated cohorts with `LABEL=RUN1,RUN2,...`:
 
 ```bash
 uv run microharness experiments export \
@@ -161,7 +165,21 @@ uv run microharness experiments export \
   --run exp-hy4-solo-v0123 \
   --run deepseek-flash-suite \
   --run muse-ember-1.1-deepswe-mini \
+  --run muse-ember-1.1-skilled-solo-deepswe-mini \
   --write docs/benchmarks.md
+
+uv run microharness experiments export \
+  --suite DeepSWE-mini \
+  --min-tasks 15 \
+  --run deepseek-flash-suite \
+  --run "hy4-v0.1.20=batch1-v0.1.20-hy4-deepseek,batch2-v0.1.20-hy4-deepseek,batch3-v0.1.20-hy4-deepseek" \
+  --run "deepseek-v4.1-v0.1.20=exp-deepseek-main-hy4-rev,exp-deepseek-main-hy4-rev-rest" \
+  --run "hy4-skilled-v0.1.22=exp-hy4-skilled-failed-sweep,exp-hy4-skilled-rest,exp-hy4-skilled-deepswe-val" \
+  --run exp-hy4-solo-v0123 \
+  --run exp-hy4-skilled-v0123 \
+  --run muse-ember-1.1-deepswe-mini \
+  --run muse-ember-1.1-skilled-solo-deepswe-mini \
+  --write-svg docs/assets/deepswe_progression.svg
 ```
 
-Pass additional `--run <run_name>` flags (or `--min-tasks 15 --limit 5` to auto-select the newest full-suite sweeps) and commit the updated [docs/benchmarks.md](benchmarks.md).
+Pass additional `--run <run_name>` flags (or `--min-tasks 15 --limit 5` to auto-select the newest full-suite sweeps) and commit the updated [docs/benchmarks.md](benchmarks.md) and [docs/assets/deepswe_progression.svg](assets/deepswe_progression.svg).

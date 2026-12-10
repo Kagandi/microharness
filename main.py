@@ -1737,7 +1737,7 @@ def _build_experiments_arg_parser() -> argparse.ArgumentParser:
         dest="runs",
         action="append",
         default=None,
-        help="Run name or run_id to include in display order (repeatable)",
+        help="Run name, run_id, or merged cohort (LABEL=R1,R2 or R1+R2) to include in order (repeatable)",
     )
     export_parser.add_argument(
         "--min-tasks",
@@ -1760,6 +1760,16 @@ def _build_experiments_arg_parser() -> argparse.ArgumentParser:
         "--write",
         default=None,
         help="Update the BENCHMARK_RESULTS block inside a Markdown file (e.g. docs/benchmarks.md)",
+    )
+    export_parser.add_argument(
+        "--write-svg",
+        default=None,
+        help="Write a progression SVG chart to a file (e.g. docs/assets/deepswe_progression.svg)",
+    )
+    export_parser.add_argument(
+        "--svg-title",
+        default=None,
+        help="Optional custom title for the --write-svg chart",
     )
     return parser
 
@@ -1804,9 +1814,9 @@ def _run_experiments_cli(argv: list[str]) -> int:
         CsvExperimentTracker,
         backfill_runs,
         format_experiments_markdown,
+        format_experiments_svg,
         load_experiment_runs,
-        load_experiment_tasks,
-        select_experiment_runs,
+        resolve_export_data,
         update_markdown_results_block,
     )
 
@@ -1838,24 +1848,18 @@ def _run_experiments_cli(argv: list[str]) -> int:
         return 0
     if args.experiments_command == "export":
         try:
-            runs = select_experiment_runs(
+            runs, task_rows = resolve_export_data(
                 tracker.runs_csv_path,
+                tracker.tasks_csv_path,
                 suite=args.suite,
                 run_names=args.runs,
                 min_tasks=args.min_tasks,
                 limit=args.limit,
+                include_tasks=not args.no_tasks,
             )
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
-        task_rows = (
-            []
-            if args.no_tasks or not runs
-            else load_experiment_tasks(
-                tracker.tasks_csv_path,
-                run_ids=[r["run_id"] for r in runs],
-            )
-        )
         rendered = format_experiments_markdown(
             runs,
             task_rows,
@@ -1868,7 +1872,17 @@ def _run_experiments_cli(argv: list[str]) -> int:
                 print(f"Error: {exc}", file=sys.stderr)
                 return 1
             print(f"Updated {args.write} with {len(runs)} benchmark run(s).")
-        else:
+        if args.write_svg:
+            try:
+                svg_content = format_experiments_svg(runs, title=args.svg_title)
+                svg_target = Path(args.write_svg)
+                svg_target.parent.mkdir(parents=True, exist_ok=True)
+                svg_target.write_text(svg_content, encoding="utf-8")
+            except OSError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
+            print(f"Updated {args.write_svg} SVG chart with {len(runs)} benchmark run(s).")
+        if not args.write and not args.write_svg:
             print(rendered)
         return 0
 
