@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Task-boundary compact-handoff model/effort escalation (`core/escalation.py`, `core/defaults.json`, `core/config.py`, `core/presets.py`, `core/types.py`, `core/tracer.py`, `core/harness.py`, `benchmarks/runner.py`, `benchmarks/experiments.py`, `main.py`, `docs/`, `tests/test_escalation.py`):** Added cache-preserving task-boundary escalation (`escalate_model`, `escalate_reasoning_effort`, `escalate_on`, `escalate_clean_workspace`, `escalate_max_handoff_diff_chars`, `escalate_max_handoff_output_chars`) via CLI (`--escalate-model`, `--escalate-reasoning-effort`, `--escalate-on`, `--escalate-clean-workspace`), config, and preset frontmatter, seeding Attempt 2 in a fresh `Memory` with the original instruction, compact Attempt 1 outcome summary, and workspace `git diff`, while honoring `max_cost_usd` and aggregating steps, tokens, duration, and USD cost across attempts in `RunResult`, `trace.json` / `trace.md`, `BenchmarkReport`, and `experiments.csv` / `experiments_tasks.csv` (#93).
+
 ## [0.6.1] - 2026-12-11
 
 ### Added
