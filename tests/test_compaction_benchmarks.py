@@ -6,6 +6,8 @@ from unittest.mock import patch
 
 from benchmarks.compaction import (
     COMPACTION_STRESS_TASKS,
+    DEFAULT_COMPACTION_STRESS_CONTEXT_TOKENS,
+    DEFAULT_COMPACTION_STRESS_MAX_STEPS,
     CompactionAwareEvaluator,
     create_log_cascade_task,
     create_scheduler_deadlock_task,
@@ -61,9 +63,11 @@ class TestCompactionStressBenchmarks(unittest.TestCase):
         ]
 
     def test_all_compaction_tasks_fail_baseline_and_contain_rich_context(self):
+        self.assertEqual(DEFAULT_COMPACTION_STRESS_CONTEXT_TOKENS, 16384)
+        self.assertEqual(DEFAULT_COMPACTION_STRESS_MAX_STEPS, 25)
         for item in COMPACTION_STRESS_TASKS:
             task, evaluator = item.task_factory()
-            self.assertEqual(task.max_context_tokens, 8192)
+            self.assertEqual(task.max_context_tokens, 16384)
             self.assertEqual(task.max_steps, 25)
             total_chars = sum(len(content) for content in task.initial_files.values())
             self.assertGreater(total_chars, 26000)
@@ -448,14 +452,81 @@ class TestCompactionStressBenchmarks(unittest.TestCase):
             ]
         )
         ctx = _resolve_cli_context(args)
-        called: list[tuple[str, int]] = []
+        called: list[tuple[str, list[int | None]]] = []
         with patch(
             "benchmarks.runner.run_benchmark_suite",
-            side_effect=lambda **kw: called.append((kw["suite_name"], len(kw["tasks"]))),
+            side_effect=lambda **kw: called.append(
+                (kw["suite_name"], [t.max_context_tokens for t, _ in kw["tasks"]])
+            ),
         ):
             handled = _dispatch_benchmark(ctx)
         self.assertTrue(handled)
-        self.assertEqual(called, [("Compaction-Stress", 1)])
+        self.assertEqual(called, [("Compaction-Stress", [16384])])
+
+        # Explicit --preset max_context_tokens must not be overridden by the suite's 16384 default,
+        # while a preset without max_context_tokens preserves the 16384 suite budget.
+        custom_preset_dir = Path(self.tmp_dir) / "preset_24k"
+        custom_preset_dir.mkdir(parents=True, exist_ok=True)
+        (custom_preset_dir / "agent.md").write_text(
+            "---\nname: preset-24k\ndescription: Custom 24k window\nmax_context_tokens: 24576\n---\nTest.\n",
+            encoding="utf-8",
+        )
+        args_24k = parser.parse_args(
+            [
+                "--benchmark",
+                "compaction-stress",
+                "--task",
+                "log_cascade",
+                "--preset",
+                str(custom_preset_dir),
+                "--dir",
+                self.tmp_dir,
+                "--global-dir",
+                self.tmp_dir,
+            ]
+        )
+        ctx_24k = _resolve_cli_context(args_24k)
+        called_24k: list[tuple[str, list[int | None]]] = []
+        with patch(
+            "benchmarks.runner.run_benchmark_suite",
+            side_effect=lambda **kw: called_24k.append(
+                (kw["suite_name"], [t.max_context_tokens for t, _ in kw["tasks"]])
+            ),
+        ):
+            self.assertTrue(_dispatch_benchmark(ctx_24k))
+        self.assertEqual(called_24k, [("Compaction-Stress", [24576])])
+
+        # Negative case: a preset omitting max_context_tokens keeps the 16384 compaction-stress cap.
+        no_cap_preset_dir = Path(self.tmp_dir) / "preset_nocap"
+        no_cap_preset_dir.mkdir(parents=True, exist_ok=True)
+        (no_cap_preset_dir / "agent.md").write_text(
+            "---\nname: preset-nocap\ndescription: No context cap\n---\nTest.\n",
+            encoding="utf-8",
+        )
+        args_nocap = parser.parse_args(
+            [
+                "--benchmark",
+                "compaction-stress",
+                "--task",
+                "log_cascade",
+                "--preset",
+                str(no_cap_preset_dir),
+                "--dir",
+                self.tmp_dir,
+                "--global-dir",
+                self.tmp_dir,
+            ]
+        )
+        ctx_nocap = _resolve_cli_context(args_nocap)
+        called_nocap: list[tuple[str, list[int | None]]] = []
+        with patch(
+            "benchmarks.runner.run_benchmark_suite",
+            side_effect=lambda **kw: called_nocap.append(
+                (kw["suite_name"], [t.max_context_tokens for t, _ in kw["tasks"]])
+            ),
+        ):
+            self.assertTrue(_dispatch_benchmark(ctx_nocap))
+        self.assertEqual(called_nocap, [("Compaction-Stress", [16384])])
 
         # Preset max_context_tokens ceiling (16384) must not be silently overwritten to provider profile cap (128000).
         preset_path = str(Path("examples/presets/compaction-stress").resolve())
