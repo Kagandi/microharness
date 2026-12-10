@@ -31,7 +31,7 @@ Evaluators restore pristine test files before executing verification so an agent
 
 ## Compaction-Stress & Multi-Module Debugging (`compaction-stress`)
 
-Because standard 1-file `Mini-SWE` tasks finish before approaching `max_context_tokens`, **`Compaction-Stress`** (`benchmarks/compaction.py`) supplements smoke tests with 3 interacting multi-module debugging tasks packed with realistic service logs and migration specs under a bounded `compaction_stress_max_context_tokens` (`8192`) budget:
+Because standard 1-file `Mini-SWE` tasks finish before approaching `max_context_tokens`, **`Compaction-Stress`** (`benchmarks/compaction.py`) supplements smoke tests with 3 interacting multi-module debugging tasks packed with realistic service logs and migration specs under a bounded `compaction_stress_max_context_tokens` (`16384`, `trigger_ratio=0.80`, `compaction_stress_max_steps=25`) budget:
 
 1. `log_cascade`: Sliding quota window boundary/high-water monotonicity, `Decimal` ledger precision & `request_id` idempotency, and quota-rejection rollback across `src/window.py`, `src/ledger.py`, and `src/pipeline.py`.
 2. `schema_migration`: Deep tenant overlay isolation, falsy overrides, `x_*` extension retention, timeout precedence, list-of-dict ref resolution, and cycle detection across `src/overlay.py`, `src/migrations.py`, and `src/validator.py`.

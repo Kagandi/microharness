@@ -1055,9 +1055,12 @@ def _run_python_benchmark_suite(
             file=sys.stderr,
         )
 
+    preset_cap = resolve_preset_context_cap(context.preset)
     for task, _ in suite:
         if args.max_steps:
             task.max_steps = args.max_steps
+        if preset_cap is not None and task.max_context_tokens is not None:
+            task.max_context_tokens = preset_cap
         if args.timeout:
             task.timeout_seconds = args.timeout
         if require_finish:
