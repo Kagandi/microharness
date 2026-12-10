@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import html
 import json
+import math
 import os
 import re
 import subprocess
@@ -1153,3 +1155,572 @@ def update_markdown_results_block(
     suffix = content[end_idx:]
     updated = f"{prefix}\n{rendered_block.rstrip()}\n{suffix}"
     target.write_text(updated, encoding="utf-8")
+
+
+def _parse_cohort_spec(target: str) -> tuple[str, list[str]] | None:
+    """Parses ``label=run1,run2`` or ``run1+run2`` cohort selectors into ``(label, parts)``."""
+    if "=" in target:
+        label, raw_members = target.split("=", 1)
+        clean_label = label.strip()
+        parts = [p.strip() for p in raw_members.split(",") if p.strip()]
+        if not clean_label or not parts:
+            raise ValueError(f"Invalid cohort selector {target!r}: expected LABEL=RUN1,RUN2.")
+        return clean_label, parts
+    if "+" in target:
+        parts = [p.strip() for p in target.split("+") if p.strip()]
+        if len(parts) < 2:
+            raise ValueError(f"Invalid cohort selector {target!r}: expected RUN1+RUN2.")
+        return "+".join(parts), parts
+    return None
+
+
+def merge_experiment_cohort(
+    component_runs: Sequence[Mapping[str, str]],
+    component_tasks: Sequence[Mapping[str, str]],
+    *,
+    label: str,
+) -> tuple[dict[str, str], list[dict[str, str]]]:
+    """Combines batched subset runs into a single deduplicated cohort run and task list."""
+    if not component_runs:
+        raise ValueError(f"Cohort {label!r} requires at least one component run.")
+
+    run_order = {r.get("run_id", ""): idx for idx, r in enumerate(component_runs)}
+    latest_run = max(
+        component_runs,
+        key=lambda r: (r.get("timestamp_utc", ""), run_order.get(r.get("run_id", ""), 0)),
+    )
+    cohort_id = f"cohort:{label}"
+    run_id_set = set(run_order)
+    scoped_tasks = [t for t in component_tasks if t.get("run_id") in run_id_set]
+
+    dedup_tasks: dict[str, dict[str, str]] = {}
+    for t in scoped_tasks:
+        tid = t.get("task_id", "")
+        if not tid:
+            continue
+        prev = dedup_tasks.get(tid)
+        if prev is None or (
+            (t.get("timestamp_utc", ""), run_order.get(t.get("run_id", ""), -1))
+            >= (prev.get("timestamp_utc", ""), run_order.get(prev.get("run_id", ""), -1))
+        ):
+            copy_row = dict(t)
+            copy_row["run_id"] = cohort_id
+            copy_row["run_name"] = label
+            dedup_tasks[tid] = copy_row
+
+    merged_tasks = list(dedup_tasks.values())
+    if merged_tasks:
+        total_tasks = len(merged_tasks)
+        passed_tasks = sum(1 for t in merged_tasks if t.get("passed") == "true")
+        scores = [float(t["score"]) for t in merged_tasks if t.get("score")]
+        mean_score = sum(scores) / len(scores) if scores else 0.0
+        total_steps = sum(int(t.get("total_steps") or 0) for t in merged_tasks)
+        duration_s = sum(float(t.get("duration_s") or 0.0) for t in merged_tasks)
+        prompt_tokens = sum(int(t.get("prompt_tokens") or 0) for t in merged_tasks)
+        cached_tokens = sum(int(t.get("cached_tokens") or 0) for t in merged_tasks)
+        completion_tokens = sum(int(t.get("completion_tokens") or 0) for t in merged_tasks)
+        rate_limit_wait_s = sum(float(t.get("rate_limit_wait_s") or 0.0) for t in merged_tasks)
+        costs = [extract_reported_cost(t) for t in merged_tasks]
+    else:
+        total_tasks = sum(int(r.get("total_tasks") or 0) for r in component_runs)
+        passed_tasks = sum(int(r.get("passed_tasks") or 0) for r in component_runs)
+        weighted = sum(
+            float(r.get("mean_score") or 0.0) * int(r.get("total_tasks") or 0)
+            for r in component_runs
+        )
+        mean_score = weighted / total_tasks if total_tasks > 0 else 0.0
+        total_steps = sum(int(r.get("total_steps") or 0) for r in component_runs)
+        duration_s = sum(float(r.get("duration_s") or 0.0) for r in component_runs)
+        prompt_tokens = sum(int(r.get("prompt_tokens") or 0) for r in component_runs)
+        cached_tokens = sum(int(r.get("cached_tokens") or 0) for r in component_runs)
+        completion_tokens = sum(int(r.get("completion_tokens") or 0) for r in component_runs)
+        rate_limit_wait_s = sum(float(r.get("rate_limit_wait_s") or 0.0) for r in component_runs)
+        costs = [extract_reported_cost(r) for r in component_runs]
+
+    pass_rate = (passed_tasks / total_tasks * 100.0) if total_tasks > 0 else 0.0
+    cache_pct = (cached_tokens / prompt_tokens * 100.0) if prompt_tokens > 0 else 0.0
+    total_cost = sum_reported_costs(costs)
+
+    merged_run = dict(latest_run)
+    merged_run.update(
+        {
+            "run_id": cohort_id,
+            "run_name": label,
+            "total_tasks": str(total_tasks),
+            "passed_tasks": str(passed_tasks),
+            "pass_rate": f"{pass_rate:.2f}",
+            "mean_score": f"{mean_score:.4f}",
+            "total_steps": str(total_steps),
+            "duration_s": f"{duration_s:.2f}",
+            "prompt_tokens": str(prompt_tokens),
+            "cached_tokens": str(cached_tokens),
+            "completion_tokens": str(completion_tokens),
+            "cache_hit_rate_pct": f"{cache_pct:.1f}",
+            "rate_limit_wait_s": f"{rate_limit_wait_s:.2f}",
+            "total_cost_usd": f"{total_cost:.6f}" if total_cost is not None else "",
+        }
+    )
+    return merged_run, merged_tasks
+
+
+def resolve_export_data(
+    runs_csv_path: Path | str,
+    tasks_csv_path: Path | str,
+    *,
+    suite: str | None = None,
+    run_names: Sequence[str] | None = None,
+    min_tasks: int = 1,
+    limit: int | None = None,
+    include_tasks: bool = True,
+    include_interactive: bool = False,
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Selects benchmark runs (supporting ``LABEL=RUN1,RUN2`` / ``RUN1+RUN2`` cohorts) and task rows."""
+    if not run_names:
+        runs = select_experiment_runs(
+            runs_csv_path,
+            suite=suite,
+            min_tasks=min_tasks,
+            limit=limit,
+            include_interactive=include_interactive,
+        )
+        tasks = (
+            load_experiment_tasks(tasks_csv_path, run_ids=[r["run_id"] for r in runs])
+            if include_tasks and runs
+            else []
+        )
+        return runs, tasks
+
+    all_rows = load_experiment_runs(runs_csv_path, include_interactive=include_interactive)
+    if suite:
+        suite_norm = suite.strip().lower()
+        all_rows = [r for r in all_rows if r.get("suite_name", "").strip().lower() == suite_norm]
+
+    resolved_runs: list[dict[str, str]] = []
+    cohort_tasks: list[dict[str, str]] = []
+    plain_run_ids: list[str] = []
+    all_tasks: list[dict[str, str]] | None = None
+
+    def _find_run(name: str) -> dict[str, str]:
+        match = next(
+            (r for r in all_rows if r.get("run_name") == name or r.get("run_id") == name),
+            None,
+        )
+        if match is None:
+            raise ValueError(f"Experiment run not found: {name!r}")
+        return match
+
+    for target in run_names:
+        exact = next(
+            (r for r in all_rows if r.get("run_name") == target or r.get("run_id") == target),
+            None,
+        )
+        if exact is not None:
+            if int(exact.get("total_tasks") or 0) >= min_tasks:
+                resolved_runs.append(exact)
+                plain_run_ids.append(exact["run_id"])
+            continue
+        cohort_spec = _parse_cohort_spec(target)
+        if cohort_spec is None:
+            raise ValueError(f"Experiment run not found: {target!r}")
+        label, member_names = cohort_spec
+        member_runs = [_find_run(m) for m in member_names]
+        if all_tasks is None:
+            all_tasks = load_experiment_tasks(tasks_csv_path)
+        merged_run, merged_tasks = merge_experiment_cohort(member_runs, all_tasks, label=label)
+        if int(merged_run.get("total_tasks") or 0) >= min_tasks:
+            resolved_runs.append(merged_run)
+            cohort_tasks.extend(merged_tasks)
+
+    if limit is not None and limit >= 0:
+        resolved_runs = resolved_runs[:limit]
+    allowed_ids = {r["run_id"] for r in resolved_runs}
+    if not include_tasks:
+        return resolved_runs, []
+    plain_tasks = (
+        load_experiment_tasks(
+            tasks_csv_path,
+            run_ids=[rid for rid in plain_run_ids if rid in allowed_ids],
+        )
+        if plain_run_ids
+        else []
+    )
+    filtered_cohort_tasks = [t for t in cohort_tasks if t.get("run_id") in allowed_ids]
+    return resolved_runs, [*plain_tasks, *filtered_cohort_tasks]
+
+
+_SVG_SERIES_PALETTE: tuple[str, ...] = (
+    "#f59e0b",
+    "#3b82f6",
+    "#10b981",
+    "#a855f7",
+    "#ec4899",
+    "#06b6d4",
+)
+
+
+def _svg_nice_bounds(
+    values: Sequence[float],
+    *,
+    floor: float | None = None,
+    ceil: float | None = None,
+    min_span: float = 1.0,
+) -> tuple[float, float, list[float]]:
+    """Computes clean Y-axis ``(ymin, ymax, ticks)`` for a sequence of numeric values."""
+    lo = min(values)
+    hi = max(values)
+    span = max(hi - lo, min_span)
+    raw_step = span / 3.0
+    mag = 10.0 ** math.floor(math.log10(raw_step))
+    step = next((c * mag for c in (1.0, 2.0, 2.5, 5.0, 10.0) if c * mag >= raw_step), 10.0 * mag)
+    if step < 5.0 and hi > 20.0:
+        step = max(5.0, math.ceil(step / 5.0) * 5.0)
+    ymin = math.floor((lo - span * 0.12) / step) * step
+    ymax = math.ceil((hi + span * 0.12) / step) * step
+    if floor is not None:
+        ymin = max(floor, ymin)
+    if ceil is not None:
+        ymax = min(ceil, ymax)
+    if ymax <= ymin:
+        ymax = ymin + step
+    ticks: list[float] = []
+    cur = ymin
+    while cur <= ymax + step * 1e-6:
+        ticks.append(round(cur, 4))
+        cur += step
+    while len(ticks) > 5:
+        ticks = ticks[::2] if ticks[-1] == ticks[::2][-1] else [*ticks[::2], ticks[-1]]
+    return ymin, ymax, ticks
+
+
+_VER_IN_NAME_RE = re.compile(r"(?:^|[-_])(v\d+\.\d+\.\d+)(?:$|[-_])")
+
+
+def _extract_version_tag(run: Mapping[str, str]) -> str:
+    raw = (run.get("harness_version") or "").strip()
+    if raw:
+        return raw if raw.startswith("v") else f"v{raw}"
+    name_match = _VER_IN_NAME_RE.search(run.get("run_name") or "")
+    if name_match:
+        return name_match.group(1)
+    return "pre-.22"
+
+
+def _short_x_label(run: Mapping[str, str], *, compact: bool = False) -> str:
+    ver = _extract_version_tag(run)
+    preset = (run.get("preset") or "").strip()
+    if compact:
+        ver_c = ver.lstrip("v")
+        if ver_c.startswith("0."):
+            ver_c = "." + ver_c[2:]
+        if ver == "pre-.22":
+            ver_c = "pre"
+        if preset == "hy4-solo":
+            return f"{ver_c}s"
+        if preset == "skilled-solo":
+            return f"{ver_c}sk"
+        if preset.endswith("-skilled"):
+            return f"{ver_c}k"
+        return ver_c
+    if preset == "hy4-solo":
+        tag = "solo"
+    elif preset == "skilled-solo":
+        tag = "sk-solo"
+    elif preset.endswith("-skilled"):
+        tag = "skilled"
+    elif preset:
+        tag = preset[:8]
+    else:
+        tag = "bare"
+    return f"{ver} ({tag})" if ver != "pre-.22" else ver
+
+
+def _render_svg_line_panel(
+    *,
+    x0: float,
+    y0: float,
+    width: float,
+    height: float,
+    title: str,
+    subtitle: str,
+    points: Sequence[tuple[str, float, str, str]],
+    x_labels: Sequence[str],
+    y_format: str,
+    floor: float | None = None,
+    ceil: float | None = None,
+    min_span: float = 1.0,
+    show_model_sub: bool = False,
+) -> list[str]:
+    """Renders a single card panel with gridlines, per-model lines, hollow/filled markers, and labels."""
+    vals = [p[1] for p in points]
+    ymin, ymax, ticks = _svg_nice_bounds(vals, floor=floor, ceil=ceil, min_span=min_span)
+    pad_l, pad_r, pad_t, pad_b = 54.0, 24.0, 46.0, 34.0
+    pw = width - pad_l - pad_r
+    ph = height - pad_t - pad_b
+    px0 = x0 + pad_l
+    py0 = y0 + pad_t
+    n = len(points)
+
+    def _x_at(idx: int) -> float:
+        if n == 1:
+            return px0 + pw / 2.0
+        return px0 + (pw * idx / (n - 1)) if n <= 4 else px0 + 24.0 + (pw - 48.0) * idx / (n - 1)
+
+    def _y_at(val: float) -> float:
+        ratio = (val - ymin) / (ymax - ymin) if ymax > ymin else 0.5
+        return py0 + ph * (1.0 - ratio)
+
+    lines: list[str] = [
+        f'<rect x="{x0:.1f}" y="{y0:.1f}" width="{width:.1f}" height="{height:.1f}" rx="10" fill="#141821" stroke="#262b36" stroke-width="1"/>',
+        f'<text x="{x0 + 16:.1f}" y="{y0 + 24:.1f}" font-size="13" font-weight="600" fill="#e6edf3" font-family="ui-sans-serif,system-ui,-apple-system,sans-serif">{html.escape(title)}</text>',
+        f'<text x="{x0 + width - 16:.1f}" y="{y0 + 24:.1f}" font-size="11" fill="#8b949e" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">{html.escape(subtitle)}</text>',
+    ]
+    for tick in ticks:
+        ty = _y_at(tick)
+        t_lbl = y_format.format(tick)
+        lines.append(
+            f'<line x1="{px0:.1f}" y1="{ty:.1f}" x2="{px0 + pw:.1f}" y2="{ty:.1f}" stroke="#262b36" stroke-width="1" opacity="0.8"/>'
+        )
+        lines.append(
+            f'<text x="{px0 - 8:.1f}" y="{ty + 3.5:.1f}" font-size="10" fill="#8b949e" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">{html.escape(t_lbl)}</text>'
+        )
+    lines.append(
+        f'<line x1="{px0:.1f}" y1="{py0:.1f}" x2="{px0:.1f}" y2="{py0 + ph:.1f}" stroke="#484f58" stroke-width="1"/>'
+    )
+    lines.append(
+        f'<line x1="{px0:.1f}" y1="{py0 + ph:.1f}" x2="{px0 + pw:.1f}" y2="{py0 + ph:.1f}" stroke="#484f58" stroke-width="1"/>'
+    )
+
+    by_model: dict[str, list[tuple[int, float, str]]] = {}
+    for idx, (model_key, val, label_txt, color) in enumerate(points):
+        by_model.setdefault(model_key, []).append((idx, val, color))
+
+    for model_key, group in by_model.items():
+        if len(group) >= 2:
+            color = group[0][2]
+            poly = " ".join(f"{_x_at(i):.1f},{_y_at(v):.1f}" for i, v, _ in group)
+            lines.append(
+                f'<polyline points="{poly}" fill="none" stroke="{color}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>'
+            )
+
+    last_idx_for_model = {m: g[-1][0] for m, g in by_model.items()}
+    for idx, (model_key, val, label_txt, color) in enumerate(points):
+        cx = _x_at(idx)
+        cy = _y_at(val)
+        is_latest = last_idx_for_model.get(model_key) == idx
+        fill_col = color if is_latest else "#141821"
+        stroke_col = "#141821" if is_latest else color
+        r = 5.0 if is_latest else 4.5
+        lines.append(
+            f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" fill="{fill_col}" stroke="{stroke_col}" stroke-width="2"/>'
+        )
+        prev_v = points[idx - 1][1] if idx > 0 and points[idx - 1][0] == model_key else None
+        next_v = points[idx + 1][1] if idx + 1 < n and points[idx + 1][0] == model_key else None
+        is_dip = (prev_v is not None and val < prev_v) or (next_v is not None and val < next_v)
+        above = (not is_dip) and cy >= py0 + 10.0
+        if prev_v is not None and next_v is not None and val >= prev_v and val >= next_v:
+            above = True
+        if cy > py0 + ph * 0.85:
+            above = True
+        ly = cy - 10.0 if above else cy + 16.0
+        lines.append(
+            f'<text x="{cx:.1f}" y="{ly:.1f}" font-size="10" fill="#e6edf3" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">{html.escape(label_txt)}</text>'
+        )
+        if show_model_sub:
+            sy = cy + 14.0 if above else ly + 11.0
+            short_m = model_key.split("/")[-1][:18]
+            lines.append(
+                f'<text x="{cx:.1f}" y="{sy:.1f}" font-size="8.5" fill="#8b949e" text-anchor="middle" font-family="ui-sans-serif,system-ui,sans-serif">{html.escape(short_m)}</text>'
+            )
+        lines.append(
+            f'<text x="{cx:.1f}" y="{py0 + ph + 16:.1f}" font-size="9.5" fill="#8b949e" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">{html.escape(x_labels[idx])}</text>'
+        )
+
+    return lines
+
+
+def format_experiments_svg(
+    runs: Sequence[Mapping[str, str]],
+    *,
+    title: str | None = None,
+) -> str:
+    """Renders a self-contained dark-card SVG showing pass rate, steps, tokens, and cache hit across runs."""
+    if not runs:
+        return (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 80" width="640" height="80">'
+            '<rect width="640" height="80" rx="10" fill="#141821" stroke="#262b36"/>'
+            '<text x="320" y="45" font-size="13" fill="#8b949e" text-anchor="middle" '
+            'font-family="ui-sans-serif,system-ui,sans-serif">No matching experiment runs found.</text>'
+            "</svg>"
+        )
+
+    ordered_models: list[str] = []
+    for r in runs:
+        m = (r.get("model") or "unknown").strip()
+        if m not in ordered_models:
+            ordered_models.append(m)
+    model_colors = {
+        m: _SVG_SERIES_PALETTE[idx % len(_SVG_SERIES_PALETTE)]
+        for idx, m in enumerate(ordered_models)
+    }
+
+    x_labels_wide = [_short_x_label(r, compact=False) for r in runs]
+    x_labels_compact = [_short_x_label(r, compact=True) for r in runs]
+    pass_pts: list[tuple[str, float, str, str]] = []
+    step_pts: list[tuple[str, float, str, str]] = []
+    out_pts: list[tuple[str, float, str, str]] = []
+    cache_pts: list[tuple[str, float, str, str]] = []
+    in_bars: list[tuple[str, float, str]] = []
+
+    for r in runs:
+        m = (r.get("model") or "unknown").strip()
+        col = model_colors[m]
+        n_tasks = max(1, int(r.get("total_tasks") or 1))
+        passed = int(r.get("passed_tasks") or 0)
+        pct = float(r.get("pass_rate") or (passed / n_tasks * 100.0))
+        steps_avg = float(r.get("total_steps") or 0) / n_tasks
+        out_k = float(r.get("completion_tokens") or 0) / n_tasks / 1000.0
+        in_m = float(r.get("prompt_tokens") or 0) / n_tasks / 1_000_000.0
+        cache = float(r.get("cache_hit_rate_pct") or 0.0)
+        pass_pts.append((m, pct, f"{pct:.1f}% ({passed}/{n_tasks})", col))
+        step_pts.append((m, steps_avg, f"{steps_avg:.0f}", col))
+        out_pts.append((m, out_k, f"{out_k:.0f}k", col))
+        cache_pts.append((m, cache, f"{cache:.1f}%", col))
+        in_bars.append((m, in_m, col))
+
+    suite_label = (runs[0].get("suite_name") or "Benchmark").strip()
+    chart_title = title or f"{suite_label} Progression by Harness Version & Model"
+
+    svg_w = 920.0
+    pad = 16.0
+    col_w = (svg_w - pad * 3) / 2.0
+    p1_h = 260.0
+    p2_h = 205.0
+    p3_h = 195.0
+    legend_h = 34.0
+    total_h = pad + p1_h + legend_h + 12.0 + p2_h + 12.0 + p3_h + pad
+
+    parts: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {int(svg_w)} {int(total_h)}" width="{int(svg_w)}" height="{int(total_h)}">',
+        f'<rect width="{int(svg_w)}" height="{int(total_h)}" rx="12" fill="#0d1017"/>',
+    ]
+
+    parts.extend(
+        _render_svg_line_panel(
+            x0=pad,
+            y0=pad,
+            width=svg_w - pad * 2,
+            height=p1_h,
+            title=chart_title,
+            subtitle="within-model progression (filled = latest)",
+            points=pass_pts,
+            x_labels=x_labels_wide,
+            y_format="{:.0f}%",
+            floor=0.0,
+            ceil=100.0,
+            min_span=20.0,
+            show_model_sub=True,
+        )
+    )
+
+    ly = pad + p1_h + 22.0
+    lx = pad + 8.0
+    for m in ordered_models:
+        col = model_colors[m]
+        parts.append(f'<circle cx="{lx:.1f}" cy="{ly - 4:.1f}" r="4.5" fill="{col}"/>')
+        parts.append(
+            f'<text x="{lx + 10:.1f}" y="{ly:.1f}" font-size="11" fill="#c9d1d9" font-family="ui-sans-serif,system-ui,sans-serif">{html.escape(m)}</text>'
+        )
+        lx += max(125.0, len(m) * 6.8 + 28.0)
+
+    row2_y = pad + p1_h + legend_h + 12.0
+    parts.extend(
+        _render_svg_line_panel(
+            x0=pad,
+            y0=row2_y,
+            width=col_w,
+            height=p2_h,
+            title="Avg Steps / Task",
+            subtitle="lower = faster",
+            points=step_pts,
+            x_labels=x_labels_compact,
+            y_format="{:.0f}",
+            floor=0.0,
+            min_span=20.0,
+        )
+    )
+    parts.extend(
+        _render_svg_line_panel(
+            x0=pad * 2 + col_w,
+            y0=row2_y,
+            width=col_w,
+            height=p2_h,
+            title="Output Tokens / Task",
+            subtitle="completion tokens (k)",
+            points=out_pts,
+            x_labels=x_labels_compact,
+            y_format="{:.0f}k",
+            floor=0.0,
+            min_span=20.0,
+        )
+    )
+
+    row3_y = row2_y + p2_h + 12.0
+    # Left bottom panel: Prompt Tokens / Task (M) bar chart
+    in_vals = [b[1] for b in in_bars]
+    _, in_max, in_ticks = _svg_nice_bounds([0.0, *in_vals], floor=0.0, min_span=2.0)
+    in_min = 0.0
+    parts.append(
+        f'<rect x="{pad:.1f}" y="{row3_y:.1f}" width="{col_w:.1f}" height="{p3_h:.1f}" rx="10" fill="#141821" stroke="#262b36" stroke-width="1"/>'
+    )
+    parts.append(
+        f'<text x="{pad + 16:.1f}" y="{row3_y + 24:.1f}" font-size="13" font-weight="600" fill="#e6edf3" font-family="ui-sans-serif,system-ui,sans-serif">Prompt Tokens / Task</text>'
+    )
+    parts.append(
+        f'<text x="{pad + col_w - 16:.1f}" y="{row3_y + 24:.1f}" font-size="11" fill="#8b949e" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">avg input (M)</text>'
+    )
+    bp_l, bp_r, bp_t, bp_b = 54.0, 20.0, 46.0, 34.0
+    bpx0, bpy0 = pad + bp_l, row3_y + bp_t
+    bpw, bph = col_w - bp_l - bp_r, p3_h - bp_t - bp_b
+    for tick in in_ticks:
+        ty = bpy0 + bph * (1.0 - (tick - in_min) / (in_max - in_min))
+        parts.append(
+            f'<line x1="{bpx0:.1f}" y1="{ty:.1f}" x2="{bpx0 + bpw:.1f}" y2="{ty:.1f}" stroke="#262b36" stroke-width="1" opacity="0.8"/>'
+        )
+        parts.append(
+            f'<text x="{bpx0 - 8:.1f}" y="{ty + 3.5:.1f}" font-size="10" fill="#8b949e" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">{tick:.0f}M</text>'
+        )
+    slot_w = bpw / max(1, len(in_bars))
+    bar_w = min(30.0, max(10.0, slot_w * 0.58))
+    for idx, (_, val_m, col) in enumerate(in_bars):
+        bx = bpx0 + slot_w * idx + (slot_w - bar_w) / 2.0
+        bh = max(2.0, bph * ((val_m - in_min) / (in_max - in_min)))
+        by = bpy0 + bph - bh
+        cx = bx + bar_w / 2.0
+        parts.append(
+            f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="3" fill="{col}" opacity="0.85"/>'
+        )
+        parts.append(
+            f'<text x="{cx:.1f}" y="{by - 5:.1f}" font-size="9.5" fill="#e6edf3" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">{val_m:.1f}</text>'
+        )
+        parts.append(
+            f'<text x="{cx:.1f}" y="{bpy0 + bph + 16:.1f}" font-size="9" fill="#8b949e" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">{html.escape(x_labels_compact[idx])}</text>'
+        )
+
+    parts.extend(
+        _render_svg_line_panel(
+            x0=pad * 2 + col_w,
+            y0=row3_y,
+            width=col_w,
+            height=p3_h,
+            title="Cache Hit Rate",
+            subtitle="provider-dependent (%)",
+            points=cache_pts,
+            x_labels=x_labels_compact,
+            y_format="{:.0f}%",
+            floor=0.0,
+            ceil=100.0,
+            min_span=15.0,
+        )
+    )
+    parts.append("</svg>")
+    return "\n".join(parts) + "\n"

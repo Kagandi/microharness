@@ -3,6 +3,7 @@ import io
 import json
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -22,8 +23,11 @@ from benchmarks.experiments import (
     collect_subagents_summary,
     derive_run_id,
     format_experiments_markdown,
+    format_experiments_svg,
     load_experiment_runs,
     load_experiment_tasks,
+    merge_experiment_cohort,
+    resolve_export_data,
     select_experiment_runs,
     update_markdown_results_block,
 )
@@ -1147,6 +1151,204 @@ class TestExperimentTracking(unittest.TestCase):
             [r["run_name"] for r in all_rows],
             ["compaction_stress_log_cascade_20261208_121000_ab12cd", "acp_sess_leaked"],
         )
+
+    def test_experiments_svg_export_and_cohort_merging(self):
+        """Invariant: cohorts deduplicate overlapping tasks accurately and --write-svg generates valid self-contained SVG."""
+        global_dir = self.tmp_dir / "global_svg"
+        tracker = CsvExperimentTracker(global_dir)
+
+        batch1 = BenchmarkReport(
+            suite_name="DeepSWE-mini",
+            total_tasks=2,
+            passed_tasks=1,
+            pass_rate=50.0,
+            mean_score=0.75,
+            total_duration_s=100.0,
+            config={
+                "timestamp_utc": "2026-11-26T10:00:00Z",
+                "harness_version": "0.1.22",
+                "model": "tencent/hy4-flash",
+                "preset": "hy4-skilled",
+            },
+            tasks=[
+                TaskReport(
+                    task_id="t1",
+                    passed=True,
+                    score=1.0,
+                    total_steps=30,
+                    duration_s=50.0,
+                    finish_reason="completed",
+                    trace_path="",
+                    workspace_path="",
+                    prompt_tokens=1000000,
+                    cached_tokens=970000,
+                    completion_tokens=40000,
+                    cache_hit_rate_pct=97.0,
+                    total_cost_usd=0.05,
+                ),
+                TaskReport(
+                    task_id="t2",
+                    passed=False,
+                    score=0.5,
+                    total_steps=30,
+                    duration_s=50.0,
+                    finish_reason="completed",
+                    trace_path="",
+                    workspace_path="",
+                    prompt_tokens=1000000,
+                    cached_tokens=970000,
+                    completion_tokens=60000,
+                    cache_hit_rate_pct=97.0,
+                    total_cost_usd=0.05,
+                ),
+            ],
+        )
+        # Batch 2 overlaps t2 (now passes!) and adds t3.
+        batch2 = BenchmarkReport(
+            suite_name="DeepSWE-mini",
+            total_tasks=2,
+            passed_tasks=2,
+            pass_rate=100.0,
+            mean_score=1.0,
+            total_duration_s=120.0,
+            config={
+                "timestamp_utc": "2026-11-27T10:00:00Z",
+                "harness_version": "0.1.22",
+                "model": "tencent/hy4-flash",
+                "preset": "hy4-skilled",
+            },
+            tasks=[
+                TaskReport(
+                    task_id="t2",
+                    passed=True,
+                    score=1.0,
+                    total_steps=20,
+                    duration_s=60.0,
+                    finish_reason="completed",
+                    trace_path="",
+                    workspace_path="",
+                    prompt_tokens=2000000,
+                    cached_tokens=1960000,
+                    completion_tokens=30000,
+                    cache_hit_rate_pct=98.0,
+                    total_cost_usd=0.04,
+                ),
+                TaskReport(
+                    task_id="t3",
+                    passed=False,
+                    score=0.5,
+                    total_steps=40,
+                    duration_s=60.0,
+                    finish_reason="completed",
+                    trace_path="",
+                    workspace_path="",
+                    prompt_tokens=1000000,
+                    cached_tokens=970000,
+                    completion_tokens=50000,
+                    cache_hit_rate_pct=97.0,
+                    total_cost_usd=0.03,
+                ),
+            ],
+        )
+        full_next = BenchmarkReport(
+            suite_name="DeepSWE-mini",
+            total_tasks=3,
+            passed_tasks=3,
+            pass_rate=100.0,
+            mean_score=1.0,
+            total_duration_s=150.0,
+            config={
+                "timestamp_utc": "2026-12-10T10:00:00Z",
+                "harness_version": "0.6.0",
+                "model": "meta/muse-ember-1.1",
+                "preset": "skilled-solo",
+            },
+            tasks=[
+                TaskReport(
+                    task_id=tid,
+                    passed=True,
+                    score=1.0,
+                    total_steps=25,
+                    duration_s=50.0,
+                    finish_reason="completed",
+                    trace_path="",
+                    workspace_path="",
+                    prompt_tokens=1500000,
+                    cached_tokens=1275000,
+                    completion_tokens=20000,
+                    cache_hit_rate_pct=85.0,
+                    total_cost_usd=0.0,
+                )
+                for tid in ("t1", "t2", "t3")
+            ],
+        )
+
+        tracker.record_run(batch1, output_dir=self.tmp_dir / "r" / "hy4-b1")
+        tracker.record_run(batch2, output_dir=self.tmp_dir / "r" / "hy4-b2")
+        tracker.record_run(full_next, output_dir=self.tmp_dir / "r" / "ember-v060")
+
+        # Cohort merge passes min_tasks=3 only after combining batches and deduplicating t2.
+        runs, tasks = resolve_export_data(
+            tracker.runs_csv_path,
+            tracker.tasks_csv_path,
+            suite="DeepSWE-mini",
+            run_names=["hy4-v0.1.22=hy4-b1,hy4-b2", "ember-v060"],
+            min_tasks=3,
+        )
+        self.assertEqual([r["run_name"] for r in runs], ["hy4-v0.1.22", "ember-v060"])
+        self.assertEqual(runs[0]["total_tasks"], "3")
+        self.assertEqual(runs[0]["passed_tasks"], "2")
+        self.assertEqual(runs[0]["pass_rate"], "66.67")
+        self.assertEqual(runs[0]["total_steps"], "90")
+        self.assertEqual(runs[0]["completion_tokens"], "120000")
+        self.assertEqual(runs[0]["total_cost_usd"], "0.120000")
+        cohort_tasks = [t for t in tasks if t["run_id"] == "cohort:hy4-v0.1.22"]
+        self.assertEqual(len(cohort_tasks), 3)
+
+        svg_out = self.tmp_dir / "charts" / "prog.svg"
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            main.main(
+                [
+                    "experiments",
+                    "export",
+                    "--global-dir",
+                    str(global_dir),
+                    "--suite",
+                    "DeepSWE-mini",
+                    "--min-tasks",
+                    "3",
+                    "--run",
+                    "hy4-b1+hy4-b2",
+                    "--run",
+                    "ember-v060",
+                    "--write-svg",
+                    str(svg_out),
+                    "--svg-title",
+                    "DeepSWE <Prog & Bench>",
+                ]
+            )
+        svg_text = svg_out.read_text(encoding="utf-8")
+        root = ET.fromstring(svg_text)
+        self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
+        self.assertIn("DeepSWE &lt;Prog &amp; Bench&gt;", svg_text)
+        self.assertIn("66.7% (2/3)", svg_text)
+        self.assertIn("100.0% (3/3)", svg_text)
+        self.assertNotIn("var(--", svg_text)
+
+        # Negative cases: empty SVG, empty cohort args, missing cohort component.
+        empty_svg = format_experiments_svg([])
+        self.assertEqual(ET.fromstring(empty_svg).tag, "{http://www.w3.org/2000/svg}svg")
+        with self.assertRaises(ValueError):
+            merge_experiment_cohort([], [], label="empty")
+        for bad_spec in ("=hy4-b1", "hy4-b1+does-not-exist", "lbl=hy4-b1,missing"):
+            with self.subTest(bad_spec=bad_spec):
+                with self.assertRaises(ValueError):
+                    resolve_export_data(
+                        tracker.runs_csv_path,
+                        tracker.tasks_csv_path,
+                        run_names=[bad_spec],
+                    )
 
 
 if __name__ == "__main__":

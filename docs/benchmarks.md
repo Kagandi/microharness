@@ -106,6 +106,8 @@ uv run microharness experiments export --suite DeepSWE-mini --min-tasks 15
 
 Recorded runs from `~/.microharness/experiments.csv` under Docker sandboxing (`--max-steps 500`). On `arm64` hosts, `narwhals-rolling-window-suite` is skipped automatically (`15/16` tasks). The preset definitions used in these evaluations live under [`examples/presets/`](https://github.com/Kagandi/microharness/tree/main/examples/presets) (see [Agent Config Presets](presets.md#reference-benchmark-presets-examplespresets)).
 
+![DeepSWE-mini Progression by Harness Version and Model](assets/deepswe_progression.svg)
+
 <!-- BENCHMARK_RESULTS:START -->
 | Run | Version | Model | Preset | Pass Rate | Mean Score | Steps | Duration | Cache Hit | Cost |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -154,7 +156,7 @@ Published `DeepSWE-mini` runs prioritize affordable fast models over flagship pr
 
 ### Updating Published Results
 
-After completing a new benchmark sweep, regenerate the summary and per-task tables directly from your local experiment CSVs (without exposing local trace or workspace paths) by running:
+After completing a new benchmark sweep, regenerate the summary/per-task tables and the progression SVG directly from your local experiment CSVs (without exposing local trace or workspace paths). Batched subset runs can also be combined into deduplicated cohorts with `LABEL=RUN1,RUN2,...`:
 
 ```bash
 uv run microharness experiments export \
@@ -165,6 +167,19 @@ uv run microharness experiments export \
   --run muse-ember-1.1-deepswe-mini \
   --run muse-ember-1.1-skilled-solo-deepswe-mini \
   --write docs/benchmarks.md
+
+uv run microharness experiments export \
+  --suite DeepSWE-mini \
+  --min-tasks 15 \
+  --run deepseek-flash-suite \
+  --run "hy4-v0.1.20=batch1-v0.1.20-hy4-deepseek,batch2-v0.1.20-hy4-deepseek,batch3-v0.1.20-hy4-deepseek" \
+  --run "deepseek-v4.1-v0.1.20=exp-deepseek-main-hy4-rev,exp-deepseek-main-hy4-rev-rest" \
+  --run "hy4-skilled-v0.1.22=exp-hy4-skilled-failed-sweep,exp-hy4-skilled-rest,exp-hy4-skilled-deepswe-val" \
+  --run exp-hy4-solo-v0123 \
+  --run exp-hy4-skilled-v0123 \
+  --run muse-ember-1.1-deepswe-mini \
+  --run muse-ember-1.1-skilled-solo-deepswe-mini \
+  --write-svg docs/assets/deepswe_progression.svg
 ```
 
-Pass additional `--run <run_name>` flags (or `--min-tasks 15 --limit 5` to auto-select the newest full-suite sweeps) and commit the updated [docs/benchmarks.md](benchmarks.md).
+Pass additional `--run <run_name>` flags (or `--min-tasks 15 --limit 5` to auto-select the newest full-suite sweeps) and commit the updated [docs/benchmarks.md](benchmarks.md) and [docs/assets/deepswe_progression.svg](assets/deepswe_progression.svg).
