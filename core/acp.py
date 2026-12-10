@@ -43,7 +43,12 @@ from core.protocols import (
     ReasoningAwareModel,
     StreamingModel,
 )
-from core.session import find_recent_sessions, load_session
+from core.session import (
+    TurnContinuationState,
+    extract_finish_tool_output,
+    find_recent_sessions,
+    load_session,
+)
 from core.skills import resolve_skill_command
 from core.subagents import SubagentTool, resolve_subagent_command
 from core.tracer import Tracer, _format_action_summary
@@ -1232,6 +1237,7 @@ class AcpSession:
         step_index: int = 1,
         max_steps_per_turn: int = DEFAULT_ACP_MAX_STEPS_PER_TURN,
         cancel_join_timeout: float = DEFAULT_ACP_CANCEL_JOIN_TIMEOUT,
+        require_finish_tool: bool = False,
     ):
         self.session_id = session_id
         self.cwd = cwd
@@ -1245,6 +1251,7 @@ class AcpSession:
         self.step_index = step_index
         self.max_steps_per_turn = max_steps_per_turn
         self.cancel_join_timeout = cancel_join_timeout
+        self.require_finish_tool = bool(require_finish_tool)
 
         self.lock = threading.RLock()
         self.cancel_event = threading.Event()
@@ -1847,6 +1854,15 @@ class AcpSession:
                         "content": {"type": "text", "text": content},
                     }
                 )
+            else:
+                finish_output = extract_finish_tool_output(step_trace)
+                if finish_output:
+                    self.emit_update(
+                        {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": finish_output},
+                        }
+                    )
 
     @staticmethod
     def _build_prompt_response(
@@ -2055,6 +2071,7 @@ class AcpSession:
         turn_start = self.step_index
         stop_reason = "end_turn"
         turn_usage = TokenUsage()
+        continuation = TurnContinuationState(require_finish_tool=self.require_finish_tool)
         tools_reg = getattr(self.loop, "tools", None)
         subagent_tool = tools_reg.get("subagent") if tools_reg is not None else None
         raw_sub_start = (
@@ -2102,6 +2119,7 @@ class AcpSession:
 
                 self._flush_unclosed_step_tools()
                 self.tracer.record_step(step_trace)
+                completed_step = self.step_index
                 self.step_index += 1
                 self._emit_non_streamed_step_text(step_trace)
                 turn_usage = turn_usage + normalize_usage(getattr(step_trace, "usage", None))
@@ -2144,9 +2162,45 @@ class AcpSession:
                     stop_reason = "cancelled"
                     break
 
-                if is_finished:
+                decision = continuation.evaluate(
+                    is_finished=is_finished,
+                    step_trace=step_trace,
+                    completed_step=completed_step,
+                    has_remaining_steps=(self.step_index - turn_start) < self.max_steps_per_turn,
+                )
+                if decision.action == "finished":
                     stop_reason = "end_turn"
                     break
+                if decision.action == "max_steps":
+                    stop_reason = "max_turn_requests"
+                    break
+                if decision.action == "stop_empty":
+                    self.emit_update(
+                        {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": f"⚠️ {decision.message}\n"},
+                        }
+                    )
+                    stop_reason = "end_turn"
+                    break
+                if decision.action == "stop_runaway":
+                    self.emit_update(
+                        {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": decision.message},
+                        }
+                    )
+                    stop_reason = "end_turn"
+                    break
+                if decision.action in ("nudge_empty", "nudge_runaway"):
+                    prefix = "⚠️" if decision.action == "nudge_runaway" else "↪️"
+                    self.emit_update(
+                        {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": f"{prefix} {decision.message}\n"},
+                        }
+                    )
+                    self.memory.add_user(decision.nudge_prompt)
             else:
                 stop_reason = "max_turn_requests"
         except (NonRetryableModelError, RateLimitError, TimeoutError, Exception) as exc:
@@ -2711,11 +2765,13 @@ class AcpServer:
         task_id: str,
     ) -> AcpSession:
         harness = self._build_harness(cwd, mcp_servers)
+        require_finish = bool(getattr(harness, "require_finish_tool", False))
         env, _, memory, tracer, loop, run_dir = harness._setup_run(
             task_id=task_id,
             system_prompt=harness._default_system_prompt(),
             initial_instruction="",
             initial_files={},
+            require_finish_tool=require_finish,
         )
         tracer.verbose = False
         tracer.compact = True
@@ -2735,6 +2791,7 @@ class AcpServer:
             transport=self.transport,
             max_steps_per_turn=self._max_steps_per_turn,
             cancel_join_timeout=self._cancel_join_timeout,
+            require_finish_tool=require_finish,
         )
         session.cancel_event = cancel_event
 

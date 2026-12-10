@@ -2876,6 +2876,98 @@ class TestCliContext(unittest.TestCase):
         self.assertEqual(len(captured_tasks), 1)
         self.assertFalse(captured_tasks[0].require_finish_tool)
 
+    def test_acp_and_tui_entrypoints_enable_require_finish_tool_for_real_models(self):
+        """Invariant: _run_acp_cli and interactive main() set require_finish_tool=True for non-MockModel."""
+        import argparse
+        import io
+
+        from main import _run_acp_cli
+        from main import main as cli_main
+
+        class RealLikeModel:
+            provider = "vercel"
+            model = "meta/muse-ember-1.1"
+            context_window = 262144
+
+            def generate(self, messages, tools):
+                return "done", [ToolCall(id="f1", name="finish", arguments={"summary": "ok"})]
+
+        ws = Path(tempfile.mkdtemp())
+        ctx = self._context(
+            model=RealLikeModel(),
+            target_dir=ws,
+            args=argparse.Namespace(
+                sandbox=False,
+                max_steps=None,
+                instruction=None,
+                resume=None,
+                images=None,
+                list_presets=False,
+                list_models=False,
+                benchmark=None,
+                demo=None,
+                batch=False,
+            ),
+        )
+
+        captured_harnesses: list[Harness] = []
+
+        class FakeServer:
+            def __init__(self, **kwargs):
+                captured_harnesses.append(kwargs["harness_factory"](ws, {}))
+
+            def serve_forever(self):
+                return None
+
+        with (
+            patch("main._resolve_cli_context", return_value=ctx),
+            patch("core.acp.AcpServer", FakeServer),
+        ):
+            _run_acp_cli(
+                ctx.args,
+                stdin=io.StringIO(""),
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+
+        self.assertEqual(len(captured_harnesses), 1)
+        self.assertTrue(captured_harnesses[0].require_finish_tool)
+
+        captured_harnesses.clear()
+        mock_ctx = self._context(
+            model=MockModel([("ok", [])]),
+            target_dir=ws,
+            args=ctx.args,
+        )
+        with (
+            patch("main._resolve_cli_context", return_value=mock_ctx),
+            patch("core.acp.AcpServer", FakeServer),
+        ):
+            _run_acp_cli(
+                mock_ctx.args,
+                stdin=io.StringIO(""),
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+        self.assertEqual(len(captured_harnesses), 1)
+        self.assertFalse(captured_harnesses[0].require_finish_tool)
+
+        tui_harnesses: list[Harness] = []
+
+        def _capture_tui(self_harness, **kwargs):
+            tui_harnesses.append(self_harness)
+
+        with (
+            patch("sys.argv", ["microharness"]),
+            patch("sys.stdin.isatty", return_value=True),
+            patch("main._resolve_cli_context", return_value=ctx),
+            patch.object(Harness, "run_tui", _capture_tui),
+        ):
+            cli_main()
+
+        self.assertEqual(len(tui_harnesses), 1)
+        self.assertTrue(tui_harnesses[0].require_finish_tool)
+
 
 class TestFinishToolAndContinuation(unittest.TestCase):
     def setUp(self):
@@ -4305,6 +4397,26 @@ class TestSandboxedProjectDiscovery(unittest.TestCase):
         self.assertTrue(res_nocost.passed)
         self.assertEqual(res_nocost.finish_reason, "completed")
         self.assertIsNone(res_nocost.total_cost_usd)
+
+    def test_setup_run_directory_uses_utc_timestamp(self):
+        """Invariant: run_dir folder timestamps use UTC so they match started_at and trace timestamps."""
+        from datetime import datetime, timezone
+
+        fake_utc_now = datetime(2026, 12, 10, 18, 10, 55, tzinfo=timezone.utc)
+        harness = Harness(model=MockModel([("ok", [])]), runs_dir=self.runs_dir, verbose=False)
+        with patch("core.harness.datetime") as mock_dt:
+            mock_dt.now.return_value = fake_utc_now
+            env, _, _, tracer, _, run_dir = harness._setup_run(
+                task_id="utc_check",
+                system_prompt="sys",
+                initial_instruction="hi",
+                initial_files={},
+            )
+            env.teardown()
+
+        mock_dt.now.assert_called_once_with(timezone.utc)
+        self.assertRegex(run_dir.name, r"^utc_check_20261210_181055_[0-9a-f]{6}$")
+        self.assertTrue(tracer.started_at.endswith("Z"))
 
 
 if __name__ == "__main__":

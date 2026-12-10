@@ -4047,6 +4047,157 @@ for line in sys.stdin:
         with self.assertRaises(ModelCancelledError):
             acp_env.execute_bash("echo never")
 
+    def test_acp_require_finish_tool_nudges_narration_and_enforces_finish_gate(self):
+        """Invariant: ACP with require_finish_tool=True nudges progress text and honors finish_verification_gate."""
+        model = MockModel(
+            [
+                # Step 1: narrates plan with no tool call -> must be nudged, not end_turn
+                ("Pinning the verifier base to bookworm.", []),
+                # Step 2: edits file
+                (
+                    "",
+                    [
+                        ToolCall(
+                            id="e1",
+                            name="write_file",
+                            arguments={
+                                "path": "Dockerfile",
+                                "content": "FROM python:3.11-bookworm\n",
+                            },
+                        )
+                    ],
+                ),
+                # Step 3: tries to finish before verification -> blocked by finish_verification_gate
+                (
+                    "",
+                    [
+                        ToolCall(
+                            id="f_blocked",
+                            name="finish",
+                            arguments={"summary": "Premature finish."},
+                        )
+                    ],
+                ),
+                # Step 4: runs verification check
+                ("", [ToolCall(id="b1", name="bash", arguments={"command": "echo verified"})]),
+                # Step 5: calls finish with empty content -> summary surfaced as agent_message_chunk
+                (
+                    "",
+                    [
+                        ToolCall(
+                            id="f_ok",
+                            name="finish",
+                            arguments={"summary": "Pinned Dockerfile and verified."},
+                        )
+                    ],
+                ),
+            ]
+        )
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(
+                lambda: model,
+                require_finish_tool=True,
+                finish_verification_gate=True,
+            ),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+            client.recv()
+            client.recv()
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "Update Dockerfile"}],
+                    },
+                }
+            )
+            resp, updates = client.recv_until_id(3)
+            self.assertEqual(resp["result"]["stopReason"], "end_turn")
+
+            thoughts = "".join(
+                n["params"]["update"]["content"]["text"]
+                for n in updates
+                if n["params"]["update"].get("sessionUpdate") == "agent_thought_chunk"
+            )
+            self.assertIn("prompting model to continue or call finish (1/3)", thoughts)
+
+            msgs = "".join(
+                n["params"]["update"]["content"]["text"]
+                for n in updates
+                if n["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+            )
+            self.assertIn("Pinning the verifier base to bookworm.", msgs)
+            self.assertIn("Pinned Dockerfile and verified.", msgs)
+            self.assertEqual(
+                (self.ws / "Dockerfile").read_text(encoding="utf-8"), "FROM python:3.11-bookworm\n"
+            )
+            self.assertEqual(model.step_idx, 5)
+        finally:
+            client.close()
+
+    def test_acp_require_finish_tool_hits_max_turn_requests_without_orphan_nudge(self):
+        """Invariant: hitting max_steps_per_turn during ACP nudging returns max_turn_requests cleanly."""
+        model = MockModel(
+            [
+                ("Still thinking...", []),
+                ("Still thinking again...", []),
+            ]
+        )
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: model, require_finish_tool=True),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+            max_steps_per_turn=2,
+        )
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+            client.recv()
+            client.recv()
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Do work"}]},
+                }
+            )
+            resp, _ = client.recv_until_id(3)
+            self.assertEqual(resp["result"], {"stopReason": "max_turn_requests"})
+            session = client.server._sessions[sid]
+            user_msgs = [m.content for m in session.memory.messages if m.role == "user"]
+            # Initial prompt + 1 nudge after step 1; step 2 hit max_steps_per_turn without orphan nudge
+            self.assertEqual(len(user_msgs), 2)
+        finally:
+            client.close()
+
 
 if __name__ == "__main__":
     unittest.main()
