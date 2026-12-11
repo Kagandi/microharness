@@ -115,7 +115,8 @@ class TestBuildSystemPrompt(unittest.TestCase):
         self.assertIn("Keep changes clean", DEFAULT_SYSTEM_PROMPT)
         self.assertIn("remove any temporary files", DEFAULT_SYSTEM_PROMPT)
         self.assertIn("Run tests to verify", DEFAULT_SYSTEM_PROMPT)
-        self.assertIn("emit your next tool call in the same response", DEFAULT_SYSTEM_PROMPT)
+        self.assertIn("call your next tool directly", DEFAULT_SYSTEM_PROMPT)
+        self.assertNotIn("brief progress note", DEFAULT_SYSTEM_PROMPT)
 
     def test_require_finish_tool_replaces_default_stop_instruction(self):
         """Invariant: require_finish_tool swaps 'without calling any more tools' for finish guidance."""

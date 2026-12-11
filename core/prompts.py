@@ -30,7 +30,7 @@ Guidelines:
 - Edit the necessary files to implement the fix.
 - Keep changes clean and remove any temporary files before finishing.
 - Run tests to verify your fix completely passes.
-- When continuing work, emit your next tool call in the same response as any brief progress note — never send a standalone status message like 'Checking X:' without calling a tool.
+- When continuing work, call your next tool directly — never send a standalone status message like 'Checking X:' without calling a tool.
 - Once the task is fully satisfied and verified, provide a final response summarizing your solution without calling any more tools.
 """
 

@@ -78,8 +78,13 @@ DEFAULT_INCOMPLETE_NUDGE = (
 )
 DEFAULT_RUNAWAY_NUDGE = (
     "[Harness guard] Your previous response was aborted due to repetitive or runaway text "
-    "without a tool call. Do not narrate or repeat plans—emit your next tool call (or "
+    "without a tool call. Do not write commentary or repeat plans—emit your next tool call (or "
     "`finish` if the task is complete and verified) immediately."
+)
+DEFAULT_INTERACTIVE_RUNAWAY_NUDGE = (
+    "[Harness guard] Your previous response was aborted due to repetitive or runaway text "
+    "without a tool call. Do not write commentary or repeat plans—emit your next tool call "
+    "directly, or provide a concise final answer if the task is complete."
 )
 
 
@@ -140,6 +145,7 @@ class TurnContinuationState:
         max_runaway_aborts: int = DEFAULT_MAX_RUNAWAY_ABORTS,
         finish_nudge: str = DEFAULT_FINISH_NUDGE,
         incomplete_nudge: str = DEFAULT_INCOMPLETE_NUDGE,
+        runaway_nudge: str | None = None,
     ):
         self.require_finish_tool = bool(require_finish_tool)
         self.guard_incomplete_turns = bool(guard_incomplete_turns)
@@ -153,6 +159,15 @@ class TurnContinuationState:
         self.max_runaway_aborts = max_runaway_aborts
         self.finish_nudge = finish_nudge
         self.incomplete_nudge = incomplete_nudge
+        self.runaway_nudge = (
+            runaway_nudge
+            if runaway_nudge is not None
+            else (
+                DEFAULT_RUNAWAY_NUDGE
+                if self.require_finish_tool
+                else DEFAULT_INTERACTIVE_RUNAWAY_NUDGE
+            )
+        )
         self.consecutive_empty_nudges = 0
         self.total_empty_nudges = 0
         self.runaway_aborts = 0
@@ -200,7 +215,7 @@ class TurnContinuationState:
                     f"Step {completed_step} aborted ({runaway_abort}); nudging model to "
                     f"emit a tool call ({self.runaway_aborts}/{self.max_runaway_aborts})..."
                 ),
-                nudge_prompt=DEFAULT_RUNAWAY_NUDGE,
+                nudge_prompt=self.runaway_nudge,
             )
 
         incomplete_kind: str | None = None

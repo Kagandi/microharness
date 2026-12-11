@@ -1099,6 +1099,32 @@ class TestGuardIncompleteTurns(unittest.TestCase):
 
         state = TurnContinuationState(require_finish_tool=False, guard_incomplete_turns=True)
 
+        # Runaway abort in interactive guard mode omits `finish` tool guidance
+        from core.session import DEFAULT_INTERACTIVE_RUNAWAY_NUDGE, DEFAULT_RUNAWAY_NUDGE
+
+        runaway_trace = _Trace("aborted loop")
+        runaway_trace.model_response["runaway_abort"] = "repetitive text generation"
+        d_runaway = state.evaluate(
+            is_finished=True,
+            step_trace=runaway_trace,
+            completed_step=1,
+            has_remaining_steps=True,
+        )
+        self.assertEqual(d_runaway.action, "nudge_runaway")
+        self.assertEqual(d_runaway.nudge_prompt, DEFAULT_INTERACTIVE_RUNAWAY_NUDGE)
+        self.assertNotIn("`finish`", d_runaway.nudge_prompt)
+
+        req_state = TurnContinuationState(require_finish_tool=True)
+        d_req_runaway = req_state.evaluate(
+            is_finished=True,
+            step_trace=runaway_trace,
+            completed_step=1,
+            has_remaining_steps=True,
+        )
+        self.assertEqual(d_req_runaway.action, "nudge_runaway")
+        self.assertEqual(d_req_runaway.nudge_prompt, DEFAULT_RUNAWAY_NUDGE)
+        self.assertIn("`finish`", d_req_runaway.nudge_prompt)
+
         # Normal complete prose, questions, and waiting status finish cleanly
         for text in (
             "All tests pass.",
