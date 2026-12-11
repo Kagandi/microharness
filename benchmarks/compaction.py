@@ -51,12 +51,13 @@ class CompactionAwareEvaluator(Evaluator):
             i for i, s in enumerate(steps) if getattr(s, "compaction_applied", False)
         ]
         compactions = len(compaction_indices)
-        last_compaction_idx = compaction_indices[-1] if compaction_indices else -1
-        # Steps strictly following the last compaction turn prove follow-up work
-        # and post-compaction KV-prefix cache reuse.
-        post_steps = (len(steps) - 1 - last_compaction_idx) if last_compaction_idx >= 0 else 0
+        first_compaction_idx = compaction_indices[0] if compaction_indices else -1
+        # Steps strictly following the first compaction turn prove follow-up work
+        # after compaction (without discarding prior work if a later compaction
+        # triggers right before finish) and capture post-compaction cache reuse.
+        post_steps = (len(steps) - 1 - first_compaction_idx) if first_compaction_idx >= 0 else 0
 
-        post_slice = steps[last_compaction_idx + 1 :] if last_compaction_idx >= 0 else []
+        post_slice = steps[first_compaction_idx + 1 :] if first_compaction_idx >= 0 else []
         post_usage = summarize_run_usage(getattr(s, "usage", {}) for s in post_slice)
         total_usage = summarize_run_usage(getattr(s, "usage", {}) for s in steps)
         diag = (
