@@ -69,12 +69,17 @@ class HarborEvaluator:
                 check=False,
             )
 
-        # 2. Collect patch against base_commit so both staged & unstaged changes are preserved
+        # 2. Snapshot workspace, clear stale verifier artifacts, and collect patch against base_commit
         collect_core = self.collect_cmd or (
             f"git diff --binary {self.base_commit} HEAD > /logs/artifacts/model.patch"
         )
         collect_script = (
-            "mkdir -p /logs/artifacts /logs/verifier && cd /app && "
+            "rm -rf /logs/artifacts/* /logs/verifier/* /tmp/_mh_ws_backup && "
+            "mkdir -p /logs/artifacts /logs/verifier && "
+            "if [ -d /workspace ]; then "
+            "mkdir -p /tmp/_mh_ws_backup && cp -a /workspace/. /tmp/_mh_ws_backup/; "
+            "fi && "
+            "cd /app && "
             "git config --global --add safe.directory /app >/dev/null 2>&1 || true && "
             "git add -A >/dev/null 2>&1 || true && "
             "git -c user.name='Verifier' -c user.email='verifier@eval' commit -m 'eval_staging' >/dev/null 2>&1 || true && "
@@ -87,8 +92,16 @@ class HarborEvaluator:
         # 3. Execute verifier script /tests/test.sh inside container
         exit_code, test_output = env.execute_bash("bash /tests/test.sh", timeout=self.timeout)
 
-        # 4. Read reward artifact /logs/verifier/reward.json
-        _, reward_raw = env.execute_bash("cat /logs/verifier/reward.json", timeout=10.0)
+        # 4. Read reward artifact and restore pre-eval workspace so Attempt 2 starts clean
+        reward_script = (
+            "cat /logs/verifier/reward.json 2>/dev/null || true; "
+            "if [ -d /tmp/_mh_ws_backup ]; then "
+            "{ find /workspace -mindepth 1 -maxdepth 1 -exec rm -rf {} + && "
+            "cp -a /tmp/_mh_ws_backup/. /workspace/ && "
+            "rm -rf /tmp/_mh_ws_backup; } >/dev/null 2>&1 || true; "
+            "fi"
+        )
+        _, reward_raw = env.execute_bash(reward_script, timeout=60.0)
 
         reward_data: dict[str, Any] = {}
         if reward_raw.strip():

@@ -282,6 +282,133 @@ class TestHarborBenchmark(unittest.TestCase):
                     ["bandit-structured-nosec-directives", "textual-kitty-key-phases"],
                 )
 
+    def test_harbor_evaluator_clears_verifier_state_and_restores_workspace(self):
+        """Invariant: HarborEvaluator clears prior /logs/verifier artifacts and restores /workspace so multi-attempt evaluation neither re-reads stale rewards nor leaks test.patch."""
+        import json
+
+        commands: list[str] = []
+
+        class RecordingContainerEnv:
+            container_name = "recording_container"
+            is_running = True
+
+            def execute_bash(self, command: str, timeout: float = 30.0) -> tuple[int, str]:
+                commands.append(command)
+                if "bash /tests/test.sh" in command:
+                    return 1, "test_foo FAILED"
+                if "/logs/verifier/reward.json" in command:
+                    return 0, json.dumps(
+                        {"reward": 0, "partial": 0.5, "f2p_passed": 1, "f2p_total": 2}
+                    )
+                return 0, "ok"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            evaluator = HarborEvaluator(task_dir=Path(tmpdir), base_commit="abc123")
+            res = evaluator.evaluate(RecordingContainerEnv(), steps=[])
+
+        self.assertFalse(res.passed)
+        self.assertEqual(res.score, 0.5)
+        self.assertEqual(len(commands), 3)
+        collect_cmd, test_cmd, reward_cmd = commands
+        self.assertIn("rm -rf /logs/artifacts/* /logs/verifier/* /tmp/_mh_ws_backup", collect_cmd)
+        self.assertIn("cp -a /workspace/. /tmp/_mh_ws_backup/", collect_cmd)
+        self.assertEqual(test_cmd, "bash /tests/test.sh")
+        self.assertIn("cat /logs/verifier/reward.json", reward_cmd)
+        self.assertIn("cp -a /tmp/_mh_ws_backup/. /workspace/", reward_cmd)
+        self.assertIn("rm -rf /tmp/_mh_ws_backup", reward_cmd)
+
+    def test_harbor_evaluator_multi_attempt_isolation_with_real_git_repo(self):
+        """Invariant: Running evaluate() twice against a simulated Harbor layout refreshes reward.json and preserves Attempt 1 edits without leaking test.patch into Attempt 2."""
+        import shutil
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            app = root / "app"
+            ws = root / "workspace"
+            logs_art = root / "logs" / "artifacts"
+            logs_ver = root / "logs" / "verifier"
+            backup = root / "tmp_backup"
+            ws.mkdir(parents=True)
+            logs_art.mkdir(parents=True)
+            logs_ver.mkdir(parents=True)
+            app.symlink_to(ws)
+
+            # Initialize base repo
+            subprocess.run(["git", "init"], cwd=ws, check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=ws, check=True)
+            subprocess.run(["git", "config", "user.name", "Dev"], cwd=ws, check=True)
+            (ws / "solution.py").write_text("VALUE = 0\n", encoding="utf-8")
+            subprocess.run(["git", "add", "solution.py"], cwd=ws, check=True)
+            subprocess.run(
+                ["git", "commit", "-m", "base"], cwd=ws, check=True, stdout=subprocess.DEVNULL
+            )
+            base_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=ws, text=True
+            ).strip()
+
+            # Attempt 1 leaves partial solution (VALUE = 1)
+            (ws / "solution.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+            test_script = root / "test.sh"
+            test_script.write_text(
+                "#!/bin/bash\n"
+                "set -e\n"
+                f"cd {app}\n"
+                # Mimic Harbor test.sh skipping if reward.json already exists!
+                f"[ -f {logs_ver}/reward.json ] && exit 0\n"
+                f"git apply {logs_art}/model.patch\n"
+                # Simulate hidden test.patch written into /app
+                f"echo 'SECRET_TEST = True' > {app}/hidden_test.py\n"
+                "val=$(python3 -c 'import solution; print(solution.VALUE)')\n"
+                'if [ "$val" = "2" ]; then\n'
+                f'  echo \'{{"reward": 1, "partial": 1.0, "f2p_passed": 1, "f2p_total": 1}}\' > {logs_ver}/reward.json\n'
+                "else\n"
+                f'  echo \'{{"reward": 0, "partial": 0.5, "f2p_passed": 0, "f2p_total": 1}}\' > {logs_ver}/reward.json\n'
+                "fi\n",
+                encoding="utf-8",
+            )
+
+            class LocalSimulatedContainerEnv:
+                container_name = "sim_container"
+                is_running = True
+
+                def execute_bash(self, command: str, timeout: float = 30.0) -> tuple[int, str]:
+                    rewritten = (
+                        command.replace("/logs/artifacts", str(logs_art))
+                        .replace("/logs/verifier", str(logs_ver))
+                        .replace("/tmp/_mh_ws_backup", str(backup))
+                        .replace("/workspace", str(ws))
+                        .replace("/app", str(app))
+                        .replace("/tests/test.sh", str(test_script))
+                    )
+                    res = subprocess.run(
+                        ["bash", "-c", rewritten],
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                    )
+                    return res.returncode, res.stdout + res.stderr
+
+            evaluator = HarborEvaluator(task_dir=root, base_commit=base_sha)
+            sim_env = LocalSimulatedContainerEnv()
+
+            # Attempt 1 -> fails with 0.5, must restore Attempt 1 edit and NOT leak hidden_test.py
+            res1 = evaluator.evaluate(sim_env, steps=[])
+            self.assertFalse(res1.passed)
+            self.assertEqual(res1.score, 0.5)
+            self.assertEqual((ws / "solution.py").read_text(encoding="utf-8"), "VALUE = 1\n")
+            self.assertFalse((ws / "hidden_test.py").exists())
+            self.assertFalse(backup.exists())
+
+            # Attempt 2 updates solution to VALUE = 2 -> must re-run tests fresh and PASS!
+            (ws / "solution.py").write_text("VALUE = 2\n", encoding="utf-8")
+            res2 = evaluator.evaluate(sim_env, steps=[])
+            self.assertTrue(res2.passed)
+            self.assertEqual(res2.score, 1.0)
+            self.assertFalse((ws / "hidden_test.py").exists())
+            shutil.rmtree(backup, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
