@@ -4,7 +4,7 @@ import json
 import os
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -401,13 +401,17 @@ def _atomic_write_text(target: Path, content: str) -> None:
     os.replace(tmp_path, target)
 
 
+def _report_file_path(output_dir: Path | str, suite_name: str) -> Path:
+    slug = suite_name.lower().replace("-", "_")
+    return Path(output_dir) / f"{slug}_report.json"
+
+
 def _save_report_json(report: BenchmarkReport, output_dir: Path | str, suite_name: str) -> Path:
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    slug = suite_name.lower().replace("-", "_")
-    report_file = out_path / f"{slug}_report.json"
+    report_file = _report_file_path(out_path, suite_name)
     _atomic_write_text(report_file, json.dumps(report.to_dict(), indent=2))
-    md_file = out_path / f"{slug}_report.md"
+    md_file = report_file.with_suffix(".md")
     _atomic_write_text(md_file, report.to_markdown())
     return report_file
 
@@ -522,6 +526,449 @@ def _execute_trial(
         )
 
 
+_RETRIABLE_FINISH_REASONS: frozenset[str] = frozenset(
+    {"error", "environment_error", "rate_limited"}
+)
+
+
+@dataclass(frozen=True)
+class TrialSpec:
+    """Indexed trial unit scheduled for benchmark execution."""
+
+    slot: int
+    task: Task
+    evaluator: Evaluator
+    attempt: int = 1
+
+
+def _expand_trials(
+    tasks: Sequence[tuple[Task, Evaluator]],
+    repeat: int = 1,
+) -> list[TrialSpec]:
+    """Expands `(Task, Evaluator)` pairs across `repeat` attempts in deterministic order."""
+    repeat = _validate_positive_int(repeat, "repeat")
+    trials: list[TrialSpec] = []
+    for task, evaluator in tasks:
+        for attempt in range(1, repeat + 1):
+            trials.append(
+                TrialSpec(
+                    slot=len(trials),
+                    task=task,
+                    evaluator=evaluator,
+                    attempt=attempt,
+                )
+            )
+    return trials
+
+
+def _is_retriable_error_trial(raw: Mapping[str, Any]) -> bool:
+    """Returns True when a persisted trial failed due to an error/rate-limit and should be retried.
+
+    Retains trials that passed or completed normal evaluation without an infrastructure error,
+    while flagging API/environment/rate-limit errors and zero-step non-passing aborts for rerun.
+    """
+    if bool(raw.get("passed", False)):
+        return False
+    finish_reason = str(raw.get("finish_reason", "completed"))
+    total_steps = int(raw.get("total_steps", 0) or 0)
+    return finish_reason in _RETRIABLE_FINISH_REASONS or total_steps == 0
+
+
+def _task_report_from_dict(raw: Mapping[str, Any]) -> TaskReport:
+    """Deserializes a persisted task report mapping into a `TaskReport`."""
+    task_id = str(raw.get("task_id", "")).strip()
+    if not task_id:
+        raise ValueError("Task report entry is missing a non-empty 'task_id'.")
+    is_passed = bool(raw.get("passed", False))
+    raw_score = raw.get("score")
+    score = float(raw_score) if raw_score is not None else (1.0 if is_passed else 0.0)
+    return TaskReport(
+        task_id=task_id,
+        passed=is_passed,
+        score=score,
+        total_steps=int(raw.get("total_steps", 0) or 0),
+        duration_s=float(raw.get("duration_s", 0.0)),
+        finish_reason=str(raw.get("finish_reason", "completed")),
+        trace_path=str(raw.get("trace_path", "")),
+        workspace_path=str(raw.get("workspace_path", "")),
+        patch_path=raw.get("patch_path"),
+        feedback=str(raw.get("feedback", "")),
+        prompt_tokens=int(raw.get("prompt_tokens", 0) or 0),
+        completion_tokens=int(raw.get("completion_tokens", 0) or 0),
+        cached_tokens=int(raw.get("cached_tokens", 0) or 0),
+        cache_hit_rate_pct=float(raw.get("cache_hit_rate_pct", 0.0)),
+        rate_limit_wait_s=float(raw.get("rate_limit_wait_s", 0.0)),
+        total_cost_usd=extract_reported_cost(raw),
+        attempt=int(raw.get("attempt", 1) or 1),
+        subagent_steps=int(raw.get("subagent_steps", 0) or 0),
+        subagent_prompt_tokens=int(raw.get("subagent_prompt_tokens", 0) or 0),
+        subagent_completion_tokens=int(raw.get("subagent_completion_tokens", 0) or 0),
+        subagent_cached_tokens=int(raw.get("subagent_cached_tokens", 0) or 0),
+        parent_cost_usd=coerce_reported_cost(raw.get("parent_cost_usd")),
+        subagent_cost_usd=coerce_reported_cost(raw.get("subagent_cost_usd")),
+        escalated=bool(raw.get("escalated", False)),
+        escalation_reason=raw.get("escalation_reason"),
+        escalated_from=raw.get("escalated_from"),
+        escalated_to=raw.get("escalated_to"),
+    )
+
+
+def _load_retained_trials(
+    report_file: Path,
+    suite_name: str,
+    repeat: int,
+    effective_config: dict[str, Any],
+    *,
+    verbose: bool,
+) -> tuple[dict[tuple[str, int], TaskReport], dict[str, Any]]:
+    """Loads retained non-error trials and merged config from a prior benchmark report."""
+    merged_config = dict(effective_config)
+    if not report_file.is_file():
+        return {}, merged_config
+
+    retained: dict[tuple[str, int], TaskReport] = {}
+    try:
+        prev_data = json.loads(report_file.read_text(encoding="utf-8"))
+        if not isinstance(prev_data, Mapping):
+            raise ValueError("Previous report JSON root must be an object.")
+
+        prev_cfg = prev_data.get("config", {})
+        if isinstance(prev_cfg, Mapping):
+            merged_config = {**prev_cfg, **merged_config}
+
+        raw_tasks = prev_data.get("tasks", [])
+        if raw_tasks is None:
+            raw_tasks = []
+        if not isinstance(raw_tasks, list):
+            raise ValueError("Previous report 'tasks' field must be a list.")
+
+        for raw_task in raw_tasks:
+            if not isinstance(raw_task, Mapping):
+                continue
+            if not str(raw_task.get("task_id", "")).strip():
+                continue
+            if _is_retriable_error_trial(raw_task):
+                continue
+            report_item = _task_report_from_dict(raw_task)
+            retained[(report_item.task_id, report_item.attempt)] = report_item
+    except Exception as exc:
+        if verbose:
+            print(f"⚠️ Could not load previous report for resume ({exc}). Running all tasks.")
+        return {}, dict(effective_config)
+
+    if verbose and retained:
+        print(
+            f"🔄 Resuming {suite_name}: {len(retained)} trial(s) already completed in previous run (retaining results)."
+        )
+        max_retained_attempt = max((att for _, att in retained), default=1)
+        if max_retained_attempt > repeat:
+            print(
+                f"⚠️ Warning: Previous report includes attempt(s) up to {max_retained_attempt}, "
+                f"but repeat={repeat}; pass --repeat {max_retained_attempt} to resume all attempts."
+            )
+    return retained, merged_config
+
+
+def _format_attempt_suffix(attempt: int, repeat: int) -> str:
+    return f" [attempt {attempt}/{repeat}]" if repeat > 1 else ""
+
+
+def _partition_trials(
+    trial_specs: Sequence[TrialSpec],
+    retained_map: Mapping[tuple[str, int], TaskReport],
+    *,
+    repeat: int,
+    total_trials: int,
+    verbose: bool,
+) -> tuple[dict[int, TaskReport], list[TrialSpec]]:
+    """Splits scheduled trials into retained slot results and pending trials to execute."""
+    retained_results: dict[int, TaskReport] = {}
+    pending_specs: list[TrialSpec] = []
+    for spec in trial_specs:
+        retained = retained_map.get((spec.task.id, spec.attempt))
+        if retained is not None:
+            if verbose:
+                status_str = (
+                    "PASSED" if retained.passed else f"COMPLETED ({retained.finish_reason})"
+                )
+                att_str = _format_attempt_suffix(spec.attempt, repeat)
+                print(
+                    f"\n[{spec.slot + 1}/{total_trials}] ⏭️ Task '{spec.task.id}'{att_str} already {status_str} "
+                    f"in previous run (score={retained.score:.2f}). Skipping."
+                )
+            retained_results[spec.slot] = retained
+        else:
+            pending_specs.append(spec)
+    return retained_results, pending_specs
+
+
+def _record_trial_result(
+    spec: TrialSpec,
+    run_result: RunResult,
+    halt_reason: str | None,
+    *,
+    results: dict[int, TaskReport],
+    state_lock: threading.Lock,
+    on_progress: Callable[[list[TaskReport]], None] | None,
+) -> tuple[TaskReport, str | None]:
+    report_item = _task_report_from_run_result(spec.task.id, run_result, attempt=spec.attempt)
+    with state_lock:
+        results[spec.slot] = report_item
+        if on_progress is not None:
+            on_progress([results[idx] for idx in sorted(results)])
+    effective_halt = "rate_limited" if run_result.finish_reason == "rate_limited" else halt_reason
+    return report_item, effective_halt
+
+
+def _print_parallel_trial_result(
+    spec: TrialSpec,
+    report_item: TaskReport,
+    *,
+    total_trials: int,
+    repeat: int,
+    io_lock: threading.Lock,
+) -> None:
+    att_str = _format_attempt_suffix(spec.attempt, repeat)
+    badge = "✅ PASS" if report_item.passed else "❌ FAIL"
+    cost_s = (
+        f" | ${report_item.total_cost_usd:.4f}" if report_item.total_cost_usd is not None else ""
+    )
+    with io_lock:
+        print(
+            f"[{spec.slot + 1}/{total_trials}] {badge} {spec.task.id}{att_str} "
+            f"(score={report_item.score:.2f}, steps={report_item.total_steps}, "
+            f"{report_item.duration_s:.1f}s{cost_s})"
+        )
+
+
+def _print_halt_notice(halt_info: tuple[str, str | None], saved_count: int) -> None:
+    halted_task_id, raw_reason = halt_info
+    if raw_reason == "rate_limited":
+        reason_msg = "rate limits"
+        tip_msg = "once your rate limits reset"
+    elif raw_reason == "user interruption":
+        reason_msg = "user interruption"
+        tip_msg = "to continue"
+    else:
+        reason_msg = raw_reason or "error"
+        tip_msg = "to retry or continue"
+    print(
+        f"\n🛑 Benchmark halted due to {reason_msg} on task '{halted_task_id}'.\n"
+        f"Saved {saved_count} trial result(s) to report.\n"
+        f"Tip: Run with --resume {tip_msg}."
+    )
+
+
+def _run_sequential_trials(
+    pending: Sequence[TrialSpec],
+    harness_factory: Callable[[Evaluator], Harness],
+    *,
+    total_trials: int,
+    repeat: int,
+    verbose: bool,
+    results: dict[int, TaskReport],
+    state_lock: threading.Lock,
+    on_progress: Callable[[list[TaskReport]], None] | None,
+) -> tuple[str, str | None] | None:
+    for spec in pending:
+        if verbose:
+            att_str = _format_attempt_suffix(spec.attempt, repeat)
+            print(f"\n[{spec.slot + 1}/{total_trials}] Running Task: {spec.task.id}{att_str}")
+
+        run_result, halt_reason = _execute_trial(harness_factory, spec.task, spec.evaluator)
+        _, effective_halt = _record_trial_result(
+            spec,
+            run_result,
+            halt_reason,
+            results=results,
+            state_lock=state_lock,
+            on_progress=on_progress,
+        )
+        if effective_halt is not None:
+            return (spec.task.id, effective_halt)
+    return None
+
+
+def _run_parallel_trials(
+    pending: Sequence[TrialSpec],
+    harness_factory: Callable[[Evaluator], Harness],
+    *,
+    jobs: int,
+    total_trials: int,
+    repeat: int,
+    verbose: bool,
+    results: dict[int, TaskReport],
+    state_lock: threading.Lock,
+    on_progress: Callable[[list[TaskReport]], None] | None,
+) -> tuple[str, str | None] | None:
+    io_lock = threading.Lock()
+    stop_event = threading.Event()
+    worker_count = min(jobs, len(pending))
+    halt_info: tuple[str, str | None] | None = None
+
+    def _worker(spec: TrialSpec) -> tuple[RunResult, str | None]:
+        if stop_event.is_set():
+            raise _BenchmarkHalted()
+        if verbose:
+            att_str = _format_attempt_suffix(spec.attempt, repeat)
+            with io_lock:
+                print(f"[{spec.slot + 1}/{total_trials}] ▶️ Started: {spec.task.id}{att_str}")
+        return _execute_trial(harness_factory, spec.task, spec.evaluator)
+
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        future_to_spec: dict[Future[tuple[RunResult, str | None]], TrialSpec] = {}
+        spec_iter = iter(pending)
+
+        def _submit_next() -> bool:
+            if stop_event.is_set():
+                return False
+            next_spec = next(spec_iter, None)
+            if next_spec is None:
+                return False
+            future_to_spec[pool.submit(_worker, next_spec)] = next_spec
+            return True
+
+        for _ in range(worker_count):
+            if not _submit_next():
+                break
+
+        try:
+            while future_to_spec:
+                done, _ = wait(list(future_to_spec), return_when=FIRST_COMPLETED)
+                for fut in done:
+                    spec = future_to_spec.pop(fut)
+                    try:
+                        run_result, halt_reason = fut.result()
+                    except _BenchmarkHalted:
+                        continue
+
+                    report_item, effective_halt = _record_trial_result(
+                        spec,
+                        run_result,
+                        halt_reason,
+                        results=results,
+                        state_lock=state_lock,
+                        on_progress=on_progress,
+                    )
+                    if verbose:
+                        _print_parallel_trial_result(
+                            spec,
+                            report_item,
+                            total_trials=total_trials,
+                            repeat=repeat,
+                            io_lock=io_lock,
+                        )
+                    if effective_halt is not None:
+                        stop_event.set()
+                        if halt_info is None:
+                            halt_info = (spec.task.id, effective_halt)
+
+                if not stop_event.is_set():
+                    while len(future_to_spec) < worker_count and _submit_next():
+                        pass
+        except KeyboardInterrupt:
+            stop_event.set()
+            halt_info = (halt_info[0] if halt_info else "interrupted", "user interruption")
+
+    return halt_info
+
+
+def _execute_pending_trials(
+    pending: Sequence[TrialSpec],
+    harness_factory: Callable[[Evaluator], Harness],
+    *,
+    jobs: int = 1,
+    total_trials: int | None = None,
+    repeat: int = 1,
+    verbose: bool = True,
+    initial_results: Mapping[int, TaskReport] | None = None,
+    on_progress: Callable[[list[TaskReport]], None] | None = None,
+) -> dict[int, TaskReport]:
+    """Executes pending trials sequentially or via a thread pool, returning slot-indexed results."""
+    jobs = _validate_positive_int(jobs, "jobs")
+    repeat = _validate_positive_int(repeat, "repeat")
+    results: dict[int, TaskReport] = dict(initial_results or {})
+    if not pending:
+        return results
+
+    effective_total = total_trials if total_trials is not None else len(results) + len(pending)
+    state_lock = threading.Lock()
+    if jobs == 1 or len(pending) <= 1:
+        halt_info = _run_sequential_trials(
+            pending,
+            harness_factory,
+            total_trials=effective_total,
+            repeat=repeat,
+            verbose=verbose,
+            results=results,
+            state_lock=state_lock,
+            on_progress=on_progress,
+        )
+    else:
+        halt_info = _run_parallel_trials(
+            pending,
+            harness_factory,
+            jobs=jobs,
+            total_trials=effective_total,
+            repeat=repeat,
+            verbose=verbose,
+            results=results,
+            state_lock=state_lock,
+            on_progress=on_progress,
+        )
+
+    if halt_info is not None and verbose:
+        _print_halt_notice(halt_info, len(results))
+    return results
+
+
+def _normalize_effective_config(
+    config: dict[str, Any] | None,
+    *,
+    jobs: int,
+    repeat: int,
+) -> dict[str, Any]:
+    effective_config: dict[str, Any] = dict(config or {})
+    if jobs > 1 and "jobs" not in effective_config:
+        effective_config["jobs"] = jobs
+    if repeat > 1 and "repeat" not in effective_config:
+        effective_config["repeat"] = repeat
+    return effective_config
+
+
+def _print_launch_banner(
+    suite_name: str,
+    unique_count: int,
+    total_trials: int,
+    *,
+    jobs: int,
+    repeat: int,
+) -> None:
+    mode_parts = []
+    if repeat > 1:
+        mode_parts.append(f"repeat={repeat}")
+    if jobs > 1:
+        mode_parts.append(f"jobs={jobs}")
+    suffix = f" ({', '.join(mode_parts)})" if mode_parts else ""
+    print(
+        f"\n🏁 Launching {suite_name} Benchmark ({unique_count} tasks, {total_trials} trials{suffix})..."
+    )
+
+
+def _print_final_summary(
+    report: BenchmarkReport,
+    report_file: Path | None,
+    tracker: ExperimentTracker | None,
+) -> None:
+    report.print_scorecard()
+    if report_file is not None:
+        print(f"📄 Benchmark report saved to: {report_file} (and {report_file.with_suffix('.md')})")
+    if tracker is not None:
+        runs_csv = getattr(tracker, "runs_csv_path", None)
+        if runs_csv is not None:
+            print(f"📈 Experiment log updated: {runs_csv}")
+
+
 def run_benchmark_suite(
     harness_factory: Callable[[Evaluator], Harness],
     tasks: Sequence[tuple[Task, Evaluator]],
@@ -537,13 +984,8 @@ def run_benchmark_suite(
     """Executes `(Task, Evaluator)` pairs across optional concurrency (`jobs`) and repeats (`repeat`)."""
     jobs = _validate_positive_int(jobs, "jobs")
     repeat = _validate_positive_int(repeat, "repeat")
-
     start_time = time.time()
-    effective_config: dict[str, Any] = dict(config or {})
-    if jobs > 1 and "jobs" not in effective_config:
-        effective_config["jobs"] = jobs
-    if repeat > 1 and "repeat" not in effective_config:
-        effective_config["repeat"] = repeat
+    effective_config = _normalize_effective_config(config, jobs=jobs, repeat=repeat)
 
     out_dir_path = Path(output_dir) if output_dir else None
     run_id, _ = derive_run_id(
@@ -554,281 +996,52 @@ def run_benchmark_suite(
         else None,
     )
 
-    trial_specs: list[tuple[int, Task, Evaluator, int]] = []
-    for task, evaluator in tasks:
-        for attempt in range(1, repeat + 1):
-            trial_specs.append((len(trial_specs), task, evaluator, attempt))
+    trial_specs = _expand_trials(tasks, repeat=repeat)
     total_trials = len(trial_specs)
     unique_count = len(tasks)
 
-    retained_tasks_map: dict[tuple[str, int], TaskReport] = {}
-    if resume and output_dir:
-        report_file = Path(output_dir) / f"{suite_name.lower().replace('-', '_')}_report.json"
-        if report_file.is_file():
-            try:
-                prev_data = json.loads(report_file.read_text(encoding="utf-8"))
-                prev_cfg = prev_data.get("config", {})
-                if isinstance(prev_cfg, dict):
-                    effective_config = {**prev_cfg, **effective_config}
-
-                for t_dict in prev_data.get("tasks", []):
-                    if not isinstance(t_dict, dict):
-                        continue
-                    task_id = str(t_dict.get("task_id", "")).strip()
-                    if not task_id:
-                        continue
-
-                    attempt = int(t_dict.get("attempt", 1) or 1)
-                    finish_reason = str(t_dict.get("finish_reason", "completed"))
-                    is_passed = bool(t_dict.get("passed", False))
-                    total_steps = int(t_dict.get("total_steps", 0))
-
-                    # Rerun tasks that failed due to infrastructure/API errors or rate limits,
-                    # or aborted before executing any steps.
-                    # Retain tasks that passed, OR completed normal evaluation without an error
-                    # (do not re-run legitimate attempts just because the agent did not pass).
-                    is_error = finish_reason in (
-                        "error",
-                        "environment_error",
-                        "rate_limited",
-                    ) or (not is_passed and total_steps == 0)
-                    if is_passed or not is_error:
-                        retained_tasks_map[(task_id, attempt)] = TaskReport(
-                            task_id=task_id,
-                            passed=is_passed,
-                            score=float(t_dict.get("score", 1.0 if is_passed else 0.0)),
-                            total_steps=total_steps,
-                            duration_s=float(t_dict.get("duration_s", 0.0)),
-                            finish_reason=finish_reason,
-                            trace_path=str(t_dict.get("trace_path", "")),
-                            workspace_path=str(t_dict.get("workspace_path", "")),
-                            patch_path=t_dict.get("patch_path"),
-                            feedback=str(t_dict.get("feedback", "")),
-                            prompt_tokens=int(t_dict.get("prompt_tokens", 0)),
-                            completion_tokens=int(t_dict.get("completion_tokens", 0)),
-                            cached_tokens=int(t_dict.get("cached_tokens", 0)),
-                            cache_hit_rate_pct=float(t_dict.get("cache_hit_rate_pct", 0.0)),
-                            rate_limit_wait_s=float(t_dict.get("rate_limit_wait_s", 0.0)),
-                            total_cost_usd=extract_reported_cost(t_dict),
-                            attempt=attempt,
-                            subagent_steps=int(t_dict.get("subagent_steps", 0) or 0),
-                            subagent_prompt_tokens=int(
-                                t_dict.get("subagent_prompt_tokens", 0) or 0
-                            ),
-                            subagent_completion_tokens=int(
-                                t_dict.get("subagent_completion_tokens", 0) or 0
-                            ),
-                            subagent_cached_tokens=int(
-                                t_dict.get("subagent_cached_tokens", 0) or 0
-                            ),
-                            parent_cost_usd=coerce_reported_cost(t_dict.get("parent_cost_usd")),
-                            subagent_cost_usd=coerce_reported_cost(t_dict.get("subagent_cost_usd")),
-                            escalated=bool(t_dict.get("escalated", False)),
-                            escalation_reason=t_dict.get("escalation_reason"),
-                            escalated_from=t_dict.get("escalated_from"),
-                            escalated_to=t_dict.get("escalated_to"),
-                        )
-                if verbose and retained_tasks_map:
-                    print(
-                        f"🔄 Resuming {suite_name}: {len(retained_tasks_map)} trial(s) already completed in previous run (retaining results)."
-                    )
-                    max_retained_attempt = max((att for _, att in retained_tasks_map), default=1)
-                    if max_retained_attempt > repeat:
-                        print(
-                            f"⚠️ Warning: Previous report includes attempt(s) up to {max_retained_attempt}, "
-                            f"but repeat={repeat}; pass --repeat {max_retained_attempt} to resume all attempts."
-                        )
-            except Exception as exc:
-                if verbose:
-                    print(
-                        f"⚠️ Could not load previous report for resume ({exc}). Running all tasks."
-                    )
-
-    if verbose:
-        mode_parts = []
-        if repeat > 1:
-            mode_parts.append(f"repeat={repeat}")
-        if jobs > 1:
-            mode_parts.append(f"jobs={jobs}")
-        suffix = f" ({', '.join(mode_parts)})" if mode_parts else ""
-        print(
-            f"\n🏁 Launching {suite_name} Benchmark ({unique_count} tasks, {total_trials} trials{suffix})..."
+    retained_map: dict[tuple[str, int], TaskReport] = {}
+    if resume and out_dir_path is not None:
+        report_file = _report_file_path(out_dir_path, suite_name)
+        retained_map, effective_config = _load_retained_trials(
+            report_file, suite_name, repeat, effective_config, verbose=verbose
         )
 
-    results_by_slot: dict[int, TaskReport] = {}
-    pending_specs: list[tuple[int, Task, Evaluator, int]] = []
-    for slot, task, evaluator, attempt in trial_specs:
-        retained = retained_tasks_map.get((task.id, attempt))
-        if retained is not None:
-            if verbose:
-                status_str = (
-                    "PASSED" if retained.passed else f"COMPLETED ({retained.finish_reason})"
-                )
-                att_str = f" [attempt {attempt}/{repeat}]" if repeat > 1 else ""
-                print(
-                    f"\n[{slot + 1}/{total_trials}] ⏭️ Task '{task.id}'{att_str} already {status_str} "
-                    f"in previous run (score={retained.score:.2f}). Skipping."
-                )
-            results_by_slot[slot] = retained
-        else:
-            pending_specs.append((slot, task, evaluator, attempt))
+    if verbose:
+        _print_launch_banner(suite_name, unique_count, total_trials, jobs=jobs, repeat=repeat)
 
-    def _ordered_reports() -> list[TaskReport]:
-        return [results_by_slot[idx] for idx in sorted(results_by_slot)]
+    retained_results, pending_specs = _partition_trials(
+        trial_specs, retained_map, repeat=repeat, total_trials=total_trials, verbose=verbose
+    )
 
-    halt_info: tuple[str, str | None] | None = None
+    def _persist_snapshot(ordered: list[TaskReport]) -> None:
+        _persist_benchmark_progress(
+            suite_name=suite_name,
+            total_tasks=total_trials,
+            task_reports=ordered,
+            duration_s=time.time() - start_time,
+            config=effective_config,
+            output_dir=out_dir_path,
+            tracker=tracker,
+            run_id=run_id,
+            repeat=repeat,
+            unique_tasks=unique_count,
+        )
 
-    if jobs == 1 or len(pending_specs) <= 1:
-        for slot, task, evaluator, attempt in pending_specs:
-            att_str = f" [attempt {attempt}/{repeat}]" if repeat > 1 else ""
-            if verbose:
-                print(f"\n[{slot + 1}/{total_trials}] Running Task: {task.id}{att_str}")
+    results_by_slot = _execute_pending_trials(
+        pending_specs,
+        harness_factory,
+        jobs=jobs,
+        total_trials=total_trials,
+        repeat=repeat,
+        verbose=verbose,
+        initial_results=retained_results,
+        on_progress=_persist_snapshot
+        if (out_dir_path is not None or tracker is not None)
+        else None,
+    )
 
-            run_result, halt_reason = _execute_trial(harness_factory, task, evaluator)
-            results_by_slot[slot] = _task_report_from_run_result(
-                task.id, run_result, attempt=attempt
-            )
-
-            if out_dir_path is not None or tracker is not None:
-                _persist_benchmark_progress(
-                    suite_name=suite_name,
-                    total_tasks=total_trials,
-                    task_reports=_ordered_reports(),
-                    duration_s=time.time() - start_time,
-                    config=effective_config,
-                    output_dir=out_dir_path,
-                    tracker=tracker,
-                    run_id=run_id,
-                    repeat=repeat,
-                    unique_tasks=unique_count,
-                )
-
-            if run_result.finish_reason == "rate_limited" or halt_reason is not None:
-                halt_info = (
-                    task.id,
-                    "rate_limited" if run_result.finish_reason == "rate_limited" else halt_reason,
-                )
-                break
-    else:
-        state_lock = threading.Lock()
-        io_lock = threading.Lock()
-        stop_event = threading.Event()
-        worker_count = min(jobs, len(pending_specs))
-
-        def _worker(
-            spec: tuple[int, Task, Evaluator, int],
-        ) -> tuple[int, Task, int, RunResult, str | None]:
-            slot, task, evaluator, attempt = spec
-            if stop_event.is_set():
-                raise _BenchmarkHalted()
-            if verbose:
-                att_str = f" [attempt {attempt}/{repeat}]" if repeat > 1 else ""
-                with io_lock:
-                    print(f"[{slot + 1}/{total_trials}] ▶️ Started: {task.id}{att_str}")
-            run_result, halt_reason = _execute_trial(harness_factory, task, evaluator)
-            return slot, task, attempt, run_result, halt_reason
-
-        with ThreadPoolExecutor(max_workers=worker_count) as pool:
-            future_to_spec: dict[Future[Any], tuple[int, Task, Evaluator, int]] = {}
-            spec_iter = iter(pending_specs)
-
-            def _submit_next() -> bool:
-                if stop_event.is_set():
-                    return False
-                try:
-                    next_spec = next(spec_iter)
-                except StopIteration:
-                    return False
-                fut = pool.submit(_worker, next_spec)
-                future_to_spec[fut] = next_spec
-                return True
-
-            for _ in range(worker_count):
-                if not _submit_next():
-                    break
-
-            try:
-                while future_to_spec:
-                    done, _ = wait(list(future_to_spec), return_when=FIRST_COMPLETED)
-                    for fut in done:
-                        slot, task, _, attempt = future_to_spec.pop(fut)
-                        try:
-                            _, _, _, run_result, halt_reason = fut.result()
-                        except _BenchmarkHalted:
-                            continue
-
-                        report_item = _task_report_from_run_result(
-                            task.id, run_result, attempt=attempt
-                        )
-                        with state_lock:
-                            results_by_slot[slot] = report_item
-                            ordered = _ordered_reports()
-                            if out_dir_path is not None or tracker is not None:
-                                _persist_benchmark_progress(
-                                    suite_name=suite_name,
-                                    total_tasks=total_trials,
-                                    task_reports=ordered,
-                                    duration_s=time.time() - start_time,
-                                    config=effective_config,
-                                    output_dir=out_dir_path,
-                                    tracker=tracker,
-                                    run_id=run_id,
-                                    repeat=repeat,
-                                    unique_tasks=unique_count,
-                                )
-
-                        if verbose:
-                            att_str = f" [attempt {attempt}/{repeat}]" if repeat > 1 else ""
-                            badge = "✅ PASS" if report_item.passed else "❌ FAIL"
-                            cost_s = (
-                                f" | ${report_item.total_cost_usd:.4f}"
-                                if report_item.total_cost_usd is not None
-                                else ""
-                            )
-                            with io_lock:
-                                print(
-                                    f"[{slot + 1}/{total_trials}] {badge} {task.id}{att_str} "
-                                    f"(score={report_item.score:.2f}, steps={report_item.total_steps}, "
-                                    f"{report_item.duration_s:.1f}s{cost_s})"
-                                )
-
-                        if run_result.finish_reason == "rate_limited" or halt_reason is not None:
-                            stop_event.set()
-                            if halt_info is None:
-                                halt_info = (
-                                    task.id,
-                                    "rate_limited"
-                                    if run_result.finish_reason == "rate_limited"
-                                    else halt_reason,
-                                )
-
-                    if not stop_event.is_set():
-                        while len(future_to_spec) < worker_count:
-                            if not _submit_next():
-                                break
-            except KeyboardInterrupt:
-                stop_event.set()
-                halt_info = (halt_info[0] if halt_info else "interrupted", "user interruption")
-
-    if halt_info is not None:
-        halted_task_id, raw_reason = halt_info
-        if verbose:
-            if raw_reason == "rate_limited":
-                reason_msg = "rate limits"
-                tip_msg = "once your rate limits reset"
-            elif raw_reason == "user interruption":
-                reason_msg = "user interruption"
-                tip_msg = "to continue"
-            else:
-                reason_msg = raw_reason or "error"
-                tip_msg = "to retry or continue"
-            print(
-                f"\n🛑 Benchmark halted due to {reason_msg} on task '{halted_task_id}'.\n"
-                f"Saved {len(results_by_slot)} trial result(s) to report.\n"
-                f"Tip: Run with --resume {tip_msg}."
-            )
-
-    task_reports = _ordered_reports()
+    task_reports = [results_by_slot[idx] for idx in sorted(results_by_slot)]
     report, report_file = _persist_benchmark_progress(
         suite_name=suite_name,
         total_tasks=total_trials,
@@ -841,15 +1054,6 @@ def run_benchmark_suite(
         repeat=repeat,
         unique_tasks=unique_count,
     )
-
     if verbose:
-        report.print_scorecard()
-
-    if verbose and report_file is not None:
-        print(f"📄 Benchmark report saved to: {report_file} (and {report_file.with_suffix('.md')})")
-    if verbose and tracker is not None:
-        runs_csv = getattr(tracker, "runs_csv_path", None)
-        if runs_csv is not None:
-            print(f"📈 Experiment log updated: {runs_csv}")
-
+        _print_final_summary(report, report_file, tracker)
     return report

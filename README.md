@@ -593,7 +593,12 @@ microharness/
 │   ├── prompts.py      # System prompt templates & prompt assembly
 │   ├── environment.py  # Workspace & bash runner (supports in-place, sandbox & Docker)
 │   ├── sandbox.py      # OS (sandbox-exec / bwrap), Docker & allowlist-proxy sandboxing
-│   ├── plugins.py      # Plugin bundle discovery, isolated runtimes & lifecycle management
+│   ├── plugins/        # Plugin subpackage (manifest, runtime, manager, loader & __init__ facade)
+│   │   ├── __init__.py # Public facade re-exports preserving `from core.plugins import ...`
+│   │   ├── manifest.py # Manifest schema, discovery, state persistence & trust checks
+│   │   ├── runtime.py  # Isolated uv/venv runtime & stdio JSON-RPC tool host
+│   │   ├── manager.py  # Plugin install, list, enable/disable, update & remove operations
+│   │   └── loader.py   # Component/provider loading, auth signers & CLI flag wiring
 │   ├── tools.py        # Pluggable tool protocol, deferred search & built-ins
 │   ├── code_mode.py    # Python Code Mode & authenticated stdio / loopback tool bridge
 │   ├── memory.py       # Context manager & 80% high-water mark compaction
@@ -619,7 +624,12 @@ microharness/
 │   ├── loop.py         # Native tool-calling loop (~40 lines)
 │   ├── evaluator.py    # Automated graders (CommandTestEvaluator, FileContentEvaluator)
 │   ├── tracer.py       # Telemetry collector, modern CLI renderer & trace exporter
-│   ├── tui.py          # Full-screen curses TUI (markdown rendering, autocomplete)
+│   ├── tui/            # Full-screen curses TUI subpackage (markdown, input, state, runner)
+│   │   ├── __init__.py # Public facade re-exports for core.tui
+│   │   ├── markdown.py # Markdown-to-TUILine rendering & CJK-aware table layout
+│   │   ├── input.py    # Terminal escape, mouse, paste & raw-key decoding
+│   │   ├── state.py    # Headless TUIState, ScreenLayout & autocomplete menus
+│   │   └── runner.py   # CursesTUI drawing, modal prompts, key dispatch & event loop
 │   ├── tui_session.py  # TUI turn driver: step rendering & cooperative cancellation
 │   └── harness.py      # Harness orchestrator wiring the chassis together
 └── tests/
