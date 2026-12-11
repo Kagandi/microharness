@@ -87,7 +87,7 @@ uvx --from datacurve-pier pier run -p datasets/deep-swe/tasks/aiomonitor-task-sn
 
 ## Experiment Tracking (`microharness experiments`)
 
-Benchmark runs automatically upsert run-level summaries (`~/.microharness/experiments.csv`) and per-task outcomes (`~/.microharness/experiments_tasks.csv`) via `benchmarks/experiments.py`, recording:
+Benchmark runs automatically upsert run-level summaries (`~/.microharness/experiments.csv`) and per-task outcomes (`~/.microharness/experiments_tasks.csv`) via `benchmarks/experiments.py` and `benchmarks/cli.py`, recording:
 
 - `harness_version`, `git_commit`, dirty state
 - Active `preset`, `subagents`, model configuration

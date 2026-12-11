@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+- **Modular CLI subpackages (`core/cli/`, `benchmarks/cli.py`, `main.py`, `docs/`, `tests/test_cli.py`):** Extracted `auth`, `plugin`, and `acp` subcommand CLIs plus shared `CliContext` helpers into `core/cli/` (`__init__.py`, `context.py`, `auth.py`, `plugin.py`, `acp.py`) and benchmark/demo dispatch and `microharness experiments` CLI into `benchmarks/cli.py`, keeping `main.py` focused on top-level argument parsing, model resolution, session launch, and backward-compatible re-exports (#116).
+
 ### Added
 - **Task-boundary compact-handoff model/effort escalation (`core/escalation.py`, `core/defaults.json`, `core/config.py`, `core/presets.py`, `core/types.py`, `core/tracer.py`, `core/harness.py`, `benchmarks/runner.py`, `benchmarks/experiments.py`, `main.py`, `docs/`, `tests/test_escalation.py`):** Added cache-preserving task-boundary escalation (`escalate_model`, `escalate_reasoning_effort`, `escalate_on`, `escalate_clean_workspace`, `escalate_max_handoff_diff_chars`, `escalate_max_handoff_output_chars`) via CLI (`--escalate-model`, `--escalate-reasoning-effort`, `--escalate-on`, `--escalate-clean-workspace`), config, and preset frontmatter, seeding Attempt 2 in a fresh `Memory` with the original instruction, compact Attempt 1 outcome summary, and workspace `git diff`, while honoring `max_cost_usd` and aggregating steps, tokens, duration, and USD cost across attempts in `RunResult`, `trace.json` / `trace.md`, `BenchmarkReport`, and `experiments.csv` / `experiments_tasks.csv` (#93).
 
@@ -98,7 +101,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [0.2.2] - 2026-11-30
 
 ### Added
-- **Multi-PR release automation (`.github/workflows/release.yml`, `.github/workflows/publish.yml`, `.github/scripts/release.py`):** Added a `Prepare Release` workflow (`workflow_dispatch`) that promotes `## [Unreleased]` changelog entries, bumps versions across package/docs/`uv.lock`, and opens a `release`-labeled Release PR, plus automatic GitHub Release creation and PyPI OIDC publishing when that Release PR merges into `main`.
+- **Multi-PR release automation (`.github/workflows/release.yml`, `.github/workflows/publish.yml`, `.github/scripts/release.py`):** Added a `Prepare Release` workflow (`workflow_dispatch`) that promotes `## [Unreleased]
+
+### Changed
+- **Modular CLI subpackages (`core/cli/`, `benchmarks/cli.py`, `main.py`, `docs/`, `tests/test_cli.py`):** Extracted `auth`, `plugin`, and `acp` subcommand CLIs plus shared `CliContext` helpers into `core/cli/` (`__init__.py`, `context.py`, `auth.py`, `plugin.py`, `acp.py`) and benchmark/demo dispatch and `microharness experiments` CLI into `benchmarks/cli.py`, keeping `main.py` focused on top-level argument parsing, model resolution, session launch, and backward-compatible re-exports (#116).` changelog entries, bumps versions across package/docs/`uv.lock`, and opens a `release`-labeled Release PR, plus automatic GitHub Release creation and PyPI OIDC publishing when that Release PR merges into `main`.
 
 ## [0.2.1] - 2026-11-29
 
