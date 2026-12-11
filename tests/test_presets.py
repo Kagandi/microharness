@@ -712,6 +712,22 @@ Fast dev prompt.
         skilled_solo = load_preset(examples_dir / "skilled-solo", scope="path")
         self.assertNotIn("model", skilled_solo.config)
         self.assertTrue(skilled_solo.config["finish_verification_gate"])
+        self.assertTrue(skilled_solo.config["finish_gate_require_unfiltered"])
+
+        strict_override_dir = self.global_dir / "presets" / "unfiltered-override"
+        _write(
+            strict_override_dir / "agent.md",
+            "---\n"
+            "name: Unfiltered Override\n"
+            "finish_verification_gate: true\n"
+            "finish_gate_require_unfiltered: false\n"
+            "include_builtin_subagents: false\n"
+            "---\n"
+            "Verify carefully.\n",
+        )
+        override_preset = load_preset(strict_override_dir, scope="global")
+        self.assertTrue(override_preset.config["finish_verification_gate"])
+        self.assertFalse(override_preset.config["finish_gate_require_unfiltered"])
 
 
 if __name__ == "__main__":

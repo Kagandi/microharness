@@ -53,6 +53,10 @@ DEFAULT_DOOM_LOOP_THRASH_THRESHOLD: int = int(_DEFAULTS["doom_loop_thrash_thresh
 DEFAULT_DOOM_LOOP_MAX_NUDGES: int = int(_DEFAULTS["doom_loop_max_nudges"])
 DEFAULT_FINISH_GATE_MAX_BLOCKS: int = int(_DEFAULTS["finish_gate_max_blocks"])
 DEFAULT_FINISH_GATE_VERIFY_TOOLS: tuple[str, ...] = tuple(_DEFAULTS["finish_gate_verify_tools"])
+DEFAULT_FINISH_GATE_REQUIRE_UNFILTERED: bool = bool(_DEFAULTS["finish_gate_require_unfiltered"])
+DEFAULT_FINISH_GATE_FILTER_RULES: tuple[dict[str, Any], ...] = tuple(
+    _DEFAULTS["finish_gate_filter_rules"]
+)
 DEFAULT_HOOK_COMMAND_TIMEOUT: float = float(_DEFAULTS["hook_command_timeout"])
 DEFAULT_MAX_HOOK_OUTPUT_CHARS: int = int(_DEFAULTS["max_hook_output_chars"])
 
@@ -67,7 +71,34 @@ _DURATION_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s)\b")
 _LINE_COL_RE = re.compile(r":\d+(?::\d+)?\b")
 _LINE_WORD_RE = re.compile(r"\bline\s+\d+\b", re.IGNORECASE)
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_PYTHON_BIN_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|pypy3?)$", re.IGNORECASE)
 _SHELL_SETUP_CMDS: frozenset[str] = frozenset({"cd", "export", "unset", "set", "pushd", "popd"})
+_SIMPLE_WRAPPERS: frozenset[str] = frozenset({"command", "exec", "nohup", "nice", "time"})
+_RUNNER_RUN_WRAPPERS: frozenset[str] = frozenset({"uv", "poetry", "pdm", "pipenv", "hatch"})
+_RUNNER_RUN_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "-p",
+        "--python",
+        "--with",
+        "--with-editable",
+        "--group",
+        "--only-group",
+        "--extra",
+        "--directory",
+        "--project",
+        "--package",
+        "--env-file",
+        "-e",
+        "--env",
+    }
+)
+_NPX_WRAPPERS: frozenset[str] = frozenset({"npx", "bunx", "pnpx"})
+_NPX_VALUE_FLAGS: frozenset[str] = frozenset({"-p", "--package", "-c", "--call", "--shell"})
+_ENV_VALUE_FLAGS: frozenset[str] = frozenset(
+    {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}
+)
+_TIMEOUT_VALUE_FLAGS: frozenset[str] = frozenset({"-s", "--signal", "-k", "--kill-after"})
+_CONDA_VALUE_FLAGS: frozenset[str] = frozenset({"-n", "--name", "-p", "--prefix", "--cwd"})
 _NON_VERIFY_COMMANDS: frozenset[str] = frozenset(
     {
         "ls",
@@ -78,6 +109,7 @@ _NON_VERIFY_COMMANDS: frozenset[str] = frozenset(
         "cat",
         "head",
         "tail",
+        "tee",
         "find",
         "fd",
         "grep",
@@ -139,13 +171,14 @@ _GIT_VALUE_FLAGS: frozenset[str] = frozenset(
 )
 
 
-def _split_shell_segments(cmd_text: str) -> list[str]:
-    """Splits a shell command on top-level separators (``&&``, ``||``, ``;``, ``|``, newline)."""
-    segments: list[str] = []
+def _split_shell_segments_with_ops(cmd_text: str) -> list[tuple[str, str]]:
+    """Splits a shell command into ``(preceding_op, segment)`` pairs on top-level separators."""
+    segments: list[tuple[str, str]] = []
     buf: list[str] = []
     in_single = False
     in_double = False
     escape = False
+    pending_op = ""
     i = 0
     n = len(cmd_text)
     while i < n:
@@ -172,20 +205,44 @@ def _split_shell_segments(cmd_text: str) -> list[str]:
             continue
         if not in_single and not in_double:
             if cmd_text[i : i + 2] in ("&&", "||"):
-                segments.append("".join(buf).strip())
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append((pending_op, seg))
                 buf.clear()
+                pending_op = cmd_text[i : i + 2]
                 i += 2
                 continue
             if ch in (";", "|", "\n"):
-                segments.append("".join(buf).strip())
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append((pending_op, seg))
                 buf.clear()
+                pending_op = ch
                 i += 1
                 continue
         buf.append(ch)
         i += 1
     if buf:
-        segments.append("".join(buf).strip())
-    return [seg for seg in segments if seg]
+        seg = "".join(buf).strip()
+        if seg:
+            segments.append((pending_op, seg))
+    return segments
+
+
+def _split_shell_segments(cmd_text: str) -> list[str]:
+    """Splits a shell command on top-level separators (``&&``, ``||``, ``;``, ``|``, newline)."""
+    return [seg for _, seg in _split_shell_segments_with_ops(cmd_text)]
+
+
+def _tokenize_shell_segment(seg: str) -> list[str]:
+    """Tokenizes a shell segment and strips leading ``KEY=VAL`` environment assignments."""
+    try:
+        tokens = shlex.split(seg)
+    except ValueError:
+        tokens = seg.split()
+    while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
+        tokens.pop(0)
+    return tokens
 
 
 def _git_subcommand(tokens: Sequence[str]) -> str | None:
@@ -206,34 +263,245 @@ def _git_subcommand(tokens: Sequence[str]) -> str | None:
     return None
 
 
+def _is_non_verify_segment(tokens: Sequence[str]) -> bool:
+    """True if tokenized segment is shell setup or pure VCS/inspection/cleanup."""
+    if not tokens:
+        return True
+    base = os.path.basename(tokens[0]).lower()
+    if base in _SHELL_SETUP_CMDS:
+        return True
+    if base == "git":
+        return _git_subcommand(tokens) in _NON_VERIFY_GIT_SUBCOMMANDS
+    return base in _NON_VERIFY_COMMANDS
+
+
 def _is_non_verification_command(cmd_text: str) -> bool:
     """True when every shell segment is pure VCS/inspection/cleanup rather than verification."""
     segments = _split_shell_segments(cmd_text)
     if not segments:
         return True
-    saw_actionable = False
     for seg in segments:
-        try:
-            tokens = shlex.split(seg)
-        except ValueError:
-            tokens = seg.split()
-        while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
-            tokens.pop(0)
+        tokens = _tokenize_shell_segment(seg)
         if not tokens:
             continue
-        base = os.path.basename(tokens[0]).lower()
-        if base in _SHELL_SETUP_CMDS:
-            continue
-        saw_actionable = True
-        if base == "git":
-            sub = _git_subcommand(tokens)
-            if sub in _NON_VERIFY_GIT_SUBCOMMANDS:
-                continue
+        if not _is_non_verify_segment(tokens):
             return False
-        if base in _NON_VERIFY_COMMANDS:
+    return True
+
+
+def _skip_wrapper_flags(tokens: Sequence[str], start: int, value_flags: frozenset[str]) -> int:
+    """Advances past leading ``-`` flags (and ``--``) for command wrapper invocations."""
+    idx = start
+    while idx < len(tokens) and tokens[idx].startswith("-"):
+        tok = tokens[idx]
+        if tok == "--":
+            return idx + 1
+        if tok in value_flags and "=" not in tok:
+            idx += 2
+        else:
+            idx += 1
+    return idx
+
+
+def _unwrap_command_tokens(tokens: Sequence[str]) -> list[str]:
+    """Peels env prefixes, runner wrappers (``uv run``, ``npx``), and ``python -m``."""
+    cur = list(tokens)
+    while cur:
+        while cur and _ENV_ASSIGN_RE.match(cur[0]):
+            cur.pop(0)
+        if not cur:
+            return []
+        base = os.path.basename(cur[0]).lower()
+        if base in _SIMPLE_WRAPPERS:
+            idx = 1
+            while idx < len(cur) and cur[idx].startswith("-"):
+                if base == "nice" and cur[idx] == "-n":
+                    idx += 2
+                else:
+                    idx += 1
+            cur = cur[idx:]
             continue
+        if base == "env":
+            idx = _skip_wrapper_flags(cur, 1, _ENV_VALUE_FLAGS)
+            cur = cur[idx:]
+            continue
+        if base == "timeout":
+            idx = _skip_wrapper_flags(cur, 1, _TIMEOUT_VALUE_FLAGS)
+            if idx < len(cur) and not cur[idx].startswith("-"):
+                idx += 1
+            cur = cur[idx:]
+            continue
+        if base in _NPX_WRAPPERS:
+            idx = _skip_wrapper_flags(cur, 1, _NPX_VALUE_FLAGS)
+            cur = cur[idx:]
+            continue
+        if base in _RUNNER_RUN_WRAPPERS and len(cur) >= 3:
+            idx = _skip_wrapper_flags(cur, 1, _RUNNER_RUN_VALUE_FLAGS)
+            if idx < len(cur) and cur[idx] == "run":
+                next_idx = _skip_wrapper_flags(cur, idx + 1, _RUNNER_RUN_VALUE_FLAGS)
+                cur = cur[next_idx:]
+                continue
+        if base == "conda" and len(cur) >= 4 and cur[1] == "run":
+            idx = _skip_wrapper_flags(cur, 2, _CONDA_VALUE_FLAGS)
+            cur = cur[idx:]
+            continue
+        if _PYTHON_BIN_RE.match(base):
+            idx = 1
+            unwrapped_py = False
+            while idx < len(cur):
+                tok = cur[idx]
+                if tok == "-m" and idx + 1 < len(cur):
+                    cur = [cur[idx + 1], *cur[idx + 2 :]]
+                    unwrapped_py = True
+                    break
+                if tok.startswith("-m") and len(tok) > 2:
+                    cur = [tok[2:], *cur[idx + 1 :]]
+                    unwrapped_py = True
+                    break
+                if tok in {"-W", "-X"}:
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            if unwrapped_py:
+                continue
+        break
+    return cur
+
+
+def _locate_subcommand_index(
+    tokens: Sequence[str], rule: Mapping[str, Any]
+) -> tuple[str | None, int]:
+    """Finds the first non-flag subcommand token for rules requiring a subcommand."""
+    global_value_flags = {str(f) for f in rule.get("global_value_flags", ())}
+    ignore_prefixes = tuple(str(p) for p in rule.get("ignore_leading_prefixes", ()))
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in global_value_flags and "=" not in tok:
+            idx += 2
+            continue
+        if tok.startswith("-") or (ignore_prefixes and tok.startswith(ignore_prefixes)):
+            idx += 1
+            continue
+        return tok.lower(), idx
+    return None, len(tokens)
+
+
+def _matches_filter_flag(
+    tok: str,
+    filter_flags: frozenset[str],
+    glued_flags: frozenset[str],
+) -> bool:
+    if tok in filter_flags or any(tok.startswith(f"{flag}=") for flag in filter_flags):
+        return True
+    return any(tok.startswith(flag) and not tok.startswith("--") for flag in glued_flags)
+
+
+def _has_filtered_positional(
+    positionals: Sequence[tuple[str, bool]],
+    pos_cfg: Mapping[str, Any],
+) -> bool:
+    include_after_dd = bool(pos_cfg.get("include_after_double_dash", False))
+    candidates = [tok for tok, after_dd in positionals if include_after_dd or not after_dd]
+    if not candidates:
         return False
-    return saw_actionable or True
+    sub_ignore = {str(v) for v in pos_cfg.get("subcommand_ignore_positionals", ())}
+    if sub_ignore and candidates[0] in sub_ignore:
+        return False
+    ignore_values = {str(v) for v in pos_cfg.get("ignore_values", ())}
+    ignore_suffixes = tuple(str(s) for s in pos_cfg.get("ignore_suffixes", ()))
+    ignore_substrings = tuple(str(s) for s in pos_cfg.get("ignore_substrings", ()))
+    for tok in candidates:
+        if tok in ignore_values:
+            continue
+        if ignore_suffixes and tok.endswith(ignore_suffixes):
+            continue
+        if ignore_substrings and any(sub in tok for sub in ignore_substrings):
+            continue
+        return True
+    return False
+
+
+def _segment_matches_filter_rule(tokens: Sequence[str], rule: Mapping[str, Any]) -> bool:
+    """Evaluates a single declarative filter rule against unwrapped command tokens."""
+    if not tokens:
+        return False
+    commands = {str(c).lower() for c in rule.get("command", ()) if str(c).strip()}
+    if not commands or os.path.basename(tokens[0]).lower() not in commands:
+        return False
+
+    sub_filters = {str(s).lower() for s in rule.get("subcommand_filters", ()) if str(s).strip()}
+    raw_sub = rule.get("subcommand")
+    required_subs: set[str] = set()
+    if isinstance(raw_sub, str) and raw_sub.strip():
+        required_subs = {raw_sub.strip().lower()}
+    elif isinstance(raw_sub, Sequence) and not isinstance(raw_sub, (str, bytes)):
+        required_subs = {str(s).strip().lower() for s in raw_sub if str(s).strip()}
+
+    arg_start = 1
+    if sub_filters or required_subs:
+        sub_name, sub_idx = _locate_subcommand_index(tokens, rule)
+        if sub_name is None:
+            return False
+        if sub_name in sub_filters:
+            return True
+        if required_subs and sub_name not in required_subs:
+            return False
+        arg_start = sub_idx + 1
+
+    filter_flags = frozenset(str(f) for f in rule.get("filter_flags", ()) if str(f).strip())
+    glued_flags = frozenset(str(f) for f in rule.get("glued_short_flags", ()) if str(f).strip())
+    value_flags = frozenset(str(f) for f in rule.get("value_flags", ()) if str(f).strip())
+    arg_patterns = tuple(str(p) for p in rule.get("filter_arg_patterns", ()) if str(p))
+    pos_cfg = rule.get("positional_filter")
+    has_pos_filter = isinstance(pos_cfg, Mapping)
+
+    after_double_dash = False
+    positionals: list[tuple[str, bool]] = []
+    idx = arg_start
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--" and not after_double_dash:
+            after_double_dash = True
+            idx += 1
+            continue
+        if _matches_filter_flag(tok, filter_flags, glued_flags):
+            return True
+        if tok.startswith("-"):
+            if tok in value_flags and "=" not in tok:
+                idx += 2
+            else:
+                idx += 1
+            continue
+        if arg_patterns and any(pat in tok for pat in arg_patterns):
+            return True
+        if has_pos_filter:
+            positionals.append((tok, after_double_dash))
+        idx += 1
+
+    if has_pos_filter and positionals:
+        return _has_filtered_positional(positionals, pos_cfg)
+    return False
+
+
+def _is_filtered_verification_command(
+    cmd_text: str,
+    filter_rules: Sequence[Mapping[str, Any]] = DEFAULT_FINISH_GATE_FILTER_RULES,
+) -> bool:
+    """True when any verification segment runs a filtered/subset check matching ``filter_rules``."""
+    for op, seg in _split_shell_segments_with_ops(cmd_text):
+        if op == "|":
+            continue
+        tokens = _tokenize_shell_segment(seg)
+        if not tokens or _is_non_verify_segment(tokens):
+            continue
+        unwrapped = _unwrap_command_tokens(tokens)
+        if any(_segment_matches_filter_rule(unwrapped, rule) for rule in filter_rules):
+            return True
+    return False
 
 
 @dataclass
@@ -638,16 +906,25 @@ def make_finish_verification_hook(
     *,
     verify_tools: Iterable[str] = DEFAULT_FINISH_GATE_VERIFY_TOOLS,
     verify_command_pattern: str | None = None,
+    require_unfiltered: bool = DEFAULT_FINISH_GATE_REQUIRE_UNFILTERED,
+    filter_rules: Sequence[Mapping[str, Any]] | None = None,
     name: str = FINISH_VERIFICATION_HOOK_NAME,
 ) -> Hook:
     """Creates a multi-event hook gating ``finish`` until edits are followed by passing verification."""
     if isinstance(max_blocks, bool) or not isinstance(max_blocks, int) or max_blocks < 0:
         raise ValueError(f"Unsupported finish-gate max_blocks: {max_blocks!r}. Must be >= 0.")
+    if not isinstance(require_unfiltered, bool):
+        raise ValueError(
+            f"Unsupported finish-gate require_unfiltered: {require_unfiltered!r}. Must be bool."
+        )
     verify_list = [verify_tools] if isinstance(verify_tools, str) else list(verify_tools)
     verify_tool_set: frozenset[str] = frozenset(
         str(t).strip() for t in verify_list if str(t).strip()
     )
     compiled_pattern = re.compile(verify_command_pattern) if verify_command_pattern else None
+    active_filter_rules: tuple[Mapping[str, Any], ...] = (
+        tuple(filter_rules) if filter_rules is not None else DEFAULT_FINISH_GATE_FILTER_RULES
+    )
 
     def _run(ctx: HookContext) -> HookDecision | None:
         state = ctx.state.setdefault(
@@ -657,6 +934,8 @@ def make_finish_verification_hook(
                 "last_verify_failed": False,
                 "last_verify_command": "",
                 "last_verify_exit_code": 0,
+                "last_verify_filtered": False,
+                "last_filtered_command": "",
                 "blocks_sent": 0,
             },
         )
@@ -666,6 +945,8 @@ def make_finish_verification_hook(
                 if label not in state["dirty_files"]:
                     state["dirty_files"].append(label)
                 state["last_verify_failed"] = False
+                state["last_verify_filtered"] = False
+                state["last_filtered_command"] = ""
             elif ctx.tool_name in verify_tool_set:
                 cmd_text = ""
                 if isinstance(ctx.tool_args, dict) and ctx.tool_args.get("command") is not None:
@@ -678,12 +959,31 @@ def make_finish_verification_hook(
                 state["last_verify_command"] = " ".join(cmd_text.split())[:120]
                 code = 0 if ctx.exit_code is None else int(ctx.exit_code)
                 state["last_verify_exit_code"] = code
+                is_filtered = bool(
+                    require_unfiltered
+                    and cmd_text
+                    and _is_filtered_verification_command(cmd_text, active_filter_rules)
+                )
                 if code == 0:
+                    if is_filtered:
+                        state["last_verify_failed"] = False
+                        if state["dirty_files"]:
+                            state["last_verify_filtered"] = True
+                            state["last_filtered_command"] = state["last_verify_command"]
+                        return None
                     state["dirty_files"] = []
                     state["last_verify_failed"] = False
+                    state["last_verify_filtered"] = False
+                    state["last_filtered_command"] = ""
                     state["blocks_sent"] = 0
                 else:
                     state["last_verify_failed"] = True
+                    if is_filtered and state["dirty_files"]:
+                        state["last_verify_filtered"] = True
+                        state["last_filtered_command"] = state["last_verify_command"]
+                    else:
+                        state["last_verify_filtered"] = False
+                        state["last_filtered_command"] = ""
             return None
 
         if ctx.event != PRE_TOOL or ctx.tool_name != "finish":
@@ -697,23 +997,43 @@ def make_finish_verification_hook(
             reasons.append(
                 f"the most recent verification check{cmd_note} exited with code {state['last_verify_exit_code']}"
             )
+        elif state["last_verify_filtered"]:
+            filtered_note = (
+                f" (`{state['last_filtered_command']}`)" if state["last_filtered_command"] else ""
+            )
+            reasons.append(
+                f"the post-edit verification command{filtered_note} only ran a filtered/subset check"
+            )
         if state["dirty_files"]:
             preview = ", ".join(state["dirty_files"][:5])
             extra = (
                 f" (+{len(state['dirty_files']) - 5} more)" if len(state["dirty_files"]) > 5 else ""
             )
-            reasons.append(f"modified file(s) [{preview}{extra}] have not been verified since edit")
+            if state["last_verify_filtered"]:
+                reasons.append(
+                    f"modified file(s) [{preview}{extra}] still require an unfiltered verification run"
+                )
+            else:
+                reasons.append(
+                    f"modified file(s) [{preview}{extra}] have not been verified since edit"
+                )
 
         if not reasons or state["blocks_sent"] >= max_blocks:
             return None
 
         state["blocks_sent"] += 1
+        if state["last_verify_filtered"] and not state["last_verify_failed"]:
+            guidance = (
+                "Run an unfiltered test suite or package check (without test-selection filters) "
+                "and confirm it exits 0 before calling `finish`."
+            )
+        else:
+            guidance = (
+                "Run the relevant tests or checks and confirm they exit 0 before calling `finish`."
+            )
         return HookDecision(
             block=True,
-            message=(
-                f"[Verification gate] Cannot finish yet because {' and '.join(reasons)}. "
-                "Run the relevant tests or checks and confirm they exit 0 before calling `finish`."
-            ),
+            message=f"[Verification gate] Cannot finish yet because {' and '.join(reasons)}. {guidance}",
         )
 
     return Hook(name=name, event=PRE_TOOL, events=(PRE_TOOL, POST_TOOL), fn=_run)
@@ -854,11 +1174,14 @@ def build_hook_registry(
     disabled_hooks: Iterable[str] = (),
     trust_project_hooks: bool = False,
     finish_verification_gate: bool = False,
+    finish_gate_require_unfiltered: bool = DEFAULT_FINISH_GATE_REQUIRE_UNFILTERED,
 ) -> HookRegistry:
     """Builds a :class:`HookRegistry` from defaults, config specs, and explicit hooks."""
     registry = HookRegistry.with_defaults() if include_defaults else HookRegistry.empty()
     if finish_verification_gate:
-        registry.register(make_finish_verification_hook())
+        registry.register(
+            make_finish_verification_hook(require_unfiltered=finish_gate_require_unfiltered)
+        )
     disabled: set[str] = {str(n).strip() for n in disabled_hooks if str(n).strip()}
     warned_untrusted = False
 
@@ -907,11 +1230,18 @@ def build_hook_registry(
             max_blocks = spec.get("max_blocks", DEFAULT_FINISH_GATE_MAX_BLOCKS)
             verify_tools = spec.get("verify_tools", DEFAULT_FINISH_GATE_VERIFY_TOOLS)
             verify_pattern = spec.get("verify_command_pattern")
+            req_unfiltered = spec.get(
+                "require_unfiltered",
+                spec.get("finish_gate_require_unfiltered", finish_gate_require_unfiltered),
+            )
+            spec_filter_rules = spec.get("filter_rules")
             registry.register(
                 make_finish_verification_hook(
                     max_blocks=max_blocks,
                     verify_tools=verify_tools,
                     verify_command_pattern=str(verify_pattern) if verify_pattern else None,
+                    require_unfiltered=req_unfiltered,
+                    filter_rules=spec_filter_rules,
                 )
             )
             return
