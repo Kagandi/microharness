@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-11
+
 ### Fixed
 - **ACP `terminal/create` shell args, no-op `doom_loop` detection, `session/load` persistence/affinity, & tail-based session loading (`core/acp/`, `core/defaults.json`, `core/hooks.py`, `core/model.py`, `core/session.py`, `core/tui_session.py`, `docs/acp.md`, `docs/configuration.md`, `tests/`):**
   - Updated `AcpClientEnvironment._create_client_terminal()` to pass `"command": "/bin/bash", "args": ["-c", command]` (falling back to `"/bin/sh"` on `-32002` resource-not-found) instead of sending a raw shell string as `command`, fixing `FileNotFoundError` / `Resource not found` failures in `exec`-based ACP hosts such as Harbor.
