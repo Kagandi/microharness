@@ -6,11 +6,11 @@ from benchmarks.mini_swe import get_mini_swe_suite
 from benchmarks.runner import BenchmarkReport, run_benchmark_suite
 
 __all__ = [
-    "get_compaction_stress_suite",
-    "get_mini_swe_suite",
-    "run_benchmark_suite",
     "BenchmarkReport",
     "CsvExperimentTracker",
     "ExperimentTracker",
     "backfill_runs",
+    "get_compaction_stress_suite",
+    "get_mini_swe_suite",
+    "run_benchmark_suite",
 ]

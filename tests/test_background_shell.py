@@ -771,9 +771,10 @@ class TestBackgroundShellSecurityAndCleanup(unittest.TestCase):
                     )
 
                     class _LifecycleModel:
-                        def __init__(self, test_mode: str):
+                        def __init__(self, test_mode: str, command: str = cmd):
                             self.step = 0
                             self.mode = test_mode
+                            self.command = command
 
                         def generate(self, messages, tools):
                             self.step += 1
@@ -784,7 +785,10 @@ class TestBackgroundShellSecurityAndCleanup(unittest.TestCase):
                                         ToolCall(
                                             id="bg1",
                                             name="bg_start",
-                                            arguments={"command": cmd, "wait_seconds": 0.5},
+                                            arguments={
+                                                "command": self.command,
+                                                "wait_seconds": 0.5,
+                                            },
                                         )
                                     ],
                                 )

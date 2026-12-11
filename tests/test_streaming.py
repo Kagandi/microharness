@@ -740,9 +740,9 @@ class TestHttpChatModelStreaming(unittest.TestCase):
         for err_msg in ("Invalid model: test-model", "context_length_exceeded"):
             m = _make_model()
 
-            def fake_urlopen(_req, timeout=None, *, _msg: str = err_msg):
+            def fake_urlopen(_req, timeout=None, *, _msg: str = err_msg, _url: str = m.endpoint):
                 raise urllib.error.HTTPError(
-                    url=m.endpoint,
+                    url=_url,
                     code=400,
                     msg="Bad Request",
                     hdrs=None,

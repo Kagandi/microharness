@@ -2689,7 +2689,6 @@ class TestCliContext(unittest.TestCase):
             "calculator",
             "all",
             "deepswe-mini",
-            "calculator",
             "greeting",  # --demo choices
         }
         for choice in choices:

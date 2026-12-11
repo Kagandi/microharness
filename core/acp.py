@@ -964,7 +964,9 @@ class AcpClientEnvironment(Environment):
         except JsonRpcError as exc:
             if exc.code == JSONRPC_METHOD_NOT_FOUND:
                 return self._inner.read_file(path_str, start_line=start_line, end_line=end_line)
-            raise FileNotFoundError(f"File not found or unreadable ({path_str}): {exc.message}")
+            raise FileNotFoundError(
+                f"File not found or unreadable ({path_str}): {exc.message}"
+            ) from exc
         return self._slice_numbered_lines(content, path_str, start_line, end_line)
 
     def write_file(self, rel_path: str, content: str) -> None:
@@ -994,7 +996,7 @@ class AcpClientEnvironment(Environment):
             if exc.code == JSONRPC_METHOD_NOT_FOUND:
                 self._inner.write_file(rel_path, content)
                 return
-            raise PermissionError(f"Client failed to write '{rel_path}': {exc.message}")
+            raise PermissionError(f"Client failed to write '{rel_path}': {exc.message}") from exc
         self._diff_local.last = (str(path), old_text, content)
 
     def edit_file(
@@ -1017,7 +1019,7 @@ class AcpClientEnvironment(Environment):
         except JsonRpcError as exc:
             if exc.code == JSONRPC_METHOD_NOT_FOUND:
                 return self._inner.edit_file(rel_path, old_str, new_str, edits=edits)
-            raise FileNotFoundError(f"File not found ({rel_path}): {exc.message}")
+            raise FileNotFoundError(f"File not found ({rel_path}): {exc.message}") from exc
         if edits is not None:
             updated, message = apply_text_edits(content, edits, path_label=rel_path)
             edit_count = len(edits)
@@ -1031,7 +1033,7 @@ class AcpClientEnvironment(Environment):
                 self._inner.write_file(rel_path, updated)
                 self._diff_local.last = (str(path), content, updated)
                 return edit_count, message
-            raise PermissionError(f"Client failed to write '{rel_path}': {exc.message}")
+            raise PermissionError(f"Client failed to write '{rel_path}': {exc.message}") from exc
         self._diff_local.last = (str(path), content, updated)
         return edit_count, message
 
