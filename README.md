@@ -572,9 +572,10 @@ microharness/
 │   └── commands/       # Custom slash commands (user prompt shortcuts)
 │       └── review.md
 ├── .env.example        # Environment variable template
-├── main.py             # Runnable demonstration & CLI entrypoint
+├── main.py             # Top-level CLI entrypoint, argument parsing & interactive/batch launch
 ├── microharness/       # Top-level package exports & entrypoints (__main__.py)
 ├── benchmarks/         # SWE benchmark suites & runners
+│   ├── cli.py          # Benchmark dispatch, demo tasks & `microharness experiments` CLI
 │   ├── mini_swe.py     # 5 real-world pure-Python SWE tasks & PristineTestEvaluator
 │   ├── compaction.py   # Compaction-stress multi-module debugging suite & CompactionAwareEvaluator
 │   ├── harbor.py       # Harbor / DeepSWE-mini benchmark loader & Docker verifier adapter
@@ -589,6 +590,7 @@ microharness/
 │   ├── plugins/codex/      # External ChatGPT Codex OAuth (PKCE) & Responses API plugin (`microharness plugin install ...`)
 │   └── presets/            # Reference & benchmark agent presets (single-agent, hy4-solo, hy4-skilled, ...)
 ├── core/
+│   ├── cli/            # Subcommand CLIs (`auth.py`, `plugin.py`, `acp.py`) & shared `CliContext`
 │   ├── types.py        # Clean dataclasses (Message, StreamEvent, ToolCall, Task, Trajectory, RunResult)
 │   ├── prompts.py      # System prompt templates & prompt assembly
 │   ├── environment.py  # Workspace & bash runner (supports in-place, sandbox & Docker)
@@ -614,7 +616,12 @@ microharness/
 │   ├── commands.py     # Custom slash commands & slash-input resolution
 │   ├── discovery.py    # Hierarchical resource discovery & @file-tagging
 │   ├── interactive.py  # Interactive command router shared by the CLI session & the TUI
-│   ├── acp.py          # Zero-dependency Agent Client Protocol (ACP) stdio server
+│   ├── acp/            # Zero-dependency Agent Client Protocol (ACP) stdio server subpackage
+│   │   ├── __init__.py # Backwards-compatible ACP facade re-exports (`from core.acp import ...`)
+│   │   ├── rpc.py      # JSON-RPC 2.0 stdio transport, protocol constants & payload sanitizers
+│   │   ├── env.py      # Client-bridged AcpClientEnvironment & tool lifecycle hooks
+│   │   ├── session.py  # Per-session ACP runtime, streaming notifications & history replay
+│   │   └── server.py   # Multi-session AcpServer with declarative JSON-RPC method routing
 │   ├── session.py      # Step driver, session index, resumption & trace reconstruction
 │   ├── loop.py         # Native tool-calling loop (~40 lines)
 │   ├── evaluator.py    # Automated graders (CommandTestEvaluator, FileContentEvaluator)
@@ -629,6 +636,7 @@ microharness/
 │   └── harness.py      # Harness orchestrator wiring the chassis together
 └── tests/
     ├── test_auth_store.py  # Global auth.json storage, permissions & masking tests
+    ├── test_cli.py         # Modular subcommand CLI (core/cli/, benchmarks/cli.py) & re-export tests
     ├── test_background_shell.py # Background process lifecycle, Docker, sandbox & cleanup tests
     ├── test_codex_plugin.py     # External ChatGPT Codex plugin, git subdirectory install, catalog cache & SSE tests
     ├── test_claude_plugin.py    # External Claude subscription plugin, OAuth login, catalog cache & Messages SSE tests

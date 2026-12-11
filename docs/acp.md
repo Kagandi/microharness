@@ -1,6 +1,6 @@
 # Agent Client Protocol (ACP)
 
-`microharness` includes a zero-dependency **Agent Client Protocol (ACP)** server (`core/acp.py`) speaking newline-delimited **JSON-RPC 2.0 over `stdio`**. Editors and orchestrators such as Zed, JetBrains IDEs, and T3 Code can launch `microharness` as a headless coding agent backend while keeping [`AgentLoop`](https://github.com/Kagandi/microharness/blob/main/core/loop.py) completely protocol-agnostic.
+`microharness` includes a zero-dependency **Agent Client Protocol (ACP)** server (`core/acp/`: `rpc.py`, `env.py`, `session.py`, `server.py`, and `__init__.py` facade) speaking newline-delimited **JSON-RPC 2.0 over `stdio`**. Editors and orchestrators such as Zed, JetBrains IDEs, and T3 Code can launch `microharness` as a headless coding agent backend while keeping [`AgentLoop`](https://github.com/Kagandi/microharness/blob/main/core/loop.py) completely protocol-agnostic.
 
 ---
 

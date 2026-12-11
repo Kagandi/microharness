@@ -14,16 +14,96 @@ Demonstrates:
 from __future__ import annotations
 
 import argparse
-import getpass
 import os
 import sys
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
-from core.auth import load_auth_plugins
-from core.auth_store import get_auth_record, get_auth_store_path
+from benchmarks.cli import (
+    BENCHMARK_RUNNERS as _BENCHMARKS_RUNNERS,
+)
+from benchmarks.cli import (
+    _benchmark_metadata as _benchmark_metadata,
+)
+from benchmarks.cli import (
+    _build_experiments_arg_parser as _build_experiments_arg_parser,
+)
+from benchmarks.cli import (
+    _make_benchmark_harness_factory as _make_benchmark_harness_factory,
+)
+from benchmarks.cli import (
+    _print_experiments_table as _print_experiments_table,
+)
+from benchmarks.cli import (
+    _resolve_benchmark_jobs_and_repeat as _resolve_benchmark_jobs_and_repeat,
+)
+from benchmarks.cli import (
+    _resolve_deepswe_dataset as _resolve_deepswe_dataset,
+)
+from benchmarks.cli import (
+    _run_compaction_stress as _run_compaction_stress,
+)
+from benchmarks.cli import (
+    _run_deepswe_mini as _benchmarks_run_deepswe_mini,
+)
+from benchmarks.cli import (
+    _run_demo as _run_demo,
+)
+from benchmarks.cli import (
+    _run_mini_swe as _run_mini_swe,
+)
+from benchmarks.cli import (
+    _run_python_benchmark_suite as _run_python_benchmark_suite,
+)
+from benchmarks.cli import (
+    create_benchmark_harness_factory as create_benchmark_harness_factory,
+)
+from benchmarks.cli import (
+    create_calculator_demo as create_calculator_demo,
+)
+from benchmarks.cli import (
+    create_greeting_demo as create_greeting_demo,
+)
+from benchmarks.cli import (
+    dispatch_benchmark,
+    run_experiments_cli,
+)
+from core.auth_store import get_auth_record
+from core.cli import (
+    CliContext as CliContext,
+)
+from core.cli import (
+    load_cli_model_plugins as _load_cli_model_plugins,
+)
+from core.cli import (
+    normalize_optional_str as _normalize_optional_str,
+)
+from core.cli import (
+    print_run_summary as _print_run_summary,
+)
+from core.cli import (
+    run_acp_cli,
+    run_auth_cli,
+    run_plugin_cli,
+    serve_acp,
+)
+from core.cli import (
+    task_requires_finish_tool as _task_requires_finish_tool,
+)
+from core.cli.auth import (
+    _auth_list as _auth_list,
+)
+from core.cli.auth import (
+    _auth_login as _auth_login,
+)
+from core.cli.auth import (
+    _auth_logout as _auth_logout,
+)
+from core.cli.auth import (
+    _build_auth_arg_parser as _build_auth_arg_parser,
+)
+from core.cli.plugin import _build_plugin_arg_parser as _build_plugin_arg_parser
 from core.config import (
     ConfigLayers,
     _parse_optional_positive_number,
@@ -33,55 +113,35 @@ from core.config import (
     resolve_project_tool_trust,
 )
 from core.defaults import get_default
-from core.evaluator import CommandTestEvaluator, Evaluator, FileContentEvaluator
 from core.harness import Harness, get_default_global_dir
-from core.model import (
-    ContextWindowAwareModel,
-    MockModel,
-    Model,
-    ResettableModel,
-    seed_user_providers,
-)
+from core.model import MockModel, Model, seed_user_providers
 from core.plugins import (
     PluginContribution,
     discover_plugins,
-    format_plugin_listing,
-    install_plugin,
-    list_plugin_statuses,
-    load_model_plugins,
     load_plugin_state,
     register_plugin_cli_options,
-    remove_plugin,
-    set_plugin_enabled,
-    update_plugins,
 )
 from core.presets import (
     AgentPreset,
     discover_presets,
     format_preset_listing,
     resolve_preset,
-    resolve_preset_context_cap,
 )
-from core.protocols import AuthFlowProvider, ModelProvider
+from core.protocols import ModelProvider
 from core.providers import (
     PROVIDER_ALIASES,
     Connection,
     build_model_from_spec,
-    format_provider_auth_line,
     get_available_models_from_config,
-    inspect_provider_auth_statuses,
     load_provider_registry,
-    login_provider_credential,
-    login_provider_with_flow,
-    logout_provider_credential,
     parse_model_spec,
-    resolve_auth_flow,
-    resolve_auth_provider,
     resolve_connection,
-    resolve_model_context_tokens,
 )
-from core.types import ContentPart, RunResult, Task, ToolCall, load_image_file
-from core.usage import coerce_reported_cost, extract_reported_cost
+from core.types import ContentPart, Task, ToolCall, load_image_file
+
+_run_auth_cli = run_auth_cli
+_run_plugin_cli = run_plugin_cli
+_run_experiments_cli = run_experiments_cli
 
 
 def load_dotenv(path: str = ".env") -> None:
@@ -98,54 +158,6 @@ def load_dotenv(path: str = ".env") -> None:
         val = val.strip().strip("'\"")
         if key and key not in os.environ:
             os.environ[key] = val
-
-
-def create_calculator_demo() -> tuple[Task, Evaluator]:
-    """Demo SWE task: Failing test suite with a bug in calculator.py."""
-    task = Task(
-        id="fix_calculator_bug",
-        instruction=(
-            "The calculator suite is failing. Run the unit tests using `python -m unittest test_calculator.py`.\n"
-            "Investigate the failure, fix `calculator.py` so all tests pass (including raising ValueError on zero division),\n"
-            "and verify that the tests succeed."
-        ),
-        initial_files={
-            "calculator.py": (
-                "def add(a: float, b: float) -> float:\n    return a + b\n\n"
-                "def divide(a: float, b: float) -> float:\n    # BUG: Multiplying instead of dividing\n    return a * b\n"
-            ),
-            "test_calculator.py": (
-                "import unittest\nfrom calculator import add, divide\n\n"
-                "class TestCalculator(unittest.TestCase):\n"
-                "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n\n"
-                "    def test_divide(self):\n        self.assertEqual(divide(10, 2), 5)\n"
-                "        with self.assertRaises(ValueError):\n            divide(5, 0)\n\n"
-                "if __name__ == '__main__':\n    unittest.main()\n"
-            ),
-        },
-        max_steps=10,
-        timeout_seconds=60.0,
-    )
-    evaluator = CommandTestEvaluator(
-        command="python -m unittest test_calculator.py",
-        expected_exit_code=0,
-    )
-    return task, evaluator
-
-
-def create_greeting_demo() -> tuple[Task, Evaluator]:
-    """Lightweight 2-step demo task."""
-    task = Task(
-        id="write_greeting",
-        instruction="Create a file named greeting.txt with the content Hello from Harness using the write_file tool.",
-        max_steps=4,
-        timeout_seconds=30.0,
-    )
-    evaluator = FileContentEvaluator(
-        file_path="greeting.txt",
-        must_contain=["Hello from Harness"],
-    )
-    return task, evaluator
 
 
 def build_mock_agent_script() -> MockModel:
@@ -574,12 +586,7 @@ def _warn_unrecognized_model_flag(
     model_providers: Sequence[Any] | None = None,
     global_dir: Path | None = None,
 ) -> None:
-    """Warns when ``--model`` matches no configured alias, model id, or known provider.
-
-    A mismatch is almost always a typo, but the flag stays a usable escape hatch
-    for endpoints the registry does not know yet, so this warns instead of
-    refusing and surfaces the problem here rather than as an opaque HTTP error.
-    """
+    """Warns when ``--model`` matches no configured alias, model id, or known provider."""
     if not requested_model:
         return
     try:
@@ -636,40 +643,6 @@ def _startup_model_spec(
     return spec
 
 
-def _load_cli_model_plugins(
-    layers: ConfigLayers,
-    *,
-    global_dir: Path,
-    target_dir: Path | None = None,
-    preset: AgentPreset | None = None,
-    trust_project_tools: bool = False,
-    plugin_options: dict[str, Any] | None = None,
-) -> PluginContribution:
-    """Loads Tier 2 auth signers and model/auth plugins allowed by active config layers."""
-    load_auth_plugins(global_dir / "auth")
-    merged = layers.merged
-    raw_enable = merged.get("enable_plugins")
-    enable_plugins = bool(get_default("enable_plugins") if raw_enable is None else raw_enable)
-    raw_ep = merged.get("enable_entrypoint_plugins")
-    enable_ep = bool(get_default("enable_entrypoint_plugins") if raw_ep is None else raw_ep)
-    raw_disabled = merged.get("disabled_plugins")
-    disabled = list(raw_disabled) if isinstance(raw_disabled, list) else []
-    raw_plugins = merged.get("plugins")
-    explicit_plugins = dict(raw_plugins) if isinstance(raw_plugins, dict) else None
-    return load_model_plugins(
-        layers,
-        workspace_dir=target_dir,
-        global_dir=global_dir,
-        preset=preset,
-        trust_project_tools=trust_project_tools,
-        enable_plugins=enable_plugins,
-        enable_entrypoint_plugins=enable_ep,
-        plugin_options=plugin_options,
-        explicit_plugins=explicit_plugins,
-        disabled_plugins=disabled,
-    )
-
-
 def _resolve_model(
     args: argparse.Namespace,
     config: dict[str, Any],
@@ -680,11 +653,7 @@ def _resolve_model(
     registry: dict[str, dict[str, Any]] | None = None,
     model_providers: tuple[ModelProvider, ...] | list[ModelProvider] | None = None,
 ) -> Model:
-    """Builds the startup model from CLI flags, environment, and the provider registry.
-
-    Flag precedence (flag > environment > config file) is applied when the spec is
-    assembled here; the registry itself only ever fills in what is still missing.
-    """
+    """Builds the startup model from CLI flags, environment, and the provider registry."""
     if registry is None:
         registry = load_provider_registry(
             global_dir=global_dir,
@@ -730,542 +699,6 @@ def _resolve_model(
         global_dir=global_dir,
         model_providers=model_providers,
     )
-
-
-def _print_run_summary(result: RunResult) -> None:
-    print("=" * 60)
-    if result.eval_result:
-        print(f"Outcome: {'PASSED ✅' if result.passed else 'FAILED ❌'} (Score: {result.score})")
-    else:
-        print(f"Outcome: {'PASSED ✅' if result.passed else 'FINISHED 🏁'}")
-    print(f"Total Steps: {result.total_steps}")
-    if result.prompt_tokens or result.completion_tokens:
-        cached_info = (
-            f" ({result.cached_tokens:,} cached - {result.cache_hit_rate_pct:.1f}% hit rate)"
-            if result.cached_tokens
-            else ""
-        )
-        print(f"Tokens: {result.prompt_tokens:,} in{cached_info}, {result.completion_tokens:,} out")
-    cost_usd = coerce_reported_cost(getattr(result, "total_cost_usd", None))
-    if cost_usd is not None:
-        print(f"Cost: ${cost_usd:.4f}")
-    sub_steps = getattr(result, "subagent_steps", 0)
-    if isinstance(sub_steps, int) and not isinstance(sub_steps, bool) and sub_steps > 0:
-        sub_cost = coerce_reported_cost(getattr(result, "subagent_cost_usd", None))
-        sub_prompt = int(getattr(result, "subagent_prompt_tokens", 0) or 0)
-        sub_comp = int(getattr(result, "subagent_completion_tokens", 0) or 0)
-        sub_cost_str = f", ${sub_cost:.4f}" if sub_cost is not None else ""
-        print(f"Subagents: {sub_steps} steps ({sub_prompt:,} in, {sub_comp:,} out{sub_cost_str})")
-    if getattr(result, "escalated", False):
-        print(
-            f"Escalated: {result.escalation_reason} ({result.escalated_from} -> {result.escalated_to})"
-        )
-    print(f"Workspace: {result.workspace_path}")
-    print(f"Trace: {Path(result.trace_path).parent / 'trace.md'}")
-    if result.patch_path:
-        print(f"Patch: {result.patch_path}")
-    print("=" * 60)
-
-
-@dataclass(frozen=True)
-class CliContext:
-    """Everything the CLI resolved once and hands to each run mode."""
-
-    model: Model
-    global_dir: Path
-    runs_dir: Path
-    target_dir: Path | None = None
-    cache_ttl: str = "5m"
-    reasoning_effort: str | None = None
-    use_docker: bool = False
-    docker_image: str = "python:3.11"
-    docker_network: str | None = None
-    allow_network_tools: bool | None = None
-    include_tool_docs: bool | None = None
-    include_inspection_tools: bool | None = None
-    bash_timeout: float | None = None
-    trust_project_tools: bool = False
-    enable_code_mode: bool | None = None
-    plugin_args: dict[str, Any] = field(default_factory=dict)
-    verbose: bool = True
-    args: argparse.Namespace | None = None
-    config: dict[str, Any] = field(default_factory=dict)
-    model_spec: dict[str, Any] | None = None
-    permission_mode: str | None = None
-    docker_memory: str | None = None
-    docker_cpus: float | None = None
-    docker_pids_limit: int | None = None
-    preset: AgentPreset | None = None
-    stream: bool | None = None
-    finish_verification_gate: bool | None = None
-    max_cost_usd: float | None = None
-    max_completion_tokens: int | None = None
-    escalate_model: str | dict[str, Any] | None = None
-    escalate_reasoning_effort: str | None = None
-    escalate_on: tuple[str, ...] | None = None
-    escalate_clean_workspace: bool | None = None
-    model_providers: tuple[ModelProvider, ...] = ()
-    auth_flows: tuple[AuthFlowProvider, ...] = ()
-    plugin_provider_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
-
-    @property
-    def enable_mcp(self) -> bool | None:
-        return self.plugin_args.get("enable_mcp")
-
-    @property
-    def mcp_mode(self) -> str | None:
-        return self.plugin_args.get("mcp_mode")
-
-    def _isolated_model(self) -> Model:
-        """Builds a fresh isolated model instance for concurrent benchmark workers when possible."""
-        if self.model_spec is None:
-            return self.model
-        registry = load_provider_registry(
-            global_dir=self.global_dir,
-            project_dir=self.target_dir,
-            inline_providers=self.config.get("providers"),
-            plugin_providers=self.plugin_provider_profiles,
-        )
-        try:
-            return build_model_from_spec(
-                self.model_spec,
-                config=self.config,
-                registry=registry,
-                cache_ttl=self.cache_ttl,
-                reasoning_effort=self.reasoning_effort,
-                global_dir=self.global_dir,
-                model_providers=self.model_providers,
-            )
-        except Exception:
-            return self.model
-
-    def harness(
-        self,
-        evaluator: Evaluator | None = None,
-        sandbox: bool = True,
-        *,
-        include_workspace: bool = True,
-        isolate_model: bool = False,
-        verbose_override: bool | None = None,
-    ) -> Harness:
-        """Builds a harness for this context, resetting or isolating the model between tasks."""
-        if isolate_model:
-            active_model = self._isolated_model()
-        else:
-            active_model = self.model
-            if isinstance(active_model, ResettableModel):
-                active_model.reset()
-        harness = Harness(
-            model=active_model,
-            workspace_dir=self.target_dir if include_workspace else None,
-            global_dir=self.global_dir,
-            runs_dir=self.runs_dir,
-            sandbox=sandbox,
-            docker=self.use_docker,
-            docker_image=self.docker_image,
-            docker_network=self.docker_network,
-            allow_network_tools=self.allow_network_tools,
-            include_tool_docs=self.include_tool_docs,
-            include_inspection_tools=self.include_inspection_tools,
-            bash_timeout=self.bash_timeout,
-            evaluator=evaluator,
-            cache_ttl=self.cache_ttl,
-            reasoning_effort=self.reasoning_effort,
-            trust_project_tools=self.trust_project_tools,
-            enable_code_mode=self.enable_code_mode,
-            plugin_options=self.plugin_args,
-            model_providers=self.model_providers,
-            auth_flows=self.auth_flows,
-            plugin_provider_profiles=self.plugin_provider_profiles,
-            verbose=self.verbose if verbose_override is None else verbose_override,
-            permission_mode=self.permission_mode,
-            docker_memory=self.docker_memory,
-            docker_cpus=self.docker_cpus,
-            docker_pids_limit=self.docker_pids_limit,
-            preset=self.preset,
-            stream=self.stream,
-            finish_verification_gate=self.finish_verification_gate,
-            max_cost_usd=self.max_cost_usd,
-            max_completion_tokens=self.max_completion_tokens,
-            escalate_model=(
-                self.escalate_model
-                if self.escalate_model is not None
-                else ("" if self.config.get("escalate_model") is not None else None)
-            ),
-            escalate_reasoning_effort=(
-                self.escalate_reasoning_effort
-                if self.escalate_reasoning_effort is not None
-                else ("off" if self.config.get("escalate_reasoning_effort") is not None else None)
-            ),
-            escalate_on=self.escalate_on,
-            escalate_clean_workspace=self.escalate_clean_workspace,
-        )
-        if self.model_spec is not None:
-            harness.apply_model_context_tokens(self.model_spec)
-        return harness
-
-
-def create_benchmark_harness_factory(
-    model: Model,
-    global_dir: Path,
-    runs_dir: Path,
-    use_docker: bool = False,
-    docker_image: str | None = None,
-    cache_ttl: str | None = None,
-    reasoning_effort: str | None = None,
-    trust_project_tools: bool = False,
-    verbose: bool = True,
-    docker_network: str | None = None,
-    allow_network_tools: bool = False,
-    bash_timeout: float | None = None,
-    include_tool_docs: bool | None = None,
-    include_inspection_tools: bool | None = None,
-) -> Callable[[Evaluator], Harness]:
-    """Creates a harness factory for benchmark suites that resets ResettableModel between tasks."""
-    context = CliContext(
-        model=model,
-        global_dir=global_dir,
-        runs_dir=runs_dir,
-        cache_ttl=cache_ttl or "5m",
-        reasoning_effort=reasoning_effort,
-        use_docker=use_docker,
-        docker_image=docker_image or "python:3.11",
-        docker_network=docker_network,
-        allow_network_tools=allow_network_tools,
-        include_tool_docs=include_tool_docs,
-        include_inspection_tools=include_inspection_tools,
-        bash_timeout=bash_timeout,
-        trust_project_tools=trust_project_tools,
-        verbose=verbose,
-    )
-    return lambda evaluator: context.harness(evaluator)
-
-
-def _task_requires_finish_tool(context: CliContext) -> bool:
-    """Requires explicit finish-tool termination in autonomous runs for real models."""
-    return not isinstance(context.model, MockModel)
-
-
-def _benchmark_metadata(
-    context: CliContext,
-    *,
-    docker: bool | None = None,
-) -> dict[str, Any]:
-    """The model/version/limits summary recorded alongside a benchmark's scorecard."""
-    from datetime import datetime, timezone
-
-    from benchmarks.experiments import collect_agent_metadata, collect_subagents_summary
-
-    model = context.model
-    registry = load_provider_registry(
-        global_dir=context.global_dir,
-        project_dir=context.target_dir,
-        inline_providers=context.config.get("providers"),
-        plugin_providers=context.plugin_provider_profiles,
-    )
-    max_context_tokens = resolve_model_context_tokens(context.model_spec, context.config, registry)
-    if max_context_tokens is None and isinstance(model, ContextWindowAwareModel):
-        detected = model.get_context_window()
-        max_context_tokens = detected if type(detected) is int and detected > 0 else None
-    if max_context_tokens is None:
-        max_context_tokens = int(get_default("max_context_tokens"))
-    preset_cap = resolve_preset_context_cap(context.preset)
-    if preset_cap is not None:
-        max_context_tokens = min(max_context_tokens, preset_cap)
-    raw_trigger_ratio = context.config.get("trigger_ratio")
-    trigger_ratio = (
-        float(raw_trigger_ratio)
-        if raw_trigger_ratio is not None
-        else float(get_default("trigger_ratio"))
-    )
-    bash_timeout = (
-        context.bash_timeout
-        if context.bash_timeout is not None
-        else float(get_default("bash_timeout"))
-    )
-    agent_meta = collect_agent_metadata(context.target_dir or Path.cwd())
-    task_filter = _normalize_optional_str(getattr(context.args, "task", None))
-    meta: dict[str, Any] = {
-        "timestamp_utc": datetime.now(timezone.utc)
-        .isoformat(timespec="seconds")
-        .replace("+00:00", "Z"),
-        "harness_version": agent_meta["harness_version"],
-        "git_commit": agent_meta["git_commit"],
-        "git_dirty": agent_meta["git_dirty"],
-        "provider": (
-            getattr(context.args, "provider", None)
-            or getattr(model, "provider", None)
-            or context.config.get("provider")
-        ),
-        "model": getattr(model, "model", None) or context.config.get("model"),
-        "endpoint": getattr(model, "endpoint", None) or context.config.get("endpoint"),
-        "cache_ttl": context.cache_ttl,
-        "reasoning_effort": context.reasoning_effort,
-        "max_steps": getattr(context.args, "max_steps", None)
-        or int(context.config.get("max_steps", 30)),
-        "max_context_tokens": max_context_tokens,
-        "trigger_ratio": trigger_ratio,
-        "bash_timeout": bash_timeout,
-        "max_cost_usd": context.max_cost_usd,
-        "docker": context.use_docker if docker is None else docker,
-        "task_filter": task_filter,
-        "preset": context.preset.id if context.preset else None,
-        "subagents": collect_subagents_summary(
-            global_dir=context.global_dir,
-            target_dir=context.target_dir,
-            preset=context.preset,
-        ),
-    }
-    if context.escalate_model is not None or context.escalate_reasoning_effort is not None:
-        meta["escalate_model"] = context.escalate_model
-        meta["escalate_reasoning_effort"] = context.escalate_reasoning_effort
-        if context.escalate_on is not None:
-            meta["escalate_on"] = list(context.escalate_on)
-        if context.escalate_clean_workspace is not None:
-            meta["escalate_clean_workspace"] = context.escalate_clean_workspace
-    return meta
-
-
-def _resolve_deepswe_dataset(target_dir: Path) -> Path | None:
-    """Locates the DeepSWE task directory, preferring one inside the target project."""
-    candidate = target_dir / "datasets" / "deep-swe" / "tasks"
-    if not candidate.is_dir():
-        candidate = Path("datasets/deep-swe/tasks").resolve()
-    return candidate if candidate.is_dir() else None
-
-
-def _normalize_optional_str(value: Any) -> str | None:
-    """Strips optional string inputs and turns empty/whitespace strings into None."""
-    if not isinstance(value, str):
-        return None
-    stripped = value.strip()
-    return stripped or None
-
-
-def _resolve_positive_benchmark_int(raw: Any, default_key: str, label: str) -> int:
-    value = get_default(default_key) if raw is None else raw
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"--{label} must be a positive integer (>= 1), got {value!r}.")
-    return int(value)
-
-
-def _resolve_benchmark_jobs_and_repeat(context: CliContext) -> tuple[int, int]:
-    args = context.args
-    raw_jobs = getattr(args, "jobs", None) if args is not None else None
-    if raw_jobs is None:
-        raw_jobs = context.config.get("benchmark_jobs")
-    raw_repeat = getattr(args, "repeat", None) if args is not None else None
-    if raw_repeat is None:
-        raw_repeat = context.config.get("benchmark_repeat")
-    return (
-        _resolve_positive_benchmark_int(raw_jobs, "benchmark_jobs", "jobs"),
-        _resolve_positive_benchmark_int(raw_repeat, "benchmark_repeat", "repeat"),
-    )
-
-
-def _make_benchmark_harness_factory(
-    context: CliContext,
-    *,
-    jobs: int,
-) -> Callable[[Evaluator], Harness]:
-    if jobs > 1:
-        if context.model_spec is None:
-            print(
-                "⚠️ Warning: Model isolation requires model_spec; sharing context.model across concurrent workers.",
-                file=sys.stderr,
-            )
-        return lambda evaluator: context.harness(
-            evaluator,
-            include_workspace=False,
-            isolate_model=True,
-            verbose_override=False,
-        )
-    return lambda evaluator: context.harness(evaluator, include_workspace=False)
-
-
-def _run_python_benchmark_suite(
-    context: CliContext,
-    *,
-    suite_getter: Callable[[str | None], list[tuple[Any, Any]]],
-    suite_name: str,
-) -> None:
-    """Runs an in-repo Python benchmark suite (Mini-SWE, Compaction-Stress)."""
-    from benchmarks.experiments import CsvExperimentTracker
-    from benchmarks.runner import run_benchmark_suite
-
-    assert context.args is not None
-    args = context.args
-    jobs, repeat = _resolve_benchmark_jobs_and_repeat(context)
-    suite = suite_getter(args.task)
-    if not suite:
-        print(f"❌ No benchmark tasks found matching filter: '{args.task}'")
-        return
-
-    require_finish = _task_requires_finish_tool(context)
-    explicit_docker_net = _normalize_optional_str(getattr(args, "docker_network", None))
-    requested_net = explicit_docker_net or context.docker_network
-    docker_active_any = context.use_docker or any(bool(task.docker_image) for task, _ in suite)
-    if requested_net and not docker_active_any:
-        print(
-            "⚠️ Warning: --docker-network was specified without --docker; bash commands will run on "
-            "the host without container network isolation (network tools remain disabled).",
-            file=sys.stderr,
-        )
-
-    preset_cap = resolve_preset_context_cap(context.preset)
-    for task, _ in suite:
-        if args.max_steps:
-            task.max_steps = args.max_steps
-        if preset_cap is not None and task.max_context_tokens is not None:
-            task.max_context_tokens = preset_cap
-        if args.timeout:
-            task.timeout_seconds = args.timeout
-        if require_finish:
-            task.require_finish_tool = True
-        task.allow_network_tools = False
-        if explicit_docker_net:
-            task.docker_network = explicit_docker_net
-        elif context.use_docker or task.docker_image:
-            task.docker_network = task.docker_network or context.docker_network or "none"
-        if context.bash_timeout is not None:
-            task.bash_timeout = context.bash_timeout
-        if context.max_cost_usd is not None:
-            task.max_cost_usd = context.max_cost_usd
-
-    meta = _benchmark_metadata(context, docker=docker_active_any)
-    if jobs > 1:
-        meta["jobs"] = jobs
-    if repeat > 1:
-        meta["repeat"] = repeat
-
-    run_benchmark_suite(
-        harness_factory=_make_benchmark_harness_factory(context, jobs=jobs),
-        tasks=suite,
-        suite_name=suite_name,
-        output_dir=context.runs_dir,
-        verbose=True,
-        resume=bool(args.resume),
-        config=meta,
-        tracker=CsvExperimentTracker(context.global_dir),
-        jobs=jobs,
-        repeat=repeat,
-    )
-
-
-def _run_mini_swe(context: CliContext) -> None:
-    """Runs the bundled Mini-SWE suite."""
-    from benchmarks.mini_swe import get_mini_swe_suite
-
-    _run_python_benchmark_suite(
-        context,
-        suite_getter=lambda task_filter: get_mini_swe_suite(task_filter=task_filter),
-        suite_name="Mini-SWE",
-    )
-
-
-def _run_compaction_stress(context: CliContext) -> None:
-    """Runs the bundled Compaction-Stress debugging suite."""
-    from benchmarks.compaction import get_compaction_stress_suite
-
-    _run_python_benchmark_suite(
-        context,
-        suite_getter=lambda task_filter: get_compaction_stress_suite(task_filter=task_filter),
-        suite_name="Compaction-Stress",
-    )
-
-
-def _run_deepswe_mini(context: CliContext) -> None:
-    """Runs the DeepSWE-mini suite from the on-disk dataset."""
-    from benchmarks.experiments import CsvExperimentTracker
-    from benchmarks.harbor import get_deepswe_mini_suite
-    from benchmarks.runner import run_benchmark_suite
-
-    assert context.args is not None
-    args = context.args
-    jobs, repeat = _resolve_benchmark_jobs_and_repeat(context)
-    dataset_dir = _resolve_deepswe_dataset(context.target_dir or Path.cwd())
-    if dataset_dir is None:
-        print("❌ DeepSWE dataset not found at datasets/deep-swe/tasks")
-        print(
-            "Tip: Run `git clone --depth 1 https://github.com/datacurve-ai/deep-swe "
-            "datasets/deep-swe` to download tasks."
-        )
-        return
-
-    max_steps = args.max_steps or int(context.config.get("max_steps", 30))
-    timeout_seconds = args.timeout or (max_steps * 30.0 if max_steps > 30 else 900.0)
-    suite = get_deepswe_mini_suite(
-        dataset_dir=dataset_dir,
-        task_filter=args.task,
-        max_steps=max_steps,
-        timeout_seconds=timeout_seconds,
-    )
-    if not suite:
-        print(f"❌ No DeepSWE tasks found matching filter: '{args.task}'")
-        return
-
-    require_finish = _task_requires_finish_tool(context)
-    explicit_docker_net = _normalize_optional_str(getattr(args, "docker_network", None))
-    for task, _ in suite:
-        if require_finish:
-            task.require_finish_tool = True
-        task.allow_network_tools = False
-        if explicit_docker_net:
-            task.docker_network = explicit_docker_net
-        elif not task.docker_network:
-            task.docker_network = context.docker_network or "none"
-        if context.bash_timeout is not None:
-            task.bash_timeout = context.bash_timeout
-        if context.max_cost_usd is not None:
-            task.max_cost_usd = context.max_cost_usd
-
-    meta = _benchmark_metadata(context, docker=True)
-    if jobs > 1:
-        meta["jobs"] = jobs
-    if repeat > 1:
-        meta["repeat"] = repeat
-
-    run_benchmark_suite(
-        harness_factory=_make_benchmark_harness_factory(context, jobs=jobs),
-        tasks=suite,
-        suite_name="DeepSWE-mini",
-        output_dir=context.runs_dir,
-        verbose=True,
-        resume=bool(args.resume),
-        config=meta,
-        tracker=CsvExperimentTracker(context.global_dir),
-        jobs=jobs,
-        repeat=repeat,
-    )
-
-
-def _run_demo(context: CliContext, name: str) -> None:
-    """Runs one of the built-in single-task demos."""
-    task, evaluator = create_calculator_demo() if name == "calculator" else create_greeting_demo()
-    if _task_requires_finish_tool(context):
-        task.require_finish_tool = True
-    _print_run_summary(context.harness(evaluator, include_workspace=False).run(task))
-
-
-BENCHMARK_RUNNERS: dict[str, Callable[[CliContext], None]] = {
-    "mini-swe": _run_mini_swe,
-    "compaction-stress": _run_compaction_stress,
-    "all": _run_mini_swe,
-    "deepswe-mini": _run_deepswe_mini,
-    "calculator": lambda ctx: _run_demo(ctx, "calculator"),
-    "greeting": lambda ctx: _run_demo(ctx, "greeting"),
-}
-
-
-def _dispatch_benchmark(context: CliContext) -> bool:
-    """Runs the requested benchmark suite or demo. Returns False when none was requested."""
-    assert context.args is not None
-    choice = context.args.benchmark or context.args.demo
-    runner = BENCHMARK_RUNNERS.get(choice) if choice else None
-    if runner is None:
-        return False
-    runner(context)
-    return True
 
 
 def _resolve_cli_model_environment(
@@ -1375,12 +808,7 @@ def _list_models_cli(args: argparse.Namespace) -> None:
 
 
 def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
-    """Resolves directories, configuration layers, and the model, in precedence order.
-
-    Explicit flags beat environment variables, which beat the project config file,
-    which beats the user's global config file. The harness re-applies the same
-    cascade to its own settings, so this only has to resolve what the CLI needs.
-    """
+    """Resolves directories, configuration layers, and the model, in precedence order."""
     (
         target_dir,
         global_dir,
@@ -1578,628 +1006,20 @@ def _run_single_task(context: CliContext, parser: argparse.ArgumentParser) -> No
     _print_run_summary(harness.run(task))
 
 
-def _build_auth_arg_parser() -> argparse.ArgumentParser:
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument(
-        "--global-dir",
-        default=argparse.SUPPRESS,
-        help="Global configuration and credentials directory (default: ~/.microharness)",
-    )
-    common.add_argument(
-        "-d",
-        "--dir",
-        default=argparse.SUPPRESS,
-        help="Target project directory for project providers.json (default: '.')",
-    )
-
-    parser = argparse.ArgumentParser(
-        prog="microharness auth",
-        description="Manage global per-provider API credentials in ~/.microharness/auth.json.",
-        parents=[common],
-    )
-    subparsers = parser.add_subparsers(dest="auth_command", metavar="command")
-
-    login_parser = subparsers.add_parser(
-        "login",
-        parents=[common],
-        help="Store or update an API key for a provider in auth.json",
-    )
-    login_parser.add_argument(
-        "provider",
-        nargs="?",
-        default=None,
-        help="Provider name or alias (e.g. openrouter, vercel, google-ai-studio, openai, anthropic)",
-    )
-
-    subparsers.add_parser(
-        "list",
-        parents=[common],
-        help="List providers and credential status/source without revealing secrets",
-    )
-
-    logout_parser = subparsers.add_parser(
-        "logout",
-        parents=[common],
-        help="Remove stored credentials for a provider from auth.json",
-    )
-    logout_parser.add_argument(
-        "provider",
-        help="Provider name or alias to remove from auth.json",
-    )
-    return parser
+def _run_deepswe_mini(context: CliContext) -> None:
+    """Runs the DeepSWE-mini suite, preserving ``main._resolve_deepswe_dataset`` patchability."""
+    _benchmarks_run_deepswe_mini(context, dataset_resolver=_resolve_deepswe_dataset)
 
 
-def _auth_login(
-    provider_arg: str | None,
-    global_dir: Path,
-    registry: dict[str, dict[str, Any]],
-    config: dict[str, Any],
-    *,
-    auth_flows: tuple[AuthFlowProvider, ...] | list[AuthFlowProvider] | None = None,
-) -> int:
-    statuses = inspect_provider_auth_statuses(registry, config, global_dir, auth_flows=auth_flows)
-    if not provider_arg:
-        print("Available providers:")
-        for index, entry in enumerate(statuses, start=1):
-            print(format_provider_auth_line(entry, index=index))
-        try:
-            chosen = input("Select provider (name or number): ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print("\nAborted.", file=sys.stderr)
-            return 1
-        if not chosen:
-            print("❌ Aborted: no provider selected.", file=sys.stderr)
-            return 1
-        provider_arg = chosen
-
-    ok, canonical, error = resolve_auth_provider(
-        provider_arg,
-        registry,
-        config,
-        global_dir,
-        statuses=statuses,
-        auth_flows=auth_flows,
-    )
-    if not ok:
-        print(f"❌ {error}", file=sys.stderr)
-        return 1
-
-    flow = resolve_auth_flow(canonical, auth_flows)
-    if flow is not None:
-        saved, _, message = login_provider_with_flow(
-            canonical,
-            flow,
-            registry=registry,
-            config=config,
-            global_dir=global_dir,
-            prompt_fn=input,
-            secret_fn=getpass.getpass,
-        )
-        if not saved:
-            print(f"❌ {message}", file=sys.stderr)
-            return 1
-        print(f"✅ {message}")
-        return 0
-
-    try:
-        api_key = getpass.getpass(f"API key for {canonical}: ")
-    except (EOFError, KeyboardInterrupt):
-        print("\nAborted.", file=sys.stderr)
-        return 1
-
-    saved, _, message = login_provider_credential(
-        canonical,
-        api_key,
-        registry=registry,
-        config=config,
-        global_dir=global_dir,
-    )
-    if not saved:
-        print(f"❌ {message}", file=sys.stderr)
-        return 1
-    print(f"✅ {message}")
-    return 0
+BENCHMARK_RUNNERS: dict[str, Callable[[CliContext], None]] = {
+    **_BENCHMARKS_RUNNERS,
+    "deepswe-mini": _run_deepswe_mini,
+}
 
 
-def _auth_list(
-    global_dir: Path,
-    registry: dict[str, dict[str, Any]],
-    config: dict[str, Any],
-    *,
-    auth_flows: tuple[AuthFlowProvider, ...] | list[AuthFlowProvider] | None = None,
-) -> int:
-    auth_path = get_auth_store_path(global_dir)
-    exists_label = "exists" if auth_path and auth_path.is_file() else "not created yet"
-    print(f"Credential store: {auth_path} ({exists_label})")
-    for entry in inspect_provider_auth_statuses(
-        registry, config, global_dir, auth_flows=auth_flows
-    ):
-        print(format_provider_auth_line(entry))
-    return 0
-
-
-def _auth_logout(
-    provider_arg: str,
-    global_dir: Path,
-    registry: dict[str, dict[str, Any]],
-    config: dict[str, Any] | None = None,
-) -> int:
-    ok, removed, _, message = logout_provider_credential(
-        provider_arg,
-        registry=registry,
-        config=config,
-        global_dir=global_dir,
-    )
-    if not ok:
-        print(f"❌ {message}", file=sys.stderr)
-        return 1
-    prefix = "✅" if removed else "ℹ️ "
-    print(f"{prefix} {message}")
-    return 0
-
-
-def _run_auth_cli(argv: list[str]) -> int:
-    parser = _build_auth_arg_parser()
-    args = parser.parse_args(argv)
-    if not args.auth_command:
-        parser.print_help()
-        return 0
-
-    raw_global = getattr(args, "global_dir", None)
-    raw_dir = getattr(args, "dir", ".")
-    global_dir = Path(raw_global).resolve() if raw_global else get_default_global_dir()
-    target_dir = Path(raw_dir).resolve()
-
-    layers = ConfigLayers.load(global_dir, target_dir)
-    config = layers.merged
-    trust_project_tools, _ = resolve_project_tool_trust(
-        getattr(args, "trust_project_tools", None), layers
-    )
-    model_contrib = _load_cli_model_plugins(
-        layers,
-        global_dir=global_dir,
-        target_dir=target_dir,
-        trust_project_tools=trust_project_tools,
-    )
-    registry = load_provider_registry(
-        global_dir=global_dir,
-        project_dir=target_dir,
-        inline_providers=config.get("providers"),
-        plugin_providers=model_contrib.provider_profiles,
-    )
-    auth_flows = tuple(model_contrib.auth_flows)
-
-    if args.auth_command == "login":
-        return _auth_login(args.provider, global_dir, registry, config, auth_flows=auth_flows)
-    if args.auth_command == "list":
-        return _auth_list(global_dir, registry, config, auth_flows=auth_flows)
-    if args.auth_command == "logout":
-        return _auth_logout(args.provider, global_dir, registry, config)
-    parser.print_help()
-    return 1
-
-
-def _build_experiments_arg_parser() -> argparse.ArgumentParser:
-    from benchmarks.experiments import DEFAULT_LIST_LIMIT
-
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument(
-        "--global-dir",
-        default=argparse.SUPPRESS,
-        help="Global directory storing experiments.csv (default: ~/.microharness)",
-    )
-    common.add_argument(
-        "--runs-dir",
-        default=argparse.SUPPRESS,
-        help="Runs root directory to scan (default: <global-dir>/runs)",
-    )
-
-    parser = argparse.ArgumentParser(
-        prog="microharness experiments",
-        description="Inspect and backfill central experiment CSV logs.",
-        parents=[common],
-    )
-    subparsers = parser.add_subparsers(dest="experiments_command", metavar="command")
-
-    subparsers.add_parser(
-        "backfill",
-        parents=[common],
-        help="Import existing *_report.json benchmark runs into experiments.csv and experiments_tasks.csv",
-    )
-    list_parser = subparsers.add_parser(
-        "list",
-        parents=[common],
-        help="Display tracked benchmark runs from experiments.csv",
-    )
-    list_parser.add_argument(
-        "--limit",
-        type=int,
-        default=DEFAULT_LIST_LIMIT,
-        help=f"Maximum number of runs to display (default: {DEFAULT_LIST_LIMIT})",
-    )
-    export_parser = subparsers.add_parser(
-        "export",
-        parents=[common],
-        help="Render sanitized Markdown benchmark tables (and optionally update docs/benchmarks.md)",
-    )
-    export_parser.add_argument(
-        "--suite",
-        default=None,
-        help="Filter runs by suite name (e.g. 'DeepSWE-mini', 'Mini-SWE')",
-    )
-    export_parser.add_argument(
-        "--run",
-        dest="runs",
-        action="append",
-        default=None,
-        help="Run name, run_id, or merged cohort (LABEL=R1,R2 or R1+R2) to include in order (repeatable)",
-    )
-    export_parser.add_argument(
-        "--min-tasks",
-        type=int,
-        default=1,
-        help="Minimum task count for included runs (default: 1)",
-    )
-    export_parser.add_argument(
-        "--limit",
-        type=int,
-        default=DEFAULT_LIST_LIMIT,
-        help=f"Maximum number of runs to export (default: {DEFAULT_LIST_LIMIT})",
-    )
-    export_parser.add_argument(
-        "--no-tasks",
-        action="store_true",
-        help="Omit the per-task breakdown matrix",
-    )
-    export_parser.add_argument(
-        "--write",
-        default=None,
-        help="Update the BENCHMARK_RESULTS block inside a Markdown file (e.g. docs/benchmarks.md)",
-    )
-    export_parser.add_argument(
-        "--write-svg",
-        default=None,
-        help="Write a progression SVG chart to a file (e.g. docs/assets/deepswe_progression.svg)",
-    )
-    export_parser.add_argument(
-        "--svg-title",
-        default=None,
-        help="Optional custom title for the --write-svg chart",
-    )
-    return parser
-
-
-def _print_experiments_table(rows: list[dict[str, str]], csv_path: Path) -> None:
-    if not rows:
-        print(f"No experiments recorded yet in {csv_path}.")
-        return
-    show_preset = any(bool(r.get("preset")) for r in rows)
-    show_cost = any(extract_reported_cost(r) is not None for r in rows)
-    print(f"\nExperiments ({csv_path}):\n")
-    preset_hdr = f"{'Preset':<18} " if show_preset else ""
-    cost_hdr = f"{'Cost':<9} " if show_cost else ""
-    header = (
-        f"{'Date (UTC)':<20} {'Run Name':<28} {'Suite':<13} {preset_hdr}{'Ver':<7} "
-        f"{'Model':<26} {'Pass':<7} {'Score':<6} {'Steps':<6} {cost_hdr}{'Time'}"
-    )
-    print(header)
-    print("-" * len(header))
-    for r in rows:
-        ts = r.get("timestamp_utc", "")[:19]
-        name = r.get("run_name", "")[:27]
-        suite = r.get("suite_name", "")[:12]
-        preset_col = f"{(r.get('preset') or '-')[:17]:<18} " if show_preset else ""
-        ver = (r.get("harness_version") or "-")[:6]
-        model = (r.get("model") or "-")[:25]
-        passed = f"{r.get('passed_tasks', '0')}/{r.get('total_tasks', '0')}"
-        score = r.get("mean_score", "")[:6]
-        steps = r.get("total_steps", "")[:5]
-        cost_val = extract_reported_cost(r)
-        cost_col = f"{f'${cost_val:.4f}' if cost_val is not None else '-':<9} " if show_cost else ""
-        dur = f"{float(r['duration_s']):.1f}s" if r.get("duration_s") else "-"
-        print(
-            f"{ts:<20} {name:<28} {suite:<13} {preset_col}{ver:<7} "
-            f"{model:<26} {passed:<7} {score:<6} {steps:<6} {cost_col}{dur}"
-        )
-    print()
-
-
-def _run_experiments_cli(argv: list[str]) -> int:
-    from benchmarks.experiments import (
-        CsvExperimentTracker,
-        backfill_runs,
-        format_experiments_markdown,
-        format_experiments_svg,
-        load_experiment_runs,
-        resolve_export_data,
-        update_markdown_results_block,
-    )
-
-    parser = _build_experiments_arg_parser()
-    args = parser.parse_args(argv)
-    if not getattr(args, "experiments_command", None):
-        parser.print_help()
-        return 1
-
-    global_dir = (
-        Path(args.global_dir).resolve()
-        if getattr(args, "global_dir", None)
-        else get_default_global_dir()
-    )
-    runs_dir = (
-        Path(args.runs_dir).resolve()
-        if getattr(args, "runs_dir", None)
-        else (global_dir / "runs").resolve()
-    )
-    tracker = CsvExperimentTracker(global_dir)
-
-    if args.experiments_command == "backfill":
-        count = backfill_runs(runs_dir, tracker)
-        print(f"Imported {count} benchmark run(s) from {runs_dir} into {tracker.runs_csv_path}")
-        return 0
-    if args.experiments_command == "list":
-        rows = load_experiment_runs(tracker.runs_csv_path, limit=args.limit)
-        _print_experiments_table(rows, tracker.runs_csv_path)
-        return 0
-    if args.experiments_command == "export":
-        try:
-            runs, task_rows = resolve_export_data(
-                tracker.runs_csv_path,
-                tracker.tasks_csv_path,
-                suite=args.suite,
-                run_names=args.runs,
-                min_tasks=args.min_tasks,
-                limit=args.limit,
-                include_tasks=not args.no_tasks,
-            )
-        except ValueError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
-        rendered = format_experiments_markdown(
-            runs,
-            task_rows,
-            include_tasks=not args.no_tasks,
-        )
-        if args.write:
-            try:
-                update_markdown_results_block(args.write, rendered)
-            except (OSError, ValueError) as exc:
-                print(f"Error: {exc}", file=sys.stderr)
-                return 1
-            print(f"Updated {args.write} with {len(runs)} benchmark run(s).")
-        if args.write_svg:
-            try:
-                svg_content = format_experiments_svg(runs, title=args.svg_title)
-                svg_target = Path(args.write_svg)
-                svg_target.parent.mkdir(parents=True, exist_ok=True)
-                svg_target.write_text(svg_content, encoding="utf-8")
-            except OSError as exc:
-                print(f"Error: {exc}", file=sys.stderr)
-                return 1
-            print(f"Updated {args.write_svg} SVG chart with {len(runs)} benchmark run(s).")
-        if not args.write and not args.write_svg:
-            print(rendered)
-        return 0
-
-    parser.print_help()
-    return 1
-
-
-def _build_plugin_arg_parser() -> argparse.ArgumentParser:
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument(
-        "--global-dir",
-        default=argparse.SUPPRESS,
-        help="Global configuration and plugins directory (default: ~/.microharness)",
-    )
-    common.add_argument(
-        "-d",
-        "--dir",
-        default=argparse.SUPPRESS,
-        help="Target project directory (default: '.')",
-    )
-
-    parser = argparse.ArgumentParser(
-        prog="microharness plugin",
-        description="Install, list, enable, disable, update, or remove plugins.",
-        parents=[common],
-    )
-    subparsers = parser.add_subparsers(dest="plugin_command", metavar="command")
-
-    list_parser = subparsers.add_parser(
-        "list",
-        aliases=["ls"],
-        parents=[common],
-        help="List discovered plugins and their status",
-    )
-    list_parser.add_argument(
-        "--trust-project-tools",
-        action="store_true",
-        default=None,
-        help="Treat project plugins as trusted when reporting status",
-    )
-    list_parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Output plugin status list as JSON",
-    )
-
-    install_parser = subparsers.add_parser(
-        "install",
-        parents=[common],
-        help="Install a plugin from a git URL or local directory",
-    )
-    install_parser.add_argument("source", help="Git URL or local plugin directory path")
-    install_parser.add_argument("--name", default=None, help="Override installed plugin ID")
-    install_parser.add_argument("--ref", default=None, help="Git branch or tag to install")
-    install_parser.add_argument(
-        "--project",
-        action="store_true",
-        help="Install into <workspace>/.microharness/plugins instead of ~/.microharness/plugins",
-    )
-    install_parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Overwrite an existing plugin with the same name",
-    )
-
-    enable_parser = subparsers.add_parser(
-        "enable",
-        parents=[common],
-        help="Enable a discovered plugin",
-    )
-    enable_parser.add_argument("name", help="Plugin ID to enable")
-    enable_parser.add_argument(
-        "--project",
-        action="store_true",
-        help="Persist state in <workspace>/.microharness/plugins.json",
-    )
-
-    disable_parser = subparsers.add_parser(
-        "disable",
-        parents=[common],
-        help="Disable a discovered plugin",
-    )
-    disable_parser.add_argument("name", help="Plugin ID to disable")
-    disable_parser.add_argument(
-        "--project",
-        action="store_true",
-        help="Persist state in <workspace>/.microharness/plugins.json",
-    )
-
-    update_parser = subparsers.add_parser(
-        "update",
-        parents=[common],
-        help="Update installed plugin(s) from their recorded source",
-    )
-    update_parser.add_argument("name", nargs="?", default=None, help="Plugin ID to update")
-    update_parser.add_argument("--all", action="store_true", help="Update all installed plugins")
-    update_parser.add_argument(
-        "--project",
-        action="store_true",
-        help="Update project-scoped plugins instead of global plugins",
-    )
-
-    remove_parser = subparsers.add_parser(
-        "remove",
-        aliases=["uninstall"],
-        parents=[common],
-        help="Remove an installed plugin",
-    )
-    remove_parser.add_argument("name", help="Plugin ID to remove")
-    remove_parser.add_argument(
-        "--project",
-        action="store_true",
-        help="Remove from <workspace>/.microharness/plugins instead of global plugins",
-    )
-    return parser
-
-
-def _run_plugin_cli(argv: list[str]) -> int:
-    import json
-
-    parser = _build_plugin_arg_parser()
-    args = parser.parse_args(argv)
-    cmd = getattr(args, "plugin_command", None)
-    if not cmd:
-        parser.print_help()
-        return 1
-
-    global_dir = (
-        Path(args.global_dir).resolve()
-        if getattr(args, "global_dir", None)
-        else get_default_global_dir()
-    )
-    workspace = Path(getattr(args, "dir", ".")).resolve()
-    layers = ConfigLayers.load(global_dir, workspace)
-    trust_project, _ = resolve_project_tool_trust(
-        getattr(args, "trust_project_tools", None), layers
-    )
-    enable_ep = bool(layers.merged.get("enable_entrypoint_plugins", False))
-
-    if cmd in ("list", "ls"):
-        statuses = list_plugin_statuses(
-            workspace=workspace,
-            global_dir=global_dir,
-            layers=layers,
-            trust_project_tools=trust_project,
-            enable_entrypoint_plugins=enable_ep,
-        )
-        if getattr(args, "json", False):
-            payload = [
-                {
-                    "id": s.id,
-                    "name": s.name,
-                    "version": s.version,
-                    "description": s.description,
-                    "scope": s.scope,
-                    "path": str(s.path),
-                    "enabled": s.enabled,
-                    "trusted": s.trusted,
-                    "source": s.source,
-                }
-                for s in statuses
-            ]
-            print(json.dumps(payload, indent=2))
-        else:
-            print(format_plugin_listing(statuses))
-        return 0
-
-    try:
-        if cmd == "install":
-            res = install_plugin(
-                args.source,
-                global_dir=global_dir,
-                workspace=workspace,
-                project=args.project,
-                name=args.name,
-                ref=args.ref,
-                force=args.force,
-            )
-            print(f"✅ Installed plugin '{res.id}' [{res.scope}] at {res.path}")
-            return 0
-
-        if cmd in ("enable", "disable"):
-            enabled = cmd == "enable"
-            st = set_plugin_enabled(
-                args.name,
-                enabled,
-                global_dir=global_dir,
-                workspace=workspace,
-                project=args.project,
-                enable_entrypoint_plugins=enable_ep,
-            )
-            verb = "Enabled" if enabled else "Disabled"
-            print(f"✅ {verb} plugin '{st.id}' ({'project' if args.project else 'global'}).")
-            return 0
-
-        if cmd == "update":
-            results = update_plugins(
-                args.name,
-                all_plugins=args.all,
-                global_dir=global_dir,
-                workspace=workspace,
-                project=args.project,
-            )
-            for res in results:
-                print(f"✅ Updated plugin '{res.id}' [{res.scope}] at {res.path}")
-            return 0
-
-        if cmd in ("remove", "uninstall"):
-            removed = remove_plugin(
-                args.name,
-                global_dir=global_dir,
-                workspace=workspace,
-                project=args.project,
-            )
-            print(f"✅ Removed plugin '{args.name}' from {removed}")
-            return 0
-    except Exception as exc:
-        print(f"❌ {exc}", file=sys.stderr)
-        return 1
-
-    parser.print_help()
-    return 1
+def _dispatch_benchmark(context: CliContext) -> bool:
+    """Runs the requested benchmark suite or demo. Returns False when none was requested."""
+    return dispatch_benchmark(context, runners=BENCHMARK_RUNNERS)
 
 
 def _run_acp_cli(
@@ -2210,155 +1030,25 @@ def _run_acp_cli(
     stderr: TextIO | None = None,
 ) -> None:
     """Starts the ACP stdio JSON-RPC 2.0 server, routing all diagnostics to stderr."""
-    from core.acp import DEFAULT_ACP_MAX_STEPS_PER_TURN, AcpServer
-    from core.model import HttpChatModel
-
-    rpc_in = stdin if stdin is not None else sys.stdin
-    rpc_out = stdout if stdout is not None else sys.stdout
-    err_out = stderr if stderr is not None else sys.stderr
-
-    prev_stdout = sys.stdout
-    sys.stdout = err_out
-    try:
-        context = _resolve_cli_context(args)
-        sandbox = bool(args.sandbox or context.config.get("sandbox", False))
-        configured_max_steps = getattr(args, "max_steps", None) or context.config.get("max_steps")
-        max_steps_per_turn = (
-            int(configured_max_steps) if configured_max_steps else DEFAULT_ACP_MAX_STEPS_PER_TURN
-        )
-
-        def _harness_factory(cwd: Path, mcp_servers: dict[str, dict[str, Any]]) -> Harness:
-            session_model: Model = context.model
-            if (
-                isinstance(context.model, HttpChatModel) or bool(context.model_providers)
-            ) and context.model_spec is not None:
-                layers = ConfigLayers.load(
-                    context.global_dir,
-                    cwd,
-                    preset_config=context.preset.config if context.preset else None,
-                    preset_scope=context.preset.scope if context.preset else "global",
-                    inherit_global=context.preset.inherit_global if context.preset else True,
-                    inherit_project=context.preset.inherit_project if context.preset else True,
-                )
-                cfg = layers.merged
-                if cwd != context.target_dir:
-                    sess_contrib = _load_cli_model_plugins(
-                        layers,
-                        global_dir=context.global_dir,
-                        target_dir=cwd,
-                        preset=context.preset,
-                        trust_project_tools=context.trust_project_tools,
-                        plugin_options=context.plugin_args,
-                    )
-                    sess_profiles = {k: dict(v) for k, v in sess_contrib.provider_profiles.items()}
-                    sess_model_providers = tuple(sess_contrib.model_providers)
-                    sess_auth_flows = tuple(sess_contrib.auth_flows)
-                else:
-                    sess_profiles = context.plugin_provider_profiles
-                    sess_model_providers = context.model_providers
-                    sess_auth_flows = context.auth_flows
-                registry = load_provider_registry(
-                    global_dir=context.global_dir,
-                    project_dir=cwd,
-                    inline_providers=cfg.get("providers"),
-                    plugin_providers=sess_profiles,
-                )
-                try:
-                    session_model = build_model_from_spec(
-                        context.model_spec,
-                        config=cfg,
-                        registry=registry,
-                        cache_ttl=context.cache_ttl,
-                        reasoning_effort=context.reasoning_effort,
-                        global_dir=context.global_dir,
-                        model_providers=sess_model_providers,
-                    )
-                except Exception:
-                    session_model = context.model
-            elif isinstance(context.model, ResettableModel):
-                context.model.reset()
-                sess_profiles = context.plugin_provider_profiles
-                sess_model_providers = context.model_providers
-                sess_auth_flows = context.auth_flows
-            else:
-                sess_profiles = context.plugin_provider_profiles
-                sess_model_providers = context.model_providers
-                sess_auth_flows = context.auth_flows
-
-            harness = Harness(
-                model=session_model,
-                workspace_dir=cwd,
-                global_dir=context.global_dir,
-                runs_dir=context.runs_dir,
-                sandbox=sandbox,
-                docker=context.use_docker,
-                docker_image=context.docker_image,
-                docker_network=context.docker_network,
-                allow_network_tools=context.allow_network_tools,
-                include_tool_docs=context.include_tool_docs,
-                include_inspection_tools=context.include_inspection_tools,
-                bash_timeout=context.bash_timeout,
-                cache_ttl=context.cache_ttl,
-                reasoning_effort=context.reasoning_effort,
-                trust_project_tools=context.trust_project_tools,
-                enable_code_mode=context.enable_code_mode,
-                plugin_options=context.plugin_args,
-                model_providers=sess_model_providers,
-                auth_flows=sess_auth_flows,
-                plugin_provider_profiles=sess_profiles,
-                mcp_servers=mcp_servers or None,
-                permission_mode=context.permission_mode,
-                docker_memory=context.docker_memory,
-                docker_cpus=context.docker_cpus,
-                docker_pids_limit=context.docker_pids_limit,
-                preset=context.preset,
-                stream=context.stream,
-                require_finish_tool=_task_requires_finish_tool(context),
-                finish_verification_gate=context.finish_verification_gate,
-                max_cost_usd=context.max_cost_usd,
-                escalate_model=context.escalate_model,
-                escalate_reasoning_effort=context.escalate_reasoning_effort,
-                escalate_on=context.escalate_on,
-                escalate_clean_workspace=context.escalate_clean_workspace,
-                verbose=False,
-            )
-            if context.model_spec is not None:
-                harness.apply_model_context_tokens(
-                    context.model_spec,
-                    cfg=harness.merged_config,
-                    registry=harness.provider_registry,
-                )
-            return harness
-
-        server = AcpServer(
-            stdin=rpc_in,
-            stdout=rpc_out,
-            stderr=err_out,
-            harness_factory=_harness_factory,
-            default_cwd=context.target_dir,
-            runs_dir=context.runs_dir,
-            max_steps_per_turn=max_steps_per_turn,
-        )
-        server.serve_forever()
-    finally:
-        sys.stdout = prev_stdout
+    serve_acp(
+        args,
+        context_resolver=_resolve_cli_context,
+        stdin=stdin,
+        stdout=stdout,
+        stderr=stderr,
+    )
 
 
 def main(argv: list[str] | None = None) -> None:
     load_dotenv()
     raw_argv = sys.argv[1:] if argv is None else list(argv)
-    if raw_argv and raw_argv[0] == "plugin":
-        exit_code = _run_plugin_cli(raw_argv[1:])
-        if exit_code != 0:
-            sys.exit(exit_code)
-        return
-    if raw_argv and raw_argv[0] == "auth":
-        exit_code = _run_auth_cli(raw_argv[1:])
-        if exit_code != 0:
-            sys.exit(exit_code)
-        return
-    if raw_argv and raw_argv[0] == "experiments":
-        exit_code = _run_experiments_cli(raw_argv[1:])
+    subcommand_handlers: dict[str, Callable[[Sequence[str]], int]] = {
+        "plugin": _run_plugin_cli,
+        "auth": _run_auth_cli,
+        "experiments": _run_experiments_cli,
+    }
+    if raw_argv and raw_argv[0] in subcommand_handlers:
+        exit_code = subcommand_handlers[raw_argv[0]](raw_argv[1:])
         if exit_code != 0:
             sys.exit(exit_code)
         return
@@ -2369,14 +1059,13 @@ def main(argv: list[str] | None = None) -> None:
     is_acp = acp_subcommand or ("--acp" in effective_argv)
 
     if is_acp and not is_help:
-        prev_stdout = sys.stdout
-        sys.stdout = sys.stderr
-        try:
-            parser = _build_arg_parser(effective_argv)
-            args = parser.parse_args(effective_argv)
-            _run_acp_cli(args, stdout=prev_stdout)
-        finally:
-            sys.stdout = prev_stdout
+        exit_code = run_acp_cli(
+            effective_argv,
+            parser_factory=_build_arg_parser,
+            context_resolver=_resolve_cli_context,
+        )
+        if exit_code != 0:
+            sys.exit(exit_code)
         return
 
     parser = _build_arg_parser(effective_argv)
@@ -2408,7 +1097,7 @@ def main(argv: list[str] | None = None) -> None:
         )
         sys.exit(1)
 
-    from core.model import HttpChatModel, MockModel
+    from core.model import HttpChatModel
 
     conn = (
         Connection(

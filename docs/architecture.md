@@ -108,3 +108,15 @@ Command hooks and Python hook objects can also be configured in `config.json` (p
 
 - **Pre-Turn Checkpoints**: Before each interactive turn, `CheckpointManager` captures lightweight workspace state (via isolated `git write-tree` with a temporary `GIT_INDEX_FILE` in git repos, or scoped file backups outside git). Running `/undo` reverts workspace edits and memory to the pre-turn checkpoint without touching `HEAD` or git branches.
 - **Session Tracing**: Every run writes machine-readable `trace.json`, human-readable `trace.md`, and `patch.diff` (in git repos) inside `~/.microharness/runs/<run_id>/`.
+
+---
+
+## 8. CLI Architecture (`main.py`, `core/cli/`, `benchmarks/cli.py`)
+
+`main.py` serves as the slim top-level CLI entrypoint (`microharness = "main:main"`), handling top-level argument parsing, `CliContext` assembly, model resolution, single-task `--batch` execution, and interactive TUI launch while routing domain subcommands to dedicated modules:
+
+- **`core/cli/context.py`**: Shared `CliContext` dataclass, plugin model loader (`load_cli_model_plugins`), and run summary formatting (`print_run_summary`).
+- **`core/cli/auth.py`**: `microharness auth` (`login`, `list`, `logout`) credential management CLI (`run_auth_cli`).
+- **`core/cli/plugin.py`**: `microharness plugin` (`install`, `list`, `enable`, `disable`, `update`, `remove`) lifecycle CLI (`run_plugin_cli`).
+- **`core/cli/acp.py`**: `microharness acp` / `--acp` JSON-RPC 2.0 stdio server entrypoint (`run_acp_cli`, `serve_acp`).
+- **`benchmarks/cli.py`**: Benchmark suite dispatch (`dispatch_benchmark`, `BENCHMARK_RUNNERS`, built-in demos, Mini-SWE, Compaction-Stress, DeepSWE-mini) and `microharness experiments` (`backfill`, `list`, `export`) CLI (`run_experiments_cli`).

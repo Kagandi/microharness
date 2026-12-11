@@ -35,11 +35,22 @@ microharness/
 │   └── commands/               # Custom slash commands
 │       └── review.md
 ├── .env.example                # Configuration template
-├── main.py                     # Runnable CLI entrypoint (interactive, batch & benchmarks)
-├── benchmarks/                 # Pure-Python Mini-SWE benchmark suite
+├── main.py                     # Top-level CLI entrypoint (interactive, batch & subcommand routing)
+├── benchmarks/                 # Benchmark suites, runners & experiments CLI
+│   ├── cli.py                  # Benchmark dispatch, demo tasks & `microharness experiments` CLI
 │   ├── mini_swe.py             # 5 real-world SWE tasks & PristineTestEvaluator
+│   ├── compaction.py           # Compaction-stress suite & CompactionAwareEvaluator
+│   ├── harbor.py               # Harbor / DeepSWE-mini loader & Docker verifier adapter
+│   ├── experiments.py          # Central CSV experiment tracking, backfill & SVG export
+│   ├── pier_agent.py           # Datacurve Pier framework agent adapter
 │   └── runner.py               # Benchmark orchestrator, scorecard table & JSON export
 ├── core/
+│   ├── cli/                    # Subcommand CLI package
+│   │   ├── __init__.py         # Thin subcommand exports
+│   │   ├── context.py          # Shared CliContext, plugin loading & run summary helpers
+│   │   ├── auth.py             # `microharness auth` CLI (`login`, `list`, `logout`)
+│   │   ├── plugin.py           # `microharness plugin` CLI (`install`, `list`, `enable`, `disable`, `update`, `remove`)
+│   │   └── acp.py              # `microharness acp` stdio JSON-RPC 2.0 server entrypoint
 │   ├── types.py                # Data contracts (Message, ToolCall, Task, Trajectory, RunResult)
 │   ├── prompts.py              # System prompt templates & prompt assembly
 │   ├── environment.py          # Workspace & bash execution (in-place & sandbox)
@@ -55,6 +66,12 @@ microharness/
 │   ├── commands.py             # Custom slash commands & slash-input resolution
 │   ├── discovery.py            # Hierarchical resource discovery & @file-tagging
 │   ├── interactive.py          # Command router shared by the CLI session & the TUI
+│   ├── acp/                    # Zero-dependency Agent Client Protocol (ACP) stdio server
+│   │   ├── __init__.py         # Backwards-compatible facade re-exports (`core.acp`)
+│   │   ├── rpc.py              # JSON-RPC 2.0 transport, protocol constants & payload sanitizers
+│   │   ├── env.py              # Client-bridged AcpClientEnvironment & tool hook helpers
+│   │   ├── session.py          # Per-session ACP runtime, config options & history replay
+│   │   └── server.py           # Multi-session AcpServer & declarative RPC routing
 │   ├── session.py              # Step driver, session index, resumption & trace reconstruction
 │   ├── loop.py                 # Native tool-calling loop (~40 lines)
 │   ├── evaluator.py            # Automated graders (CommandTestEvaluator, FileContentEvaluator)

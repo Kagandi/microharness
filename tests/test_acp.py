@@ -2385,7 +2385,7 @@ for line in sys.stdin:
             self.assertEqual([s["sessionId"] for s in list_ws["sessions"]], [run_id1])
 
             # Pagination with nextCursor when page size is 1
-            with patch("core.acp.DEFAULT_ACP_SESSION_LIST_LIMIT", 1):
+            with patch("core.acp.server.DEFAULT_ACP_SESSION_LIST_LIMIT", 1):
                 client.send({"jsonrpc": "2.0", "id": 9, "method": "session/list", "params": {}})
                 page1 = client.recv()["result"]
                 self.assertEqual([s["sessionId"] for s in page1["sessions"]], [sid2])
@@ -4197,6 +4197,68 @@ for line in sys.stdin:
             self.assertEqual(len(user_msgs), 2)
         finally:
             client.close()
+
+
+class TestAcpSubpackageArchitecture(unittest.TestCase):
+    """Verifies core.acp subpackage facade re-exports, transport protocol, and method routing."""
+
+    def test_facade_reexports_match_submodules(self):
+        import core.acp as acp_facade
+        from core.acp import env as acp_env
+        from core.acp import rpc as acp_rpc
+        from core.acp import server as acp_server
+        from core.acp import session as acp_session
+
+        self.assertIs(acp_facade.JsonRpcError, acp_rpc.JsonRpcError)
+        self.assertIs(acp_facade.JsonRpcTransport, acp_rpc.JsonRpcTransport)
+        self.assertIs(acp_facade.AcpTransport, acp_rpc.AcpTransport)
+        self.assertIs(acp_facade.sanitize_acp_mcp_servers, acp_rpc.sanitize_acp_mcp_servers)
+        self.assertIs(acp_facade.prompt_blocks_to_content, acp_rpc.prompt_blocks_to_content)
+        self.assertIs(acp_facade.prompt_blocks_to_text, acp_rpc.prompt_blocks_to_text)
+        self.assertIs(acp_facade.AcpClientEnvironment, acp_env.AcpClientEnvironment)
+        self.assertIs(acp_facade.AcpSession, acp_session.AcpSession)
+        self.assertIs(acp_facade.AcpServer, acp_server.AcpServer)
+
+    def test_jsonrpc_transport_satisfies_acp_transport_protocol(self):
+        from core.acp import AcpTransport, JsonRpcTransport
+
+        transport = JsonRpcTransport(io.StringIO(""), io.StringIO(), io.StringIO())
+        self.assertIsInstance(transport, AcpTransport)
+        self.assertEqual(transport.closed, False)
+        transport.close()
+        self.assertEqual(transport.closed, True)
+
+    def test_server_declarative_method_router_and_negative_lookup(self):
+        stdin_buf = io.StringIO("")
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        server = AcpServer(stdin=stdin_buf, stdout=stdout_buf, stderr=stderr_buf)
+        self.assertEqual(
+            set(server._request_handlers.keys()),
+            {
+                "initialize",
+                "session/new",
+                "session/load",
+                "session/fork",
+                "session/list",
+                "session/set_config_option",
+                "session/set_model",
+                "session/set_mode",
+                "session/close",
+                "session/prompt",
+            },
+        )
+        self.assertEqual(set(server._notification_handlers.keys()), {"session/cancel"})
+
+        server._dispatch_message(
+            json.dumps(
+                {"jsonrpc": "2.0", "id": 99, "method": "session/does_not_exist", "params": {}}
+            )
+        )
+        frame = json.loads(stdout_buf.getvalue().strip())
+        self.assertEqual(frame["id"], 99)
+        self.assertEqual(frame["error"]["code"], JSONRPC_METHOD_NOT_FOUND)
+        self.assertEqual(frame["error"]["message"], "Method not found: session/does_not_exist")
 
 
 if __name__ == "__main__":
