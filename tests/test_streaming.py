@@ -1596,6 +1596,71 @@ class TestStreamingFrontendsAndLoop(unittest.TestCase):
         self.assertEqual(len(tc_ok), 1)
         self.assertEqual(tc_ok[0].name, "write_file")
 
+        # 5. Interleaved tool-channel/separator repetition (e.g. [bg_start] ==== ... Next message tool. ====)
+        #    and long repeated separator lines with unique leading numbers both abort cleanly.
+        default_rep_model = _make_model()
+        bar = "=" * 41
+        channel_leak_chunk = (
+            f"[bg_start] {bar}\nNext message tool. {bar}\nGO. {bar}\nEmit. {bar}\nNOW. {bar}\n"
+        )
+        lines_leak = _sse_lines(
+            *[{"choices": [{"delta": {"content": channel_leak_chunk}}]} for _ in range(12)],
+            {"choices": [{"delta": {"content": "TRAILING_LEAK"}}]},
+            "[DONE]",
+        )
+        with patch("urllib.request.urlopen", return_value=_FakeSSEResponse(lines_leak)):
+            out_leak, _ = default_rep_model.generate_stream(
+                [Message(role="user", content="run")],
+                [{"type": "function", "function": {"name": "bg_start"}}],
+            )
+        self.assertEqual(default_rep_model.get_last_runaway_abort(), "repetitive text generation")
+        self.assertNotIn("TRAILING_LEAK", out_leak)
+
+        # 6. Long word lists where each line has a unique index but a >=48-char repeated body
+        #    must still trigger character n-gram detection (never skipped when words >= 32).
+        sep120 = "=" * 120
+        lines_sep = _sse_lines(
+            *[{"choices": [{"delta": {"content": f"line_{i} {sep120}\n"}}]} for i in range(40)],
+            {"choices": [{"delta": {"content": "TRAILING_SEP"}}]},
+            "[DONE]",
+        )
+        with patch("urllib.request.urlopen", return_value=_FakeSSEResponse(lines_sep)):
+            out_sep, _ = default_rep_model.generate_stream(
+                [Message(role="user", content="run")],
+                [{"type": "function", "function": {"name": "bash"}}],
+            )
+        self.assertEqual(default_rep_model.get_last_runaway_abort(), "repetitive text generation")
+        self.assertNotIn("TRAILING_SEP", out_sep)
+
+        # Negative C: realistic multi-section markdown/code prose >2048 chars must NOT abort
+        normal_prose_lines = _sse_lines(
+            *[
+                {
+                    "choices": [
+                        {
+                            "delta": {
+                                "content": (
+                                    f"## Section {i}: Module {i} analysis\n"
+                                    f"The handler `process_item_{i}` validates payload field `attr_{i}` "
+                                    f"and forwards normalized records to queue `q_{i}` with timeout {i + 5}s.\n\n"
+                                )
+                            }
+                        }
+                    ]
+                }
+                for i in range(25)
+            ],
+            {"choices": [{"delta": {"content": "FINAL_VALID_END"}}]},
+            "[DONE]",
+        )
+        with patch("urllib.request.urlopen", return_value=_FakeSSEResponse(normal_prose_lines)):
+            out_normal, _ = default_rep_model.generate_stream(
+                [Message(role="user", content="summarize")],
+                [{"type": "function", "function": {"name": "read_file"}}],
+            )
+        self.assertIsNone(default_rep_model.get_last_runaway_abort())
+        self.assertIn("FINAL_VALID_END", out_normal)
+
 
 if __name__ == "__main__":
     unittest.main()

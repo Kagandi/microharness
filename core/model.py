@@ -188,7 +188,7 @@ DEFAULT_STREAM_REPETITION_NGRAM_CHARS: int = int(_DEFAULTS["stream_repetition_ng
 DEFAULT_STREAM_REPETITION_MAX_UNIQUE_RATIO: float = float(
     _DEFAULTS["stream_repetition_max_unique_ratio"]
 )
-_REPETITION_CHECK_INTERVAL_CHARS: int = 1024
+_REPETITION_CHECK_INTERVAL_CHARS: int = int(_DEFAULTS["stream_repetition_check_interval_chars"])
 _CONTEXT_WINDOW_KEYS: tuple[str, ...] = (
     "max_model_len",
     "context_length",
@@ -249,15 +249,16 @@ def _is_repetitive_tail(
     words = tail.split()
     if len(words) >= ngram_words * 8:
         shingles = [tuple(words[i : i + ngram_words]) for i in range(len(words) - ngram_words + 1)]
-        return (len(set(shingles)) / len(shingles)) <= max_unique_ratio
+        if (len(set(shingles)) / len(shingles)) <= max_unique_ratio:
+            return True
     compact = "".join(words)
     if len(compact) >= ngram_chars * 4:
         stride = max(1, ngram_chars // 6)
         grams = [
             compact[i : i + ngram_chars] for i in range(0, len(compact) - ngram_chars + 1, stride)
         ]
-        if grams:
-            return (len(set(grams)) / len(grams)) <= max_unique_ratio
+        if grams and (len(set(grams)) / len(grams)) <= max_unique_ratio:
+            return True
     return False
 
 

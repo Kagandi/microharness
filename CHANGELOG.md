@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- **Streaming repetition/channel-leak guard, prompt directive, & interactive runaway nudge (`core/defaults.json`, `core/model.py`, `core/prompts.py`, `core/session.py`, `docs/configuration.md`, `tests/test_prompts.py`, `tests/test_streaming.py`, `tests/test_session.py`):**
+  - Tightened `DEFAULT_SYSTEM_PROMPT` continuation guidance to call the next tool directly instead of prompting models to write progress notes before tool calls (which induced reasoning/tool-channel spirals in models such as `muse-ember-1.1`).
+  - Lowered streaming runaway thresholds (`stream_no_tool_max_chars = 16384`, `stream_repetition_min_chars = 2048`, `stream_repetition_window_chars = 2048`, declarative `stream_repetition_check_interval_chars = 512`), fixed `_is_repetitive_tail()` so character n-gram detection still runs when `words >= ngram_words * 8`, and selected `DEFAULT_INTERACTIVE_RUNAWAY_NUDGE` (omitting `finish`) when `require_finish_tool=False`.
+
 ## [0.7.0] - 2026-12-11
 
 ### Fixed
