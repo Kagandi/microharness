@@ -822,5 +822,187 @@ class TestDeclarativeDefaults(unittest.TestCase):
                 self.assertIn("max_cost_usd", str(ctx.exception))
 
 
+class TestDeclarativeSettingSpecs(unittest.TestCase):
+    def test_scalar_specs_cover_all_non_composite_config_fields(self):
+        """Invariant: declarative _SCALAR_SETTING_SPECS + explicit helpers cover every HarnessConfig/ResolvedConfig field."""
+        import dataclasses
+
+        from core.config import _SCALAR_SETTING_SPECS, ResolvedConfig
+        from core.defaults import load_defaults
+
+        harness_fields = [f.name for f in dataclasses.fields(HarnessConfig)]
+        resolved_fields = [f.name for f in dataclasses.fields(ResolvedConfig)]
+        self.assertEqual(harness_fields, resolved_fields)
+
+        scalar_names = [spec.field_name for spec in _SCALAR_SETTING_SPECS]
+        self.assertEqual(len(scalar_names), len(set(scalar_names)))
+
+        composite_fields = {
+            "hooks",
+            "disabled_hooks",
+            "permission_mode",
+            "plugins",
+            "disabled_plugins",
+            "plugin_options",
+            "escalate_on",
+        }
+        self.assertEqual(set(scalar_names) & composite_fields, set())
+        self.assertEqual(set(scalar_names) | composite_fields, set(resolved_fields))
+
+        defaults = load_defaults()
+        for spec in _SCALAR_SETTING_SPECS:
+            if spec.default_key is not None:
+                self.assertIn(spec.default_key, defaults)
+
+    def test_declarative_scalar_precedence_aliases_and_path_coercion(self):
+        """Invariant: scalar specs preserve explicit > project > preset > global > default and alias fallback."""
+        layers = ConfigLayers.of(
+            global_config={
+                "runs_dir": "/global/runs",
+                "context_tokens": 64000,
+                "step_retry_delay": 1.5,
+                "finish_verification_gate": False,
+                "max_completion_tokens": 1024,
+            },
+            preset_config={
+                "runs_dir": "/preset/runs",
+                "max_tokens": 128000,
+                "step_retry_delay": "2.5",
+                "finish_verification_gate": True,
+                "max_completion_tokens": "2048",
+            },
+            project_config={
+                "runs_dir": "/project/runs",
+                "docker_memory": "  4g  ",
+                "max_completion_tokens": "",
+            },
+        )
+        cfg = HarnessConfig(step_retry_delay=3.25).resolve(layers)
+        self.assertEqual(cfg.runs_dir, Path("/project/runs"))
+        self.assertEqual(cfg.max_context_tokens, 128000)
+        self.assertEqual(cfg.step_retry_delay, 3.25)
+        self.assertEqual(cfg.finish_verification_gate, True)
+        self.assertEqual(cfg.docker_memory, "4g")
+        self.assertIsNone(cfg.max_completion_tokens)
+
+        explicit_runs = HarnessConfig(runs_dir="/explicit/runs", max_context_tokens=4096).resolve(
+            layers
+        )
+        self.assertEqual(explicit_runs.runs_dir, Path("/explicit/runs"))
+        self.assertEqual(explicit_runs.max_context_tokens, 4096)
+
+        plugin_opts = {"mcp_mode": "direct"}
+        resolved_opts = HarnessConfig(plugin_options=plugin_opts).resolve(ConfigLayers.of({}, {}))
+        plugin_opts["mcp_mode"] = "mutated"
+        self.assertEqual(resolved_opts.plugin_options, {"mcp_mode": "direct"})
+
+    def test_negative_validation_reports_winning_scope_and_field(self):
+        """Negative case: invalid values raise ValueError naming both setting and winning scope."""
+        cases = [
+            (
+                "global_bad_int",
+                HarnessConfig(),
+                ConfigLayers.of(global_config={"max_tool_tokens": "not-an-int"}, project_config={}),
+                "max_tool_tokens",
+                "global",
+            ),
+            (
+                "preset_bool_rejected_for_int",
+                HarnessConfig(),
+                ConfigLayers.of(
+                    global_config={"max_context_tokens": 4096},
+                    preset_config={"max_context_tokens": True},
+                    project_config={},
+                ),
+                "max_context_tokens",
+                "preset",
+            ),
+            (
+                "preset_bad_max_completion_tokens",
+                HarnessConfig(),
+                ConfigLayers.of(
+                    global_config={},
+                    preset_config={"max_completion_tokens": 1.5},
+                    project_config={},
+                ),
+                "max_completion_tokens",
+                "preset",
+            ),
+            (
+                "project_bad_bash_timeout",
+                HarnessConfig(),
+                ConfigLayers.of(
+                    global_config={"bash_timeout": 60},
+                    project_config={"bash_timeout": -5},
+                ),
+                "bash_timeout",
+                "project",
+            ),
+            (
+                "explicit_bad_trigger_ratio_nan",
+                HarnessConfig(trigger_ratio=float("nan")),
+                ConfigLayers.of({}, {}),
+                "trigger_ratio",
+                "explicit",
+            ),
+            (
+                "explicit_bad_trigger_ratio_bool",
+                HarnessConfig(trigger_ratio=True),  # type: ignore[arg-type]
+                ConfigLayers.of({}, {}),
+                "trigger_ratio",
+                "explicit",
+            ),
+            (
+                "explicit_bad_runs_dir_type",
+                HarnessConfig(runs_dir=123),  # type: ignore[arg-type]
+                ConfigLayers.of({}, {}),
+                "runs_dir",
+                "explicit",
+            ),
+            (
+                "explicit_bad_cache_ttl",
+                HarnessConfig(cache_ttl="17m"),
+                ConfigLayers.of({}, {}),
+                "Unsupported cache TTL",
+                "explicit",
+            ),
+            (
+                "project_bad_permission_mode",
+                HarnessConfig(),
+                ConfigLayers.of({}, {"permission_mode": "yolo"}),
+                "permission_mode",
+                "project",
+            ),
+            (
+                "preset_bad_escalate_on",
+                HarnessConfig(),
+                ConfigLayers.of({}, {}, {"escalate_on": ["bogus_trigger"]}),
+                "escalate_on",
+                "preset",
+            ),
+            (
+                "project_bad_disabled_hooks",
+                HarnessConfig(),
+                ConfigLayers.of({}, {"disabled_hooks": [123]}),
+                "disabled_hooks",
+                "project",
+            ),
+            (
+                "global_bad_disabled_plugins",
+                HarnessConfig(),
+                ConfigLayers.of({"disabled_plugins": [123]}, {}),
+                "disabled_plugins",
+                "global",
+            ),
+        ]
+        for label, explicit_cfg, layers, expected_field, expected_scope in cases:
+            with self.subTest(label=label):
+                with self.assertRaises(ValueError) as ctx:
+                    explicit_cfg.resolve(layers)
+                msg = str(ctx.exception)
+                self.assertIn(expected_field, msg)
+                self.assertIn(f"in {expected_scope} config", msg)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -20,7 +20,6 @@ from typing import Any, Callable, Mapping
 
 from core.defaults import get_default, load_defaults
 from core.hooks import parse_hook_specs
-from core.tools import DEFAULT_MAX_TOOL_TOKENS
 from core.types import normalize_permission_mode as normalize_permission_mode
 
 DEFAULT_MAX_CONTEXT_TOKENS: int = int(get_default("max_context_tokens"))
@@ -261,35 +260,6 @@ def _warn_legacy_char_keys(merged: Mapping[str, Any]) -> None:
         print(f"Warning: config {'; '.join(phrases)}.", file=sys.stderr)
 
 
-class _Cascade:
-    """Resolves individual settings through explicit > merged config > default."""
-
-    def __init__(self, merged: Mapping[str, Any]):
-        self._merged = merged
-
-    def pick(
-        self,
-        key: str,
-        explicit: Any,
-        cast: Callable[[Any], Any],
-        default: Any,
-        *,
-        require_truthy: bool = False,
-    ) -> Any:
-        """Returns the winning value for ``key``, cast to ``cast``.
-
-        ``require_truthy`` treats an explicitly falsy value (``""``, ``0``) as
-        "not specified", which is how an empty config entry falls back to the
-        default instead of disabling the feature.
-        """
-        val = explicit if explicit is not None else self._merged.get(key)
-        if require_truthy:
-            val = val if val else default
-        else:
-            val = val if val is not None else default
-        return cast(val) if val is not None else default
-
-
 def _coerce_bool(val: Any) -> bool:
     """Coerces booleans and common string representations cleanly."""
     if isinstance(val, bool):
@@ -301,6 +271,29 @@ def _coerce_bool(val: Any) -> bool:
         if norm in {"1", "true", "yes", "on", "enable", "enabled"}:
             return True
     return bool(val)
+
+
+def _coerce_int(raw: Any) -> int:
+    """Coerces an integer or numeric string, rejecting booleans and floats."""
+    if isinstance(raw, (bool, float)):
+        raise ValueError(f"Expected integer, got {raw!r}.")
+    return int(raw)
+
+
+def _coerce_float(raw: Any) -> float:
+    """Coerces a finite float or numeric string, rejecting booleans."""
+    if isinstance(raw, bool):
+        raise ValueError(f"Expected number, got {raw!r}.")
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"Expected finite number, got {raw!r}.")
+    return value
+
+
+def _coerce_optional_stripped_str(raw: Any) -> str | None:
+    """Strips a string setting and collapses whitespace-only values to ``None``."""
+    cleaned = str(raw).strip()
+    return cleaned or None
 
 
 def _parse_optional_positive_number(
@@ -327,19 +320,20 @@ def _parse_optional_positive_number(
     return value
 
 
-def _coerce_string_list(raw: Any, name: str) -> list[str]:
+def _coerce_string_list(raw: Any, name: str, *, scope: str | None = None) -> list[str]:
     """Normalizes an optional string sequence config entry into a list of non-empty strings."""
+    scope_ctx = f" in {scope} config" if scope else ""
     if raw is None:
         return []
     if isinstance(raw, str):
         cleaned = raw.strip()
         return [cleaned] if cleaned else []
     if not isinstance(raw, Iterable) or isinstance(raw, (bytes, Mapping)):
-        raise ValueError(f"Unsupported {name}: {raw!r}. Must be a list of strings.")
+        raise ValueError(f"Unsupported {name}{scope_ctx}: {raw!r}. Must be a list of strings.")
     out: list[str] = []
     for item in raw:
         if not isinstance(item, str):
-            raise ValueError(f"Unsupported {name} entry: {item!r}. Must be a string.")
+            raise ValueError(f"Unsupported {name} entry{scope_ctx}: {item!r}. Must be a string.")
         cleaned = item.strip()
         if cleaned:
             out.append(cleaned)
@@ -365,6 +359,55 @@ def _parse_non_negative_int(
     if value < 0:
         raise ValueError(f"Unsupported {name}: {value}. Must be a non-negative integer.")
     return value
+
+
+def _positive_int_parser(field_name: str) -> Callable[[Any], int]:
+    """Returns a strict positive-integer parser bound to ``field_name``."""
+    return lambda raw: int(_parse_optional_positive_number(raw, field_name))
+
+
+def _positive_float_parser(field_name: str) -> Callable[[Any], float]:
+    """Returns a strict positive-float parser bound to ``field_name``."""
+    return lambda raw: float(_parse_optional_positive_number(raw, field_name, as_float=True))
+
+
+def _non_negative_int_parser(field_name: str) -> Callable[[Any], int]:
+    """Returns a strict non-negative integer parser bound to ``field_name``."""
+    return lambda raw: _parse_non_negative_int(raw, field_name, default=0)
+
+
+def normalize_cache_ttl(ttl: str | None) -> str | None:
+    """Normalizes a cache TTL setting to ``'5m'``, ``'1h'``, or ``None`` (disabled).
+
+    Supported representations:
+    - '5m', '5min', '5mins', '300', '300s' -> '5m' (standard ephemeral cache)
+    - '1h', '1hour', '1hr', '60m', '3600', '3600s' -> '1h' (extended beta cache)
+    - 'off', 'none', 'disable', 'disabled', 'false', '0', '', None -> None
+    """
+    if ttl is None:
+        return None
+    val = str(ttl).strip().lower()
+    if val in DISABLED_VALUES:
+        return None
+    if val in CACHE_TTL_CHOICES:
+        return CACHE_TTL_CHOICES[val]
+    raise ValueError(
+        f"Unsupported cache TTL: '{ttl}'. Valid options: '5m' (5 minutes), '1h' (1 hour), or 'off'."
+    )
+
+
+def normalize_reasoning_effort(effort: str | None) -> str | None:
+    """Normalizes a reasoning effort level to ``'low'``/``'medium'``/``'high'``/``'xhigh'``/``'max'``, a token budget, or ``None``."""
+    if effort is None:
+        return None
+    val = str(effort).strip().lower()
+    if val in DISABLED_VALUES:
+        return None
+    if val in REASONING_CHOICES or val.isdigit():
+        return val
+    raise ValueError(
+        f"Unsupported reasoning effort: '{effort}'. Valid options: 'low', 'medium', 'high', 'xhigh', 'max', numeric token budget, or 'off'."
+    )
 
 
 def normalize_escalate_model(raw: Any) -> str | dict[str, Any] | None:
@@ -432,6 +475,269 @@ def normalize_escalate_on(
 
 
 @dataclass(frozen=True)
+class _SettingSpec:
+    """Declarative specification for a uniform cascaded configuration setting."""
+
+    field_name: str
+    coercer: Callable[[Any], Any]
+    default: Any = None
+    default_key: str | None = None
+    require_truthy: bool = False
+    treat_empty_as_default: bool = False
+    aliases: tuple[str, ...] = ()
+    normalizer: Callable[[Any], Any] | None = None
+
+
+_SCALAR_SETTING_SPECS: tuple[_SettingSpec, ...] = (
+    _SettingSpec("sandbox", _coerce_bool, default=False),
+    _SettingSpec("docker", _coerce_bool, default=False),
+    _SettingSpec("docker_image", str, default_key="docker_image", require_truthy=True),
+    _SettingSpec("docker_network", _coerce_optional_stripped_str, require_truthy=True),
+    _SettingSpec("auto_discover_tools", _coerce_bool, default=True),
+    _SettingSpec("allow_network_tools", _coerce_bool, default=True),
+    _SettingSpec("disable_default_tools", _coerce_bool, default=False),
+    _SettingSpec("runs_dir", Path, require_truthy=True),
+    _SettingSpec("max_tool_tokens", _coerce_int, default_key="max_tool_tokens"),
+    _SettingSpec(
+        "max_context_tokens",
+        _coerce_int,
+        default_key="max_context_tokens",
+        require_truthy=True,
+        aliases=("max_tokens", "context_tokens"),
+    ),
+    _SettingSpec("trigger_ratio", _coerce_float, default_key="trigger_ratio"),
+    _SettingSpec("cache_ttl", str, default_key="cache_ttl", normalizer=normalize_cache_ttl),
+    _SettingSpec("reasoning_effort", str, normalizer=normalize_reasoning_effort),
+    _SettingSpec("max_step_retries", _coerce_int, default_key="max_step_retries"),
+    _SettingSpec("step_retry_delay", _coerce_float, default_key="step_retry_delay"),
+    _SettingSpec(
+        "bash_timeout", _positive_float_parser("bash_timeout"), default_key="bash_timeout"
+    ),
+    _SettingSpec(
+        "subagent_max_steps",
+        _positive_int_parser("subagent_max_steps"),
+        default_key="subagent_max_steps",
+    ),
+    _SettingSpec(
+        "max_cost_usd",
+        _positive_float_parser("max_cost_usd"),
+        default_key="max_cost_usd",
+        treat_empty_as_default=True,
+    ),
+    _SettingSpec(
+        "max_completion_tokens",
+        _positive_int_parser("max_completion_tokens"),
+        default_key="max_completion_tokens",
+        treat_empty_as_default=True,
+    ),
+    _SettingSpec("include_default_hooks", _coerce_bool, default=True),
+    _SettingSpec("finish_verification_gate", _coerce_bool, default_key="finish_verification_gate"),
+    _SettingSpec("include_tool_docs", _coerce_bool, default_key="include_tool_docs"),
+    _SettingSpec("include_inspection_tools", _coerce_bool, default_key="include_inspection_tools"),
+    _SettingSpec("checkpoints", _coerce_bool, default=True),
+    _SettingSpec("enable_plugins", _coerce_bool, default_key="enable_plugins"),
+    _SettingSpec(
+        "enable_entrypoint_plugins", _coerce_bool, default_key="enable_entrypoint_plugins"
+    ),
+    _SettingSpec("enable_code_mode", _coerce_bool, default_key="enable_code_mode"),
+    _SettingSpec("docker_memory", _coerce_optional_stripped_str, require_truthy=True),
+    _SettingSpec(
+        "docker_cpus",
+        _positive_float_parser("docker_cpus"),
+        treat_empty_as_default=True,
+    ),
+    _SettingSpec(
+        "docker_pids_limit",
+        _positive_int_parser("docker_pids_limit"),
+        treat_empty_as_default=True,
+    ),
+    _SettingSpec("stream", _coerce_bool, default_key="stream"),
+    _SettingSpec("escalate_model", normalize_escalate_model, default_key="escalate_model"),
+    _SettingSpec(
+        "escalate_reasoning_effort",
+        normalize_reasoning_effort,
+        default_key="escalate_reasoning_effort",
+    ),
+    _SettingSpec("escalate_clean_workspace", _coerce_bool, default_key="escalate_clean_workspace"),
+    _SettingSpec(
+        "escalate_max_handoff_diff_chars",
+        _non_negative_int_parser("escalate_max_handoff_diff_chars"),
+        default_key="escalate_max_handoff_diff_chars",
+        treat_empty_as_default=True,
+    ),
+    _SettingSpec(
+        "escalate_max_handoff_output_chars",
+        _non_negative_int_parser("escalate_max_handoff_output_chars"),
+        default_key="escalate_max_handoff_output_chars",
+        treat_empty_as_default=True,
+    ),
+)
+
+
+def _lookup_layer_value(key: str, layers: ConfigLayers) -> tuple[bool, Any, str]:
+    """Looks up ``key`` across config layers in precedence order (project > preset > global)."""
+    if key in layers.project_config:
+        return True, layers.project_config[key], "project"
+    if key in layers.preset_config:
+        return True, layers.preset_config[key], "preset"
+    if key in layers.global_config:
+        return True, layers.global_config[key], "global"
+    if key in layers.merged:
+        return True, layers.merged[key], "merged"
+    return False, None, "default"
+
+
+def _pick_setting_value(
+    spec: _SettingSpec,
+    explicit: Any,
+    layers: ConfigLayers,
+    default_val: Any,
+) -> tuple[Any, str]:
+    """Selects the winning raw value and scope across explicit > project > preset > global > default."""
+    if explicit is not None:
+        if spec.require_truthy and not explicit:
+            return default_val, "default"
+        return explicit, "explicit"
+
+    for key in (spec.field_name, *spec.aliases):
+        found, val, scope = _lookup_layer_value(key, layers)
+        if not found:
+            continue
+        if val is None or (spec.require_truthy and not val):
+            if spec.aliases:
+                continue
+            return default_val, "default"
+        return val, scope
+
+    return default_val, "default"
+
+
+def _format_scoped_error(field_name: str, scope: str, exc: Exception) -> str:
+    """Formats a ``ValueError`` message preserving the field name and winning scope."""
+    msg = str(exc)
+    if f"in {scope} config" in msg:
+        return msg
+    if field_name in msg or msg.startswith("Unsupported "):
+        return f"{msg} (in {scope} config)"
+    return f"Unsupported {field_name} in {scope} config: {msg}"
+
+
+def _coerce_setting_value(
+    spec: _SettingSpec,
+    raw: Any,
+    default_val: Any,
+    scope: str,
+) -> Any:
+    """Coerces and optionally normalizes a picked setting value with scoped error diagnostics."""
+    if raw == "" and spec.treat_empty_as_default:
+        raw = default_val
+        scope = "default"
+    if raw is None:
+        return None
+    try:
+        value = spec.coercer(raw)
+        if spec.normalizer is not None:
+            value = spec.normalizer(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(_format_scoped_error(spec.field_name, scope, exc)) from exc
+    return value
+
+
+def _resolve_scalar_settings(
+    cfg: "HarnessConfig",
+    layers: ConfigLayers,
+    defaults: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Resolves all declarative scalar settings in ``_SCALAR_SETTING_SPECS``."""
+    resolved: dict[str, Any] = {}
+    for spec in _SCALAR_SETTING_SPECS:
+        default_val = defaults[spec.default_key] if spec.default_key is not None else spec.default
+        explicit_val = getattr(cfg, spec.field_name)
+        raw_val, scope = _pick_setting_value(spec, explicit_val, layers, default_val)
+        resolved[spec.field_name] = _coerce_setting_value(spec, raw_val, default_val, scope)
+    return resolved
+
+
+def _iter_config_layers(
+    layers: ConfigLayers,
+    key: str,
+    explicit: Any = None,
+) -> Iterable[tuple[Any, str]]:
+    """Yields ``(raw_value, scope_name)`` across global -> preset -> project -> explicit."""
+    if layers.inherit_global:
+        yield layers.global_config.get(key), "global"
+    yield layers.preset_config.get(key), layers.preset_scope
+    yield layers.project_config.get(key), "project"
+    yield explicit, "explicit"
+
+
+def _resolve_layered_string_list(
+    layers: ConfigLayers,
+    key: str,
+    *,
+    explicit: Sequence[str] | None = None,
+    lowercase: bool = False,
+) -> tuple[str, ...]:
+    """Merges deduplicated string-list entries across global -> preset -> project -> explicit."""
+    seen: list[str] = []
+    for raw_list, scope in _iter_config_layers(layers, key, explicit):
+        for item in _coerce_string_list(raw_list, key, scope=scope):
+            norm = item.strip().lower() if lowercase else item
+            if norm and norm not in seen:
+                seen.append(norm)
+    return tuple(seen)
+
+
+def resolve_hooks(
+    layers: ConfigLayers,
+    *,
+    explicit: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[dict[str, Any], ...]:
+    """Merges and validates ``hooks`` specs across global -> preset -> project -> explicit layers."""
+    merged: list[dict[str, Any]] = []
+    for raw_hooks, scope in _iter_config_layers(layers, "hooks", explicit):
+        merged.extend(parse_hook_specs(raw_hooks, scope=scope))
+    return tuple(merged)
+
+
+def resolve_disabled_hooks(
+    layers: ConfigLayers,
+    *,
+    explicit: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Merges ``disabled_hooks`` lists across global -> preset -> project -> explicit layers."""
+    return _resolve_layered_string_list(layers, "disabled_hooks", explicit=explicit)
+
+
+def _resolve_permission_mode(
+    layers: ConfigLayers,
+    explicit: str | None,
+    default: str,
+) -> str:
+    """Resolves and validates ``permission_mode`` across config layers."""
+    spec = _SettingSpec("permission_mode", str, default=default, require_truthy=True)
+    raw, scope = _pick_setting_value(spec, explicit, layers, default)
+    try:
+        return normalize_permission_mode(str(raw) if raw is not None else default)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(_format_scoped_error("permission_mode", scope, exc)) from exc
+
+
+def _resolve_escalate_on(
+    layers: ConfigLayers,
+    explicit: Sequence[str] | str | None,
+    default: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Resolves and normalizes ``escalate_on`` triggers across config layers."""
+    spec = _SettingSpec("escalate_on", lambda v: v, default=default)
+    raw, scope = _pick_setting_value(spec, explicit, layers, default)
+    try:
+        return normalize_escalate_on(raw, default=default)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(_format_scoped_error("escalate_on", scope, exc)) from exc
+
+
+@dataclass(frozen=True)
 class HarnessConfig:
     """Settings a caller may supply explicitly. ``None`` means "not specified"."""
 
@@ -482,258 +788,23 @@ class HarnessConfig:
     def resolve(self, layers: ConfigLayers) -> "ResolvedConfig":
         """Applies the precedence cascade and normalizes validated settings."""
         defaults = load_defaults()
-        c = _Cascade(layers.merged)
         _warn_legacy_char_keys(layers.merged)
-        cache_ttl = c.pick("cache_ttl", self.cache_ttl, str, defaults["cache_ttl"])
-        reasoning = c.pick("reasoning_effort", self.reasoning_effort, str, None)
 
-        tool_tok = c.pick("max_tool_tokens", self.max_tool_tokens, int, None)
-        if tool_tok is None:
-            tool_tok = DEFAULT_MAX_TOOL_TOKENS
-
-        context_tok = (
-            c.pick("max_context_tokens", self.max_context_tokens, int, None)
-            or c.pick("max_tokens", None, int, None)
-            or c.pick("context_tokens", None, int, None)
+        resolved: dict[str, Any] = _resolve_scalar_settings(self, layers, defaults)
+        resolved["hooks"] = resolve_hooks(layers, explicit=self.hooks)
+        resolved["disabled_hooks"] = resolve_disabled_hooks(layers, explicit=self.disabled_hooks)
+        resolved["permission_mode"] = _resolve_permission_mode(
+            layers, self.permission_mode, str(defaults["permission_mode"])
         )
-        if context_tok is None:
-            context_tok = DEFAULT_MAX_CONTEXT_TOKENS
-
-        raw_network = c.pick("docker_network", self.docker_network, str, None, require_truthy=True)
-        docker_network = raw_network.strip() if isinstance(raw_network, str) else None
-        if docker_network == "":
-            docker_network = None
-
-        bash_timeout = c.pick("bash_timeout", self.bash_timeout, float, defaults["bash_timeout"])
-        if bash_timeout <= 0:
-            raise ValueError(f"Unsupported bash_timeout: {bash_timeout}. Must be greater than 0.")
-
-        subagent_max_steps = _parse_optional_positive_number(
-            self.subagent_max_steps
-            if self.subagent_max_steps is not None
-            else layers.merged.get("subagent_max_steps"),
-            "subagent_max_steps",
-            default=DEFAULT_SUBAGENT_MAX_STEPS,
+        resolved["plugins"] = resolve_plugin_configs(layers, explicit=self.plugins)
+        resolved["disabled_plugins"] = resolve_disabled_plugins(
+            layers, explicit=self.disabled_plugins
         )
-        max_cost_usd: float | None = _parse_optional_positive_number(
-            self.max_cost_usd
-            if self.max_cost_usd is not None
-            else layers.merged.get("max_cost_usd"),
-            "max_cost_usd",
-            as_float=True,
-            default=DEFAULT_MAX_COST_USD,
-            treat_empty_as_default=True,
+        resolved["plugin_options"] = dict(self.plugin_options) if self.plugin_options else {}
+        resolved["escalate_on"] = _resolve_escalate_on(
+            layers, self.escalate_on, tuple(defaults["escalate_on"])
         )
-        max_completion_tokens: int | None = _parse_optional_positive_number(
-            self.max_completion_tokens
-            if self.max_completion_tokens is not None
-            else layers.merged.get("max_completion_tokens"),
-            "max_completion_tokens",
-            default=DEFAULT_MAX_COMPLETION_TOKENS,
-            treat_empty_as_default=True,
-        )
-
-        hook_specs = (
-            (
-                parse_hook_specs(layers.global_config.get("hooks"), scope="global")
-                if layers.inherit_global
-                else []
-            )
-            + parse_hook_specs(layers.preset_config.get("hooks"), scope=layers.preset_scope)
-            + parse_hook_specs(layers.project_config.get("hooks"), scope="project")
-            + parse_hook_specs(self.hooks, scope="explicit")
-        )
-        disabled_seen: list[str] = []
-        for candidate in (
-            (
-                _coerce_string_list(layers.global_config.get("disabled_hooks"), "disabled_hooks")
-                if layers.inherit_global
-                else []
-            )
-            + _coerce_string_list(layers.preset_config.get("disabled_hooks"), "disabled_hooks")
-            + _coerce_string_list(layers.project_config.get("disabled_hooks"), "disabled_hooks")
-            + _coerce_string_list(self.disabled_hooks, "disabled_hooks")
-        ):
-            if candidate not in disabled_seen:
-                disabled_seen.append(candidate)
-
-        raw_permission = c.pick(
-            "permission_mode",
-            self.permission_mode,
-            str,
-            defaults["permission_mode"],
-            require_truthy=True,
-        )
-        permission_mode = normalize_permission_mode(raw_permission)
-        plugin_configs = resolve_plugin_configs(layers, explicit=self.plugins)
-        disabled_plugins = resolve_disabled_plugins(layers, explicit=self.disabled_plugins)
-        plugin_options = dict(self.plugin_options) if self.plugin_options else {}
-
-        raw_memory = c.pick("docker_memory", self.docker_memory, str, None, require_truthy=True)
-        docker_memory = raw_memory.strip() if isinstance(raw_memory, str) else None
-        if docker_memory == "":
-            docker_memory = None
-
-        docker_cpus: float | None = _parse_optional_positive_number(
-            self.docker_cpus if self.docker_cpus is not None else layers.merged.get("docker_cpus"),
-            "docker_cpus",
-            as_float=True,
-            treat_empty_as_default=True,
-        )
-        docker_pids_limit: int | None = _parse_optional_positive_number(
-            self.docker_pids_limit
-            if self.docker_pids_limit is not None
-            else layers.merged.get("docker_pids_limit"),
-            "docker_pids_limit",
-            treat_empty_as_default=True,
-        )
-
-        raw_escalate_model = (
-            self.escalate_model
-            if self.escalate_model is not None
-            else layers.merged.get("escalate_model")
-        )
-        escalate_model = normalize_escalate_model(
-            raw_escalate_model if raw_escalate_model is not None else DEFAULT_ESCALATE_MODEL
-        )
-        raw_escalate_effort = (
-            self.escalate_reasoning_effort
-            if self.escalate_reasoning_effort is not None
-            else layers.merged.get("escalate_reasoning_effort")
-        )
-        escalate_reasoning_effort = normalize_reasoning_effort(
-            raw_escalate_effort
-            if raw_escalate_effort is not None
-            else DEFAULT_ESCALATE_REASONING_EFFORT
-        )
-        raw_escalate_on = (
-            self.escalate_on if self.escalate_on is not None else layers.merged.get("escalate_on")
-        )
-        escalate_on = normalize_escalate_on(
-            raw_escalate_on,
-            default=tuple(defaults["escalate_on"]),
-        )
-        escalate_clean_workspace = c.pick(
-            "escalate_clean_workspace",
-            self.escalate_clean_workspace,
-            _coerce_bool,
-            defaults["escalate_clean_workspace"],
-        )
-        escalate_max_handoff_diff_chars = _parse_non_negative_int(
-            self.escalate_max_handoff_diff_chars
-            if self.escalate_max_handoff_diff_chars is not None
-            else layers.merged.get("escalate_max_handoff_diff_chars"),
-            "escalate_max_handoff_diff_chars",
-            default=int(defaults["escalate_max_handoff_diff_chars"]),
-            treat_empty_as_default=True,
-        )
-        escalate_max_handoff_output_chars = _parse_non_negative_int(
-            self.escalate_max_handoff_output_chars
-            if self.escalate_max_handoff_output_chars is not None
-            else layers.merged.get("escalate_max_handoff_output_chars"),
-            "escalate_max_handoff_output_chars",
-            default=int(defaults["escalate_max_handoff_output_chars"]),
-            treat_empty_as_default=True,
-        )
-
-        return ResolvedConfig(
-            sandbox=c.pick("sandbox", self.sandbox, _coerce_bool, False),
-            docker=c.pick("docker", self.docker, _coerce_bool, False),
-            docker_image=c.pick(
-                "docker_image",
-                self.docker_image,
-                str,
-                defaults["docker_image"],
-                require_truthy=True,
-            ),
-            docker_network=docker_network,
-            auto_discover_tools=c.pick(
-                "auto_discover_tools", self.auto_discover_tools, _coerce_bool, True
-            ),
-            allow_network_tools=c.pick(
-                "allow_network_tools", self.allow_network_tools, _coerce_bool, True
-            ),
-            disable_default_tools=c.pick(
-                "disable_default_tools", self.disable_default_tools, _coerce_bool, False
-            ),
-            runs_dir=c.pick("runs_dir", self.runs_dir, Path, None, require_truthy=True),
-            max_tool_tokens=tool_tok,
-            max_context_tokens=context_tok,
-            trigger_ratio=c.pick("trigger_ratio", self.trigger_ratio, float, DEFAULT_TRIGGER_RATIO),
-            cache_ttl=normalize_cache_ttl(cache_ttl),
-            reasoning_effort=normalize_reasoning_effort(reasoning),
-            max_step_retries=c.pick(
-                "max_step_retries", self.max_step_retries, int, defaults["max_step_retries"]
-            ),
-            step_retry_delay=c.pick(
-                "step_retry_delay", self.step_retry_delay, float, defaults["step_retry_delay"]
-            ),
-            bash_timeout=bash_timeout,
-            subagent_max_steps=subagent_max_steps,
-            max_cost_usd=max_cost_usd,
-            max_completion_tokens=max_completion_tokens,
-            hooks=tuple(hook_specs),
-            disabled_hooks=tuple(disabled_seen),
-            include_default_hooks=c.pick(
-                "include_default_hooks", self.include_default_hooks, _coerce_bool, True
-            ),
-            finish_verification_gate=c.pick(
-                "finish_verification_gate",
-                self.finish_verification_gate,
-                _coerce_bool,
-                defaults["finish_verification_gate"],
-            ),
-            include_tool_docs=c.pick(
-                "include_tool_docs",
-                self.include_tool_docs,
-                _coerce_bool,
-                defaults["include_tool_docs"],
-            ),
-            include_inspection_tools=c.pick(
-                "include_inspection_tools",
-                self.include_inspection_tools,
-                _coerce_bool,
-                defaults["include_inspection_tools"],
-            ),
-            permission_mode=permission_mode,
-            checkpoints=c.pick("checkpoints", self.checkpoints, _coerce_bool, True),
-            enable_plugins=c.pick(
-                "enable_plugins",
-                self.enable_plugins,
-                _coerce_bool,
-                defaults["enable_plugins"],
-            ),
-            enable_entrypoint_plugins=c.pick(
-                "enable_entrypoint_plugins",
-                self.enable_entrypoint_plugins,
-                _coerce_bool,
-                defaults["enable_entrypoint_plugins"],
-            ),
-            enable_code_mode=c.pick(
-                "enable_code_mode",
-                self.enable_code_mode,
-                _coerce_bool,
-                defaults["enable_code_mode"],
-            ),
-            plugins=plugin_configs,
-            disabled_plugins=disabled_plugins,
-            plugin_options=plugin_options,
-            docker_memory=docker_memory,
-            docker_cpus=docker_cpus,
-            docker_pids_limit=docker_pids_limit,
-            stream=c.pick(
-                "stream",
-                self.stream,
-                _coerce_bool,
-                defaults["stream"],
-            ),
-            escalate_model=escalate_model,
-            escalate_reasoning_effort=escalate_reasoning_effort,
-            escalate_on=escalate_on,
-            escalate_clean_workspace=escalate_clean_workspace,
-            escalate_max_handoff_diff_chars=escalate_max_handoff_diff_chars,
-            escalate_max_handoff_output_chars=escalate_max_handoff_output_chars,
-        )
+        return ResolvedConfig(**resolved)
 
 
 @dataclass(frozen=True)
@@ -792,16 +863,7 @@ def resolve_plugin_configs(
 ) -> dict[str, dict[str, Any]]:
     """Merges ``plugins`` config blocks across global -> preset -> project -> explicit layers."""
     merged: dict[str, dict[str, Any]] = {}
-    layer_sources: list[tuple[Any, str]] = [
-        (
-            layers.global_config.get("plugins") if layers.inherit_global else None,
-            "global",
-        ),
-        (layers.preset_config.get("plugins"), layers.preset_scope),
-        (layers.project_config.get("plugins"), "project"),
-        (explicit, "explicit"),
-    ]
-    for raw_map, scope in layer_sources:
+    for raw_map, scope in _iter_config_layers(layers, "plugins", explicit):
         if raw_map is None:
             continue
         if not isinstance(raw_map, Mapping):
@@ -826,53 +888,6 @@ def resolve_disabled_plugins(
     explicit: Sequence[str] | None = None,
 ) -> tuple[str, ...]:
     """Merges ``disabled_plugins`` lists across global -> preset -> project -> explicit layers."""
-    seen: list[str] = []
-    sources = (
-        (
-            _coerce_string_list(layers.global_config.get("disabled_plugins"), "disabled_plugins")
-            if layers.inherit_global
-            else []
-        )
-        + _coerce_string_list(layers.preset_config.get("disabled_plugins"), "disabled_plugins")
-        + _coerce_string_list(layers.project_config.get("disabled_plugins"), "disabled_plugins")
-        + _coerce_string_list(explicit, "disabled_plugins")
-    )
-    for item in sources:
-        norm = item.strip().lower()
-        if norm and norm not in seen:
-            seen.append(norm)
-    return tuple(seen)
-
-
-def normalize_cache_ttl(ttl: str | None) -> str | None:
-    """Normalizes a cache TTL setting to ``'5m'``, ``'1h'``, or ``None`` (disabled).
-
-    Supported representations:
-    - '5m', '5min', '5mins', '300', '300s' -> '5m' (standard ephemeral cache)
-    - '1h', '1hour', '1hr', '60m', '3600', '3600s' -> '1h' (extended beta cache)
-    - 'off', 'none', 'disable', 'disabled', 'false', '0', '', None -> None
-    """
-    if ttl is None:
-        return None
-    val = str(ttl).strip().lower()
-    if val in DISABLED_VALUES:
-        return None
-    if val in CACHE_TTL_CHOICES:
-        return CACHE_TTL_CHOICES[val]
-    raise ValueError(
-        f"Unsupported cache TTL: '{ttl}'. Valid options: '5m' (5 minutes), '1h' (1 hour), or 'off'."
-    )
-
-
-def normalize_reasoning_effort(effort: str | None) -> str | None:
-    """Normalizes a reasoning effort level to ``'low'``/``'medium'``/``'high'``/``'xhigh'``/``'max'``, a token budget, or ``None``."""
-    if effort is None:
-        return None
-    val = str(effort).strip().lower()
-    if val in DISABLED_VALUES:
-        return None
-    if val in REASONING_CHOICES or val.isdigit():
-        return val
-    raise ValueError(
-        f"Unsupported reasoning effort: '{effort}'. Valid options: 'low', 'medium', 'high', 'xhigh', 'max', numeric token budget, or 'off'."
+    return _resolve_layered_string_list(
+        layers, "disabled_plugins", explicit=explicit, lowercase=True
     )
