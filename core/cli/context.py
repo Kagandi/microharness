@@ -242,3 +242,8 @@ class CliContext:
 def task_requires_finish_tool(context: CliContext) -> bool:
     """Requires explicit finish-tool termination in autonomous runs for real models."""
     return not isinstance(context.model, MockModel)
+
+
+def interactive_guards_incomplete_turns(context: CliContext) -> bool:
+    """Enables narrow incomplete-turn recovery in interactive ACP/TUI runs for real models."""
+    return not isinstance(context.model, MockModel)

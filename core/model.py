@@ -468,6 +468,7 @@ class _StreamAccumulator:
     reasoning_chars: int = 0
     last_rep_check_chars: int = 0
     runaway_abort_reason: str | None = None
+    finish_reason: str | None = None
 
     @property
     def has_content_or_tools(self) -> bool:
@@ -632,6 +633,7 @@ class HttpChatModel(UsageTelemetry):
         self._cancel_probe: Callable[[], bool] | None = None
         self._last_assistant_fields: dict[str, Any] = {}
         self._last_runaway_abort: str | None = None
+        self._last_finish_reason: str | None = None
         self._context_window_probed: bool = False
         self._cached_context_window: int | None = None
         self._streaming_rejected: bool = False
@@ -1103,11 +1105,18 @@ class HttpChatModel(UsageTelemetry):
         """Returns opaque assistant fields captured from the last response."""
         return dict(self._last_assistant_fields)
 
+    def get_last_finish_reason(self) -> str | None:
+        """Returns the provider finish_reason captured from the last response, if any."""
+        return self._last_finish_reason
+
     def _finalize_completion_response(self, res_body: dict[str, Any]) -> tuple[str, list[ToolCall]]:
         """Extracts usage, opaque replay metadata, text, and tool calls from a JSON response."""
         self._update_usage(res_body.get("usage", {}))
 
-        choice = res_body["choices"][0]["message"]
+        choice_obj = res_body["choices"][0]
+        raw_fr = choice_obj.get("finish_reason") if isinstance(choice_obj, dict) else None
+        self._last_finish_reason = raw_fr if isinstance(raw_fr, str) and raw_fr else None
+        choice = choice_obj["message"]
         raw_content = choice.get("content")
         content = (
             extract_text(raw_content) if isinstance(raw_content, list) else (raw_content or "")
@@ -1210,6 +1219,9 @@ class HttpChatModel(UsageTelemetry):
             return
 
         choice0 = choices[0]
+        raw_fr = choice0.get("finish_reason")
+        if isinstance(raw_fr, str) and raw_fr:
+            acc.finish_reason = raw_fr
         delta = choice0.get("delta")
         if not isinstance(delta, dict):
             msg_fallback = choice0.get("message")
@@ -1445,6 +1457,7 @@ class HttpChatModel(UsageTelemetry):
                     break
 
         self._last_runaway_abort = acc.runaway_abort_reason
+        self._last_finish_reason = acc.finish_reason
 
         assistant_fields: dict[str, Any] = {}
         if acc.reasoning_content_parts:
@@ -1542,6 +1555,7 @@ class HttpChatModel(UsageTelemetry):
         """Generates a completion via SSE streaming, falling back cleanly when unsupported."""
         self._last_assistant_fields = {}
         self._last_runaway_abort = None
+        self._last_finish_reason = None
         if not self.supports_streaming or self._streaming_rejected:
             return self._generate_blocking_with_events(messages, tools, on_event)
 
@@ -1572,6 +1586,7 @@ class HttpChatModel(UsageTelemetry):
     ) -> tuple[str, list[ToolCall]]:
         self._last_assistant_fields = {}
         self._last_runaway_abort = None
+        self._last_finish_reason = None
         headers = self._build_headers()
         payload = self._build_payload(messages, tools)
         res_body = self._send_request(payload, headers)

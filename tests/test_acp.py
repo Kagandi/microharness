@@ -4261,5 +4261,240 @@ class TestAcpSubpackageArchitecture(unittest.TestCase):
         self.assertEqual(frame["error"]["message"], "Method not found: session/does_not_exist")
 
 
+class TestAcpSessionFixes(TestAcpServerIntegration):
+    """Regression tests for interactive continuation guards, link/finish updates, and bash cancellation."""
+
+    def test_guard_incomplete_turns_allows_clean_end_and_quietly_nudges_trailing_colon(self):
+        """Invariant: guard_incomplete_turns nudges trailing-colon narration silently and allows direct answers."""
+        model = MockModel(
+            [
+                ("Checking the file:", []),
+                ("Done.", [ToolCall(id="r1", name="read_file", arguments={"path": "note.txt"})]),
+                ("The note says hello.", []),
+            ]
+        )
+        (self.ws / "note.txt").write_text("hello\n", encoding="utf-8")
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(
+                lambda: model, require_finish_tool=False, guard_incomplete_turns=True
+            ),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+            client.recv()
+            client.recv()
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Read note"}]},
+                }
+            )
+            resp, updates = client.recv_until_id(3)
+            self.assertEqual(resp["result"]["stopReason"], "end_turn")
+            self.assertEqual(model.step_idx, 3)
+
+            thoughts = "".join(
+                n["params"]["update"]["content"]["text"]
+                for n in updates
+                if n["params"]["update"].get("sessionUpdate") == "agent_thought_chunk"
+            )
+            self.assertEqual(thoughts, "")
+
+            tool_calls = [
+                n["params"]["update"]
+                for n in updates
+                if n["params"]["update"].get("sessionUpdate") == "tool_call"
+            ]
+            self.assertEqual(len(tool_calls), 1)
+            self.assertEqual(
+                tool_calls[0]["locations"],
+                [{"path": str((self.ws / "note.txt").resolve())}],
+            )
+
+            msgs = "".join(
+                n["params"]["update"]["content"]["text"]
+                for n in updates
+                if n["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+            )
+            self.assertIn("The note says hello.", msgs)
+        finally:
+            client.close()
+
+    def test_finish_summary_preserved_after_streamed_prefix_and_on_session_load_replay(self):
+        """Invariant: finish summary is surfaced even if a prefix was streamed, and replays on session/load."""
+
+        class _StreamPrefixAndFinishModel(MockModel):
+            def generate_stream(self, messages, tools, on_event=None):
+                from core.types import STREAM_TEXT, StreamEvent
+
+                if on_event is not None:
+                    on_event(StreamEvent(kind=STREAM_TEXT, text="Finalizing:"))
+                self.step_idx += 1
+                return (
+                    "Finalizing:",
+                    [
+                        ToolCall(
+                            id="f1",
+                            name="finish",
+                            arguments={"summary": "Completed [note.txt](/abs/note.txt)."},
+                        )
+                    ],
+                )
+
+        model = _StreamPrefixAndFinishModel([])
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: model, require_finish_tool=True),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+            client.recv()
+            client.recv()
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Finish up"}]},
+                }
+            )
+            resp, updates = client.recv_until_id(3)
+            self.assertEqual(resp["result"]["stopReason"], "end_turn")
+            msgs = "".join(
+                n["params"]["update"]["content"]["text"]
+                for n in updates
+                if n["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+            )
+            self.assertEqual(msgs, "Finalizing:\n\nCompleted [note.txt](/abs/note.txt).")
+
+            # Reload active session and verify finish summary replays in agent_message_chunk
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/load",
+                    "params": {"sessionId": sid, "cwd": str(self.ws)},
+                }
+            )
+            load_resp, load_updates = client.recv_until_id(4)
+            self.assertIn("configOptions", load_resp["result"])
+            replayed = "".join(
+                n["params"]["update"]["content"]["text"]
+                for n in load_updates
+                if n["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+            )
+            self.assertEqual(replayed, "Finalizing:\n\nCompleted [note.txt](/abs/note.txt).")
+        finally:
+            client.close()
+
+    def test_session_cancel_aborts_running_local_bash_subprocess_promptly(self):
+        """Invariant: session/cancel kills an active local bash subprocess without waiting for timeout."""
+        import time
+
+        model = MockModel(
+            [
+                (
+                    "",
+                    [
+                        ToolCall(
+                            id="b1", name="bash", arguments={"command": "sleep 30", "timeout": 30}
+                        )
+                    ],
+                ),
+                ("Recovered after cancel.", []),
+            ]
+        )
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: model),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+            client.recv()
+            client.recv()
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Sleep"}]},
+                }
+            )
+
+            # Wait until tool_call notification arrives so bash is actively running
+            while True:
+                msg = client.recv()
+                upd = msg.get("params", {}).get("update", {})
+                if upd.get("sessionUpdate") == "tool_call" and upd.get("toolCallId") == "b1":
+                    break
+
+            t0 = time.monotonic()
+            client.send(
+                {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}}
+            )
+            resp, _ = client.recv_until_id(3)
+            self.assertLess(time.monotonic() - t0, 3.0)
+            self.assertEqual(resp["result"]["stopReason"], "cancelled")
+
+            # Subsequent turn works cleanly
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Next"}]},
+                }
+            )
+            resp2, updates2 = client.recv_until_id(4)
+            self.assertEqual(resp2["result"]["stopReason"], "end_turn")
+            msgs2 = "".join(
+                n["params"]["update"]["content"]["text"]
+                for n in updates2
+                if n["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+            )
+            self.assertEqual(msgs2, "Recovered after cancel.")
+        finally:
+            client.close()
+
+
 if __name__ == "__main__":
     unittest.main()

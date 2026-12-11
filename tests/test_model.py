@@ -1803,6 +1803,48 @@ class TestWave6SigningFreshness(unittest.TestCase):
         self.assertEqual(m_custom.get_context_window(), None)
         mock_urlopen.assert_not_called()
 
+    @patch("urllib.request.urlopen")
+    def test_captures_finish_reason_in_blocking_and_streaming_modes(self, mock_urlopen):
+        """Invariant: HttpChatModel captures finish_reason (e.g. 'length') in JSON and SSE modes."""
+        blocking_resp = MagicMock()
+        blocking_resp.read.return_value = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "cut off"},
+                        "finish_reason": "length",
+                    }
+                ],
+                "usage": {},
+            }
+        ).encode("utf-8")
+        blocking_resp.__enter__.return_value = blocking_resp
+
+        sse_lines = [
+            b'data: {"choices":[{"delta":{"content":"part "},"finish_reason":null}]}\n',
+            b"\n",
+            b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n',
+            b"\n",
+            b"data: [DONE]\n",
+            b"\n",
+        ]
+        sse_resp = MagicMock()
+        sse_resp.headers = {"Content-Type": "text/event-stream"}
+        sse_resp.__iter__.return_value = iter(sse_lines)
+        sse_resp.__enter__.return_value = sse_resp
+
+        mock_urlopen.side_effect = [blocking_resp, sse_resp]
+        m = HttpChatModel(base_url="https://api.example.com/v1", model="test-model", api_key="k")
+        content1, calls1 = m.generate([], [])
+        self.assertEqual(content1, "cut off")
+        self.assertEqual(calls1, [])
+        self.assertEqual(m.get_last_finish_reason(), "length")
+
+        content2, calls2 = m.generate_stream([], [])
+        self.assertEqual(content2, "part ")
+        self.assertEqual(calls2, [])
+        self.assertEqual(m.get_last_finish_reason(), "length")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,11 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-from core.cli.context import CliContext, load_cli_model_plugins, task_requires_finish_tool
+from core.cli.context import (
+    CliContext,
+    interactive_guards_incomplete_turns,
+    load_cli_model_plugins,
+)
 from core.config import ConfigLayers
 from core.harness import Harness
 from core.model import HttpChatModel, Model, ResettableModel
@@ -126,7 +130,8 @@ def serve_acp(
                 docker_pids_limit=context.docker_pids_limit,
                 preset=context.preset,
                 stream=context.stream,
-                require_finish_tool=task_requires_finish_tool(context),
+                require_finish_tool=False,
+                guard_incomplete_turns=interactive_guards_incomplete_turns(context),
                 finish_verification_gate=context.finish_verification_gate,
                 finish_gate_require_unfiltered=context.finish_gate_require_unfiltered,
                 max_cost_usd=context.max_cost_usd,

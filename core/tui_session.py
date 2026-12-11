@@ -78,6 +78,8 @@ class TuiTurnRunner:
         step_index: int = 1,
         stream: bool = DEFAULT_STREAM,
         require_finish_tool: bool = False,
+        guard_incomplete_turns: bool = False,
+        cancel_probe_setter: Callable[[Callable[[], bool] | None], None] | None = None,
     ):
         self.model = model
         self.loop = loop
@@ -89,6 +91,8 @@ class TuiTurnRunner:
         self.step_index = step_index
         self.stream = bool(stream)
         self.require_finish_tool = bool(require_finish_tool)
+        self.guard_incomplete_turns = bool(guard_incomplete_turns)
+        self.cancel_probe_setter = cancel_probe_setter
         self._last_stream_redraw: float = 0.0
         self._hit_max_steps: bool = False
 
@@ -104,7 +108,10 @@ class TuiTurnRunner:
         """Runs one agent turn, honouring Esc cancellation and Ctrl+C interrupts."""
         turn_start = self.step_index
         self._hit_max_steps = False
-        continuation = TurnContinuationState(require_finish_tool=self.require_finish_tool)
+        continuation = TurnContinuationState(
+            require_finish_tool=self.require_finish_tool,
+            guard_incomplete_turns=self.guard_incomplete_turns,
+        )
         self.state.turn_active = True
         self._install_cancel_probe()
         hooks = getattr(self.loop, "hooks", None)
@@ -245,7 +252,8 @@ class TuiTurnRunner:
             return False
 
         active_continuation = continuation or TurnContinuationState(
-            require_finish_tool=self.require_finish_tool
+            require_finish_tool=self.require_finish_tool,
+            guard_incomplete_turns=self.guard_incomplete_turns,
         )
         decision = active_continuation.evaluate(
             is_finished=is_finished,
@@ -335,10 +343,20 @@ class TuiTurnRunner:
         self.refresh()
         return True
 
-    def _install_cancel_probe(self) -> None:
+    def _set_cancel_probe(self, probe: Callable[[], bool] | None) -> None:
+        if self.cancel_probe_setter is not None:
+            self.cancel_probe_setter(probe)
+            return
         if isinstance(self.model, CancellableModel):
-            self.model.set_cancel_probe(self.cancel_probe)
+            self.model.set_cancel_probe(probe)
+        self.loop.cancel_probe = probe
+        env = getattr(getattr(self.loop, "tools", None), "env", None)
+        setter = getattr(env, "set_cancel_probe", None)
+        if callable(setter):
+            setter(probe)
+
+    def _install_cancel_probe(self) -> None:
+        self._set_cancel_probe(self.cancel_probe)
 
     def _remove_cancel_probe(self) -> None:
-        if isinstance(self.model, CancellableModel):
-            self.model.set_cancel_probe(None)
+        self._set_cancel_probe(None)

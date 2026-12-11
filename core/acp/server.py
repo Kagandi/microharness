@@ -146,6 +146,7 @@ class AcpServer:
     ) -> AcpSession:
         harness = self._build_harness(cwd, mcp_servers)
         require_finish = bool(getattr(harness, "require_finish_tool", False))
+        guard_incomplete = bool(getattr(harness, "guard_incomplete_turns", False))
         env, _, memory, tracer, loop, run_dir = harness._setup_run(
             task_id=task_id,
             system_prompt=harness._default_system_prompt(),
@@ -172,6 +173,7 @@ class AcpServer:
             max_steps_per_turn=self._max_steps_per_turn,
             cancel_join_timeout=self._cancel_join_timeout,
             require_finish_tool=require_finish,
+            guard_incomplete_turns=guard_incomplete,
         )
         session.cancel_event = cancel_event
 

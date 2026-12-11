@@ -103,6 +103,7 @@ from core.prompts import (
 )
 from core.protocols import (
     AuthFlowProvider,
+    CancellableModel,
     ModelProvider,
     StreamCallback,
     StreamingModel,
@@ -227,6 +228,7 @@ class Harness:
         action_formatters: dict[str, ActionFormatter] | None = None,
         verbose: bool = True,
         require_finish_tool: bool = False,
+        guard_incomplete_turns: bool = False,
         docker_network: str | None = None,
         allow_network_tools: bool | None = None,
         bash_timeout: float | None = None,
@@ -341,6 +343,7 @@ class Harness:
             action_formatters=action_formatters,
             verbose=verbose,
             require_finish_tool=require_finish_tool,
+            guard_incomplete_turns=guard_incomplete_turns,
             model_providers=model_providers,
             auth_flows=auth_flows,
             plugin_provider_profiles=plugin_provider_profiles,
@@ -639,6 +642,7 @@ class Harness:
         action_formatters: dict[str, ActionFormatter] | None,
         verbose: bool,
         require_finish_tool: bool,
+        guard_incomplete_turns: bool = False,
         model_providers: Sequence[ModelProvider] | None,
         auth_flows: Sequence[AuthFlowProvider] | None,
         plugin_provider_profiles: Mapping[str, Mapping[str, Any]] | None,
@@ -657,6 +661,7 @@ class Harness:
         self.action_formatters = action_formatters
         self.verbose = verbose
         self.require_finish_tool = bool(require_finish_tool)
+        self.guard_incomplete_turns = bool(guard_incomplete_turns)
 
         self.model_providers: list[ModelProvider] = list(model_providers or [])
         self.auth_flows: list[AuthFlowProvider] = list(auth_flows or [])
@@ -1628,6 +1633,27 @@ class Harness:
                 provider.teardown()
             except Exception:
                 pass
+
+    def set_cancel_probe(
+        self,
+        probe: Callable[[], bool] | None,
+        *,
+        env: Environment | None = None,
+        loop: AgentLoop | None = None,
+    ) -> None:
+        """Installs or clears cooperative cancellation across model, loop, env, and providers."""
+        if isinstance(self.model, CancellableModel):
+            self.model.set_cancel_probe(probe)
+        if loop is not None:
+            loop.cancel_probe = probe
+        if env is not None:
+            setter = getattr(env, "set_cancel_probe", None)
+            if callable(setter):
+                setter(probe)
+        for provider in self._active_tool_providers:
+            setter = getattr(provider, "set_cancel_probe", None)
+            if callable(setter):
+                setter(probe)
 
     def _make_subagent_tool_factory(
         self,
@@ -2805,6 +2831,8 @@ class Harness:
                 step_index=turns.step_index,
                 stream=self.stream,
                 require_finish_tool=self.require_finish_tool,
+                guard_incomplete_turns=self.guard_incomplete_turns,
+                cancel_probe_setter=lambda p: self.set_cancel_probe(p, env=env, loop=loop),
             )
             router.ctx.runner = runner
 

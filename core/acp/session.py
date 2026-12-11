@@ -206,6 +206,7 @@ class AcpSession:
         max_steps_per_turn: int = DEFAULT_ACP_MAX_STEPS_PER_TURN,
         cancel_join_timeout: float = DEFAULT_ACP_CANCEL_JOIN_TIMEOUT,
         require_finish_tool: bool = False,
+        guard_incomplete_turns: bool = False,
     ):
         self.session_id = session_id
         self.cwd = cwd
@@ -220,6 +221,7 @@ class AcpSession:
         self.max_steps_per_turn = max_steps_per_turn
         self.cancel_join_timeout = cancel_join_timeout
         self.require_finish_tool = bool(require_finish_tool)
+        self.guard_incomplete_turns = bool(guard_incomplete_turns)
 
         self.lock = threading.RLock()
         self.cancel_event = threading.Event()
@@ -536,7 +538,11 @@ class AcpSession:
         args = dict(ctx.tool_args) if ctx.tool_args is not None else {}
         title = _format_action_summary(ctx.tool_name, args, color=False)
         kind = _tool_kind(ctx.tool_name)
-        locations = _tool_locations(ctx.tool_name, args)
+        locations = _tool_locations(
+            ctx.tool_name,
+            args,
+            workspace_dir=getattr(self.env, "workspace_dir", self.cwd),
+        )
 
         diff_path: str | None = None
         old_text: str | None = None
@@ -807,24 +813,26 @@ class AcpSession:
                         "content": {"type": "text", "text": reasoning},
                     }
                 )
-        if not self._stream_emitted_text:
-            content = step_trace.model_response.get("content") or ""
-            if isinstance(content, str) and content:
-                self.emit_update(
-                    {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": content},
-                    }
-                )
-            else:
-                finish_output = extract_finish_tool_output(step_trace)
-                if finish_output:
-                    self.emit_update(
-                        {
-                            "sessionUpdate": "agent_message_chunk",
-                            "content": {"type": "text", "text": finish_output},
-                        }
-                    )
+        content = step_trace.model_response.get("content") or ""
+        emitted_content = self._stream_emitted_text or (isinstance(content, str) and bool(content))
+        if not self._stream_emitted_text and isinstance(content, str) and content:
+            self.emit_update(
+                {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": content},
+                }
+            )
+        finish_output = extract_finish_tool_output(step_trace)
+        if finish_output and (
+            not isinstance(content, str) or finish_output.strip() != content.strip()
+        ):
+            chunk_text = f"\n\n{finish_output}" if emitted_content else finish_output
+            self.emit_update(
+                {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": chunk_text},
+                }
+            )
 
     @staticmethod
     def _build_prompt_response(
@@ -1111,12 +1119,15 @@ class AcpSession:
         if decision.action == "max_steps":
             return "max_turn_requests"
         if decision.action == "stop_empty":
-            self.emit_update(
-                {
-                    "sessionUpdate": "agent_thought_chunk",
-                    "content": {"type": "text", "text": f"⚠️ {decision.message}\n"},
-                }
-            )
+            if self.require_finish_tool:
+                self.emit_update(
+                    {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": f"⚠️ {decision.message}\n"},
+                    }
+                )
+            else:
+                self.tracer.log(f"⚠️ {decision.message}")
             return "end_turn"
         if decision.action == "stop_runaway":
             self.emit_update(
@@ -1127,15 +1138,29 @@ class AcpSession:
             )
             return "end_turn"
         if decision.action in ("nudge_empty", "nudge_runaway"):
-            prefix = "⚠️" if decision.action == "nudge_runaway" else "↪️"
-            self.emit_update(
-                {
-                    "sessionUpdate": "agent_thought_chunk",
-                    "content": {"type": "text", "text": f"{prefix} {decision.message}\n"},
-                }
-            )
+            if decision.action == "nudge_runaway" or self.require_finish_tool:
+                prefix = "⚠️" if decision.action == "nudge_runaway" else "↪️"
+                self.emit_update(
+                    {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": f"{prefix} {decision.message}\n"},
+                    }
+                )
+            else:
+                self.tracer.log(f"↪️ {decision.message}")
             self.memory.add_user(decision.nudge_prompt)
         return None
+
+    def _set_cancel_probe(self, model: Model, probe: Callable[[], bool] | None) -> None:
+        if isinstance(model, CancellableModel):
+            model.set_cancel_probe(probe)
+        if hasattr(self.harness, "set_cancel_probe"):
+            self.harness.set_cancel_probe(probe, env=self.env, loop=self.loop)
+        else:
+            self.loop.cancel_probe = probe
+            setter = getattr(self.env, "set_cancel_probe", None)
+            if callable(setter):
+                setter(probe)
 
     def _finalize_prompt_turn(
         self,
@@ -1148,8 +1173,7 @@ class AcpSession:
         with self.lock:
             self._active_subagent_call_id = None
             self._subagent_progress_lines.clear()
-        if isinstance(model, CancellableModel):
-            model.set_cancel_probe(None)
+        self._set_cancel_probe(model, None)
         self.loop.on_stream = prev_on_stream
         if hooks is not None:
             hooks.run(
@@ -1229,12 +1253,14 @@ class AcpSession:
             model, StreamingModel
         )
         prev_on_stream = getattr(self.loop, "on_stream", None)
-        if isinstance(model, CancellableModel):
-            model.set_cancel_probe(self.cancel_event.is_set)
+        self._set_cancel_probe(model, self.cancel_event.is_set)
 
         stop_reason = "end_turn"
         turn_usage = TokenUsage()
-        continuation = TurnContinuationState(require_finish_tool=self.require_finish_tool)
+        continuation = TurnContinuationState(
+            require_finish_tool=self.require_finish_tool,
+            guard_incomplete_turns=self.guard_incomplete_turns,
+        )
         tools_reg = getattr(self.loop, "tools", None)
         subagent_tool = tools_reg.get("subagent") if tools_reg is not None else None
         raw_sub_start = (
@@ -1663,7 +1689,11 @@ class AcpSession:
             "status": status,
             "rawInput": args,
         }
-        locations = _tool_locations(call.name, args)
+        locations = _tool_locations(
+            call.name,
+            args,
+            workspace_dir=getattr(self.env, "workspace_dir", self.cwd),
+        )
         if locations:
             update["locations"] = locations
         if t_msg is not None:
@@ -1703,11 +1733,26 @@ class AcpSession:
                     "content": {"type": "text", "text": assistant_text},
                 }
             )
+        finish_outputs: list[str] = []
         for call in msg.tool_calls or []:
-            self._replay_tool_call(
-                call,
-                tool_results_by_id.get(call.id),
-                merged_exit_codes.get(call.id),
+            t_msg = tool_results_by_id.get(call.id)
+            exit_code = merged_exit_codes.get(call.id)
+            self._replay_tool_call(call, t_msg, exit_code)
+            if (
+                getattr(call, "name", None) == "finish"
+                and t_msg is not None
+                and exit_code in (None, 0)
+            ):
+                finish_text = render_content_text(t_msg.content)
+                if finish_text and finish_text.strip() != assistant_text.strip():
+                    finish_outputs.append(finish_text)
+        for finish_text in finish_outputs:
+            chunk = f"\n\n{finish_text}" if assistant_text else finish_text
+            self.emit_update(
+                {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": chunk},
+                }
             )
 
     def replay_history(
