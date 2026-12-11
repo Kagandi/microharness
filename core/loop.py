@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -9,7 +10,7 @@ from core.defaults import load_defaults
 from core.hooks import POST_STEP, PRE_STEP, HookContext, HookOutcome, HookRegistry
 from core.memory import Memory
 from core.model import AssistantMetadataModel, Model, UsageReportingModel
-from core.protocols import StreamCallback, StreamingModel
+from core.protocols import ModelCancelledError, StreamCallback, StreamingModel
 from core.tools import ToolRegistry
 from core.types import (
     ENVIRONMENT_ERROR,
@@ -55,6 +56,7 @@ class AgentLoop:
         *,
         hooks: HookRegistry | None = None,
         on_stream: StreamCallback | None = None,
+        cancel_probe: Callable[[], bool] | None = None,
     ):
         self.model = model
         self.memory = memory
@@ -64,11 +66,17 @@ class AgentLoop:
             resolved_hooks if isinstance(resolved_hooks, HookRegistry) else None
         )
         self.on_stream: StreamCallback | None = on_stream
+        self.cancel_probe: Callable[[], bool] | None = cancel_probe
         self._hook_state: dict[str, Any] = {}
         bind_fn = getattr(tools, "bind_hook_state", None)
         if callable(bind_fn):
             bind_fn(self._hook_state)
         self.last_post_step_outcome: HookOutcome | None = None
+
+    def _raise_if_cancelled(self, context: str) -> None:
+        probe = self.cancel_probe or getattr(self.model, "_cancel_probe", None)
+        if callable(probe) and probe():
+            raise ModelCancelledError(f"Turn cancelled ({context}).")
 
     def step(
         self,
@@ -152,6 +160,11 @@ class AgentLoop:
         )
         abort_probe = getattr(self.model, "get_last_runaway_abort", None)
         runaway_abort: str | None = abort_probe() if callable(abort_probe) else None
+        finish_reason_probe = getattr(self.model, "get_last_finish_reason", None)
+        raw_finish_reason = finish_reason_probe() if callable(finish_reason_probe) else None
+        finish_reason: str | None = (
+            raw_finish_reason if isinstance(raw_finish_reason, str) and raw_finish_reason else None
+        )
 
         # 4. Record assistant thought / intent into memory (compacting runaway prose)
         memory_content = content
@@ -206,6 +219,8 @@ class AgentLoop:
             }
             if runaway_abort:
                 trace_response["runaway_abort"] = runaway_abort
+            if finish_reason:
+                trace_response["finish_reason"] = finish_reason
             trace = StepTrace(
                 step_index=step_index,
                 prompt_messages=prompt_snapshot,
@@ -218,6 +233,7 @@ class AgentLoop:
             return True, trace
 
         # 6. Execute actions and record observations
+        self._raise_if_cancelled("before tool dispatch")
         tool_results: list[ToolResult] = []
         terminated = False
         stop_reason: str | None = None
@@ -229,7 +245,10 @@ class AgentLoop:
                     pool.map(lambda c: self.tools.dispatch(c, step_index=step_index), tool_calls)
                 )
         else:
-            dispatched = [self.tools.dispatch(call, step_index=step_index) for call in tool_calls]
+            dispatched = []
+            for call in tool_calls:
+                self._raise_if_cancelled("before tool call")
+                dispatched.append(self.tools.dispatch(call, step_index=step_index))
 
         tool_image_parts: list[ContentPart] = []
         tool_image_sources: list[str] = []

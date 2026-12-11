@@ -74,6 +74,9 @@ from core.cli import (
     CliContext as CliContext,
 )
 from core.cli import (
+    interactive_guards_incomplete_turns as _interactive_guards_incomplete_turns,
+)
+from core.cli import (
     load_cli_model_plugins as _load_cli_model_plugins,
 )
 from core.cli import (
@@ -1170,7 +1173,8 @@ def main(argv: list[str] | None = None) -> None:
         docker_pids_limit=context.docker_pids_limit,
         preset=context.preset,
         stream=context.stream,
-        require_finish_tool=_task_requires_finish_tool(context),
+        require_finish_tool=False,
+        guard_incomplete_turns=_interactive_guards_incomplete_turns(context),
         finish_verification_gate=context.finish_verification_gate,
         finish_gate_require_unfiltered=context.finish_gate_require_unfiltered,
         max_cost_usd=context.max_cost_usd,

@@ -80,7 +80,16 @@ class TuiSessionTestCase(unittest.TestCase):
         self.model = MockModel([])
         self.tui = FakeTui()
 
-    def _runner(self, step_results, tui=None, model=None, *, require_finish_tool=False):
+    def _runner(
+        self,
+        step_results,
+        tui=None,
+        model=None,
+        *,
+        require_finish_tool=False,
+        guard_incomplete_turns=False,
+        cancel_probe_setter=None,
+    ):
         loop = MagicMock()
         loop.step.side_effect = step_results
         return TuiTurnRunner(
@@ -92,6 +101,8 @@ class TuiSessionTestCase(unittest.TestCase):
             tui=tui or self.tui,
             cache_stats=lambda: {"cache_ttl": "5m"},
             require_finish_tool=require_finish_tool,
+            guard_incomplete_turns=guard_incomplete_turns,
+            cancel_probe_setter=cancel_probe_setter,
         )
 
 
@@ -379,6 +390,40 @@ class TestReplayMessages(TuiSessionTestCase):
         """Invariant: resuming with no messages renders nothing."""
         replay_messages(self.state, [])
         self.assertEqual(self.state.systems, [])
+
+
+class TestTuiTurnRunnerGuardedAndCancelProbe(TuiSessionTestCase):
+    def test_cancel_probe_setter_installs_and_clears_across_turn(self):
+        observed = []
+        runner = self._runner(
+            [(False, _trace("Done."))],
+            cancel_probe_setter=lambda probe: observed.append(probe),
+        )
+
+        runner.run_turn()
+
+        self.assertEqual(observed, [runner.cancel_probe, None])
+        self.assertEqual(self.state.agents, ["Done."])
+
+    def test_guard_incomplete_turns_nudges_trailing_colon_but_stops_on_direct_answer(self):
+        runner = self._runner(
+            [
+                (True, _trace("Let me check the files:")),
+                (True, _trace("All tests passed.")),
+            ],
+            guard_incomplete_turns=True,
+        )
+
+        runner.run_turn()
+
+        self.assertEqual(runner.loop.step.call_count, 2)
+        self.assertEqual(self.state.agents, ["Let me check the files:", "All tests passed."])
+        self.assertEqual(
+            self.state.systems,
+            [
+                "↪️ Incomplete no-tool turn (narration) at step 1; prompting model to continue (1/3)..."
+            ],
+        )
 
 
 if __name__ == "__main__":

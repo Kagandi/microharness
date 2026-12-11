@@ -1185,6 +1185,36 @@ class TestDockerResourceLimitsAndGuardedEnvironment(unittest.TestCase):
         self.assertIn("container is no longer running", out)
         self.assertFalse(d_env.is_running)
 
+    def test_local_execute_bash_aborts_promptly_on_cancel_probe(self):
+        """Invariant: Environment.execute_bash kills the subprocess tree and raises ModelCancelledError when cancelled."""
+        import threading
+        import time
+
+        from core.environment import Environment, GuardedEnvironment
+        from core.protocols import ModelCancelledError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Environment(workspace_dir=tmp)
+            guarded = GuardedEnvironment(env)
+            cancel_event = threading.Event()
+            guarded.set_cancel_probe(cancel_event.is_set)
+
+            # Negative case: non-cancelled command runs and returns normally
+            code, out = guarded.execute_bash("echo hello-ok", timeout=5.0)
+            self.assertEqual(code, 0)
+            self.assertEqual(out.strip(), "hello-ok")
+
+            # Positive case: long-running command cancels promptly once cancel_event is set
+            timer = threading.Timer(0.15, cancel_event.set)
+            timer.start()
+            t0 = time.monotonic()
+            try:
+                with self.assertRaises(ModelCancelledError):
+                    guarded.execute_bash("sleep 30", timeout=30.0)
+            finally:
+                timer.cancel()
+            self.assertLess(time.monotonic() - t0, 3.0)
+
 
 if __name__ == "__main__":
     unittest.main()

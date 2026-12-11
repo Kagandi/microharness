@@ -64,11 +64,17 @@ SEARCH_LIMIT: int = int(_DEFAULTS["session_search_limit"])
 
 
 DEFAULT_MAX_EMPTY_NUDGES: int = int(_DEFAULTS["max_empty_nudges"])
+DEFAULT_MAX_TURN_NUDGES: int = int(_DEFAULTS["max_turn_nudges"])
 DEFAULT_MAX_RUNAWAY_ABORTS: int = int(_DEFAULTS["max_runaway_aborts"])
+_INCOMPLETE_NARRATION_MAX_CHARS: int = int(_DEFAULTS["incomplete_narration_max_chars"])
 DEFAULT_FINISH_NUDGE = (
     "You did not call any tool in your last response. If you still have work, edits, "
     "or verification to do, continue using your tools now. Only when the entire task "
     "is complete and verified, call the `finish` tool with your final summary."
+)
+DEFAULT_INCOMPLETE_NUDGE = (
+    "Your previous message stopped mid-action without a tool call or complete answer. "
+    "Emit your next tool call now, or provide your complete answer or question directly."
 )
 DEFAULT_RUNAWAY_NUDGE = (
     "[Harness guard] Your previous response was aborted due to repetitive or runaway text "
@@ -97,22 +103,58 @@ class StepContinuationDecision:
     stop_reason: str | None = None
 
 
+def _looks_like_trailing_colon_announcement(text: str) -> bool:
+    """Returns True when short prose ends with ':' as a mid-turn lead-in without a tool call."""
+    stripped = text.strip()
+    if not stripped or len(stripped) > _INCOMPLETE_NARRATION_MAX_CHARS:
+        return False
+    if stripped.endswith("?") or stripped.endswith("://") or "```" in stripped:
+        return False
+    return stripped.endswith(":")
+
+
+def _classify_incomplete_no_tool_turn(step_trace: Any) -> str | None:
+    """Classifies clearly incomplete no-tool turns for interactive guard mode, or returns None."""
+    model_resp = getattr(step_trace, "model_response", None)
+    resp = model_resp if isinstance(model_resp, dict) else {}
+    if resp.get("finish_reason") == "length":
+        return "length"
+    text = render_content_text(resp.get("content"))
+    if not text.strip():
+        return "empty"
+    if _looks_like_trailing_colon_announcement(text):
+        return "narration"
+    return None
+
+
 class TurnContinuationState:
-    """Tracks empty-turn and runaway-generation nudges across steps in a single turn."""
+    """Tracks empty-turn, incomplete-turn, and runaway-generation nudges across one turn."""
 
     def __init__(
         self,
         *,
         require_finish_tool: bool = False,
+        guard_incomplete_turns: bool = False,
         max_empty_nudges: int = DEFAULT_MAX_EMPTY_NUDGES,
+        max_turn_nudges: int | None = None,
         max_runaway_aborts: int = DEFAULT_MAX_RUNAWAY_ABORTS,
         finish_nudge: str = DEFAULT_FINISH_NUDGE,
+        incomplete_nudge: str = DEFAULT_INCOMPLETE_NUDGE,
     ):
         self.require_finish_tool = bool(require_finish_tool)
+        self.guard_incomplete_turns = bool(guard_incomplete_turns)
         self.max_empty_nudges = max_empty_nudges
+        if max_turn_nudges is not None:
+            self.max_turn_nudges: int | None = max_turn_nudges
+        elif self.guard_incomplete_turns and not self.require_finish_tool:
+            self.max_turn_nudges = DEFAULT_MAX_TURN_NUDGES
+        else:
+            self.max_turn_nudges = None
         self.max_runaway_aborts = max_runaway_aborts
         self.finish_nudge = finish_nudge
+        self.incomplete_nudge = incomplete_nudge
         self.consecutive_empty_nudges = 0
+        self.total_empty_nudges = 0
         self.runaway_aborts = 0
 
     def evaluate(
@@ -131,10 +173,10 @@ class TurnContinuationState:
         if not is_finished:
             return StepContinuationDecision(action="continue")
 
-        runaway_abort = step_trace.model_response.get("runaway_abort")
-        if not self.require_finish_tool or tool_calls:
+        if tool_calls or not (self.require_finish_tool or self.guard_incomplete_turns):
             return StepContinuationDecision(action="finished")
 
+        runaway_abort = step_trace.model_response.get("runaway_abort")
         if isinstance(runaway_abort, str) and runaway_abort:
             self.runaway_aborts += 1
             if self.runaway_aborts > self.max_runaway_aborts:
@@ -161,13 +203,31 @@ class TurnContinuationState:
                 nudge_prompt=DEFAULT_RUNAWAY_NUDGE,
             )
 
+        incomplete_kind: str | None = None
+        if not self.require_finish_tool:
+            incomplete_kind = _classify_incomplete_no_tool_turn(step_trace)
+            if incomplete_kind is None:
+                return StepContinuationDecision(action="finished")
+
         self.consecutive_empty_nudges += 1
+        self.total_empty_nudges += 1
         if self.consecutive_empty_nudges > self.max_empty_nudges:
+            msg = (
+                f"Model stopped without calling finish after {self.max_empty_nudges} "
+                "continuation prompts; ending run."
+                if self.require_finish_tool
+                else (
+                    f"Model returned {self.max_empty_nudges} consecutive incomplete responses "
+                    "without tools; ending turn."
+                )
+            )
+            return StepContinuationDecision(action="stop_empty", message=msg)
+        if self.max_turn_nudges is not None and self.total_empty_nudges > self.max_turn_nudges:
             return StepContinuationDecision(
                 action="stop_empty",
                 message=(
-                    f"Model stopped without calling finish after {self.max_empty_nudges} "
-                    "continuation prompts; ending run."
+                    f"Reached per-turn continuation nudge limit ({self.max_turn_nudges}); "
+                    "ending turn."
                 ),
             )
         if not has_remaining_steps:
@@ -175,13 +235,23 @@ class TurnContinuationState:
                 action="max_steps",
                 stop_reason=MAX_STEPS_EXCEEDED,
             )
+        if self.require_finish_tool:
+            return StepContinuationDecision(
+                action="nudge_empty",
+                message=(
+                    f"No tool call at step {completed_step}; prompting model to continue or call "
+                    f"finish ({self.consecutive_empty_nudges}/{self.max_empty_nudges})..."
+                ),
+                nudge_prompt=self.finish_nudge,
+            )
+        cap = self.max_turn_nudges or self.max_empty_nudges
         return StepContinuationDecision(
             action="nudge_empty",
             message=(
-                f"No tool call at step {completed_step}; prompting model to continue or call "
-                f"finish ({self.consecutive_empty_nudges}/{self.max_empty_nudges})..."
+                f"Incomplete no-tool turn ({incomplete_kind}) at step {completed_step}; "
+                f"prompting model to continue ({self.total_empty_nudges}/{cap})..."
             ),
-            nudge_prompt=self.finish_nudge,
+            nudge_prompt=self.incomplete_nudge,
         )
 
 

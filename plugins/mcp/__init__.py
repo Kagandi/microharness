@@ -19,10 +19,11 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,7 @@ from core import __version__ as _CORE_VERSION
 from core.code_mode import CodeModeHelper
 from core.config import _coerce_bool, _parse_optional_positive_number
 from core.environment import Environment, is_read_only_environment
+from core.protocols import ModelCancelledError
 from core.sandbox import (
     PreparedSandboxCommand,
     SandboxPolicy,
@@ -54,6 +56,7 @@ MCP_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_MCP_STARTUP_TIMEOUT: float = float(get_mcp_default("mcp_startup_timeout"))
 DEFAULT_MCP_CALL_TIMEOUT: float = float(get_mcp_default("mcp_call_timeout"))
 DEFAULT_MCP_TEARDOWN_TIMEOUT: float = float(get_mcp_default("mcp_teardown_timeout"))
+DEFAULT_MCP_CANCEL_POLL_INTERVAL: float = float(get_mcp_default("mcp_cancel_poll_interval"))
 DEFAULT_MCP_MAX_SEARCH_RESULTS: int = int(get_mcp_default("mcp_max_search_results"))
 DEFAULT_MCP_SANDBOX_MODE: str = str(get_mcp_default("mcp_sandbox_mode"))
 DEFAULT_MCP_SANDBOX_FILESYSTEM: str = str(get_mcp_default("mcp_sandbox_filesystem"))
@@ -372,6 +375,30 @@ def _build_http_opener(allowed_hosts: tuple[str, ...]) -> urllib.request.OpenerD
     return urllib.request.build_opener()
 
 
+def _wait_queue_with_cancel(
+    waiter: queue.Queue[dict[str, Any]],
+    timeout: float,
+    cancel_probe: Callable[[], bool] | None,
+    *,
+    poll_interval: float = DEFAULT_MCP_CANCEL_POLL_INTERVAL,
+) -> dict[str, Any]:
+    """Waits on ``waiter`` up to ``timeout`` seconds, aborting promptly when cancelled."""
+    if cancel_probe is None:
+        return waiter.get(timeout=timeout)
+    deadline = time.monotonic() + max(0.0, timeout)
+    interval = max(0.01, float(poll_interval))
+    while True:
+        if cancel_probe():
+            raise ModelCancelledError("MCP request cancelled.")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise queue.Empty
+        try:
+            return waiter.get(timeout=min(interval, remaining))
+        except queue.Empty:
+            continue
+
+
 class _StdioMcpTransport:
     """Newline-delimited JSON-RPC 2.0 transport over subprocess stdio."""
 
@@ -393,6 +420,10 @@ class _StdioMcpTransport:
         self._pending: dict[int, queue.Queue[dict[str, Any]]] = {}
         self._closed = False
         self._use_process_group = False
+        self._cancel_probe: Callable[[], bool] | None = None
+
+    def set_cancel_probe(self, probe: Callable[[], bool] | None) -> None:
+        self._cancel_probe = probe
 
     def start(self) -> None:
         if self._prepared is not None:
@@ -489,6 +520,10 @@ class _StdioMcpTransport:
                 raise RuntimeError(f"MCP server '{self.config.name}' write failed: {exc}") from exc
 
     def request(self, method: str, params: dict[str, Any] | None, timeout: float) -> Any:
+        cancel_probe = self._cancel_probe
+        if cancel_probe is not None and cancel_probe():
+            raise ModelCancelledError("MCP request cancelled.")
+
         with self._lock:
             if self._closed:
                 raise RuntimeError(f"MCP server '{self.config.name}' is closed.")
@@ -503,7 +538,18 @@ class _StdioMcpTransport:
 
         try:
             self._write_message(payload)
-            response = waiter.get(timeout=timeout)
+            response = _wait_queue_with_cancel(waiter, timeout, cancel_probe)
+        except ModelCancelledError:
+            with self._lock:
+                self._pending.pop(req_id, None)
+            try:
+                self.notify(
+                    "notifications/cancelled",
+                    {"requestId": req_id, "reason": "Session cancelled."},
+                )
+            except Exception:
+                pass
+            raise
         except queue.Empty as exc:
             with self._lock:
                 self._pending.pop(req_id, None)
@@ -623,6 +669,10 @@ class _HttpMcpTransport:
         self._next_id = 1
         self._session_id: str | None = None
         self._opener = _build_http_opener(config.sandbox.allowed_hosts)
+        self._cancel_probe: Callable[[], bool] | None = None
+
+    def set_cancel_probe(self, probe: Callable[[], bool] | None) -> None:
+        self._cancel_probe = probe
 
     def start(self) -> None:
         if self.config.sandbox.allowed_hosts:
@@ -695,6 +745,9 @@ class _HttpMcpTransport:
         return parsed
 
     def request(self, method: str, params: dict[str, Any] | None, timeout: float) -> Any:
+        cancel_probe = self._cancel_probe
+        if cancel_probe is not None and cancel_probe():
+            raise ModelCancelledError("MCP request cancelled.")
         with self._lock:
             req_id = self._next_id
             self._next_id += 1
@@ -742,6 +795,10 @@ class _SseMcpTransport:
         self._reader_thread: threading.Thread | None = None
         self._closed = False
         self._opener = _build_http_opener(config.sandbox.allowed_hosts)
+        self._cancel_probe: Callable[[], bool] | None = None
+
+    def set_cancel_probe(self, probe: Callable[[], bool] | None) -> None:
+        self._cancel_probe = probe
 
     def start(self) -> None:
         if self.config.sandbox.allowed_hosts:
@@ -901,6 +958,10 @@ class _SseMcpTransport:
         return None
 
     def request(self, method: str, params: dict[str, Any] | None, timeout: float) -> Any:
+        cancel_probe = self._cancel_probe
+        if cancel_probe is not None and cancel_probe():
+            raise ModelCancelledError("MCP request cancelled.")
+
         with self._lock:
             if self._closed:
                 raise RuntimeError(f"MCP server '{self.config.name}' is closed.")
@@ -919,7 +980,11 @@ class _SseMcpTransport:
                 with self._lock:
                     self._pending.pop(req_id, None)
                 return _extract_rpc_result(direct)
-            response = waiter.get(timeout=timeout)
+            response = _wait_queue_with_cancel(waiter, timeout, cancel_probe)
+        except ModelCancelledError:
+            with self._lock:
+                self._pending.pop(req_id, None)
+            raise
         except queue.Empty as exc:
             with self._lock:
                 self._pending.pop(req_id, None)
@@ -1132,6 +1197,9 @@ class _McpServerConnection:
             timeout=self.config.call_timeout,
         )
         return _format_mcp_call_result(result)
+
+    def set_cancel_probe(self, probe: Callable[[], bool] | None) -> None:
+        self._transport.set_cancel_probe(probe)
 
     def close(self) -> None:
         self._transport.close()
@@ -1349,6 +1417,13 @@ class McpToolProvider:
         self._raw_servers = {str(k): dict(v) for k, v in servers.items()}
         self.connections: dict[str, _McpServerConnection] = {}
         self._env: Environment | None = None
+        self._cancel_probe: Callable[[], bool] | None = None
+
+    def set_cancel_probe(self, probe: Callable[[], bool] | None) -> None:
+        """Installs or clears a cooperative cancellation probe across active MCP servers."""
+        self._cancel_probe = probe
+        for conn in self.connections.values():
+            conn.set_cancel_probe(probe)
 
     def _fail_or_warn(self, required: bool, message: str) -> None:
         if required:
@@ -1483,6 +1558,7 @@ class McpToolProvider:
                 )
                 continue
 
+            conn.set_cancel_probe(self._cancel_probe)
             self.connections[name] = conn
 
     def get_tools(self) -> Sequence[Tool]:

@@ -4,6 +4,7 @@
   "mcp_startup_timeout": 15.0,
   "mcp_call_timeout": 30.0,
   "mcp_teardown_timeout": 2.0,
+  "mcp_cancel_poll_interval": 0.05,
   "mcp_max_search_results": 20,
   "mcp_sandbox_mode": "auto",
   "mcp_sandbox_filesystem": "workspace",

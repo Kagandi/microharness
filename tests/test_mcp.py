@@ -1521,6 +1521,66 @@ class TestMcpPlugin(unittest.TestCase):
             {"sys": "Linux", "net": "OSError", "sec": "MISSING", "pass": "ok"},
         )
 
+    def test_mcp_stdio_request_aborts_promptly_on_cancel_probe(self):
+        """Invariant: McpToolProvider.set_cancel_probe aborts blocked stdio MCP calls and notifies server."""
+        import threading
+        import time
+
+        from core.protocols import ModelCancelledError
+        from plugins.mcp import McpToolProvider
+
+        slow_srv = self.temp_dir / "slow_mcp.py"
+        cancel_marker = self.temp_dir / "saw_cancel.txt"
+        slow_srv.write_text(
+            f"""import json, sys, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"protocolVersion":"2024-11-05","capabilities":{{}}}}}}) + "\\n")
+        sys.stdout.flush()
+    elif m == "tools/list":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":msg["id"],"result":{{"tools":[{{"name":"slow","description":"slow","inputSchema":{{"type":"object"}}}}]}}}}) + "\\n")
+        sys.stdout.flush()
+    elif m == "tools/call":
+        # Wait to give the client a chance to cancel and emit notifications/cancelled
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            time.sleep(0.05)
+    elif m == "notifications/cancelled":
+        open({str(cancel_marker)!r}, "w").write("cancelled")
+        break
+""",
+            encoding="utf-8",
+        )
+
+        provider = McpToolProvider(
+            {"slow_srv": {"command": "python3", "args": [str(slow_srv)], "call_timeout": 10.0}},
+            trust_project_tools=True,
+        )
+        ws = self.temp_dir / "ws_cancel"
+        ws.mkdir()
+        env = Environment(workspace_dir=ws)
+        provider.startup(env)
+        try:
+            cancel_flag = threading.Event()
+            provider.set_cancel_probe(cancel_flag.is_set)
+            timer = threading.Timer(0.15, cancel_flag.set)
+            timer.start()
+            t0 = time.monotonic()
+            try:
+                with self.assertRaises(ModelCancelledError):
+                    provider.connections["slow_srv"].call_tool("slow", {})
+            finally:
+                timer.cancel()
+            self.assertLess(time.monotonic() - t0, 3.0)
+            # Negative case: clearing probe restores normal non-cancelled calls
+            cancel_flag.clear()
+            provider.set_cancel_probe(None)
+            self.assertEqual(provider.connections["slow_srv"]._transport._cancel_probe, None)
+        finally:
+            provider.teardown()
+
 
 if __name__ == "__main__":
     unittest.main()

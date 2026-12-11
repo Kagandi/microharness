@@ -345,6 +345,11 @@ class AcpClientEnvironment(Environment):
     def register_teardown_hook(self, callback: Callable[[], None]) -> None:
         self._inner.register_teardown_hook(callback)
 
+    def set_cancel_probe(self, probe: Callable[[], bool] | None) -> None:
+        setter = getattr(self._inner, "set_cancel_probe", None)
+        if callable(setter):
+            setter(probe)
+
     def teardown(self) -> None:
         self._inner.teardown()
 

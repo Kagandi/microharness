@@ -367,7 +367,7 @@ You can inspect or control the harness runtime directly:
 The two cancel keys are **not** equivalent, and the status bar says so while a turn runs:
 
 * **`Ctrl+C`** aborts the active step immediately, including a request that is already in flight. The incomplete tool turn is dropped and the session stays usable.
-* **`Esc`** is a cooperative cancel. It takes effect at the next step boundary and while the model waits between retries (for example during a throttle backoff). The moment it is seen the UI prints `Cancelling… aborting the pending model request` and abandons the wait.
+* **`Esc`** is a cooperative cancel. It takes effect between SSE stream chunks, during retry/backoff waits (for example during a throttle backoff), inside local `bash` subprocesses and stdio/SSE MCP calls, between sequential tool calls, and at the next step boundary. The moment it is seen the UI prints `Cancelling… aborting the pending model request` and abandons the wait.
 
 `Esc` cannot abort a request that is currently waiting on the provider, because the HTTP timeout covers time-to-first-byte and shortening it would break slow models. Use `Ctrl+C` for that. See SPEC.md §5.2 for the planned work to unify the two.
 

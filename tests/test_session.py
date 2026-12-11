@@ -1090,3 +1090,187 @@ class TestLoadSessionMessagesFallbacks(unittest.TestCase):
         self.assertEqual(messages, [])
         self.assertEqual(meta["finish_reason"], "unknown")
         self.assertEqual(meta["run_id"], "empty")
+
+
+class TestGuardIncompleteTurns(unittest.TestCase):
+    def test_guard_incomplete_turns_nudges_narration_length_and_empty_but_allows_answers(self):
+        """Invariant: guard_incomplete_turns nudges broken/trailing-colon turns and passes valid answers."""
+        from core.session import TurnContinuationState
+
+        state = TurnContinuationState(require_finish_tool=False, guard_incomplete_turns=True)
+
+        # Normal complete prose, questions, and waiting status finish cleanly
+        for text in (
+            "All tests pass.",
+            "Which database engine should I target?",
+            "Waiting for the delegated child to complete.",
+            "See https://example.com",
+        ):
+            d = state.evaluate(
+                is_finished=True,
+                step_trace=_Trace(text),
+                completed_step=1,
+                has_remaining_steps=True,
+            )
+            self.assertEqual(d.action, "finished")
+
+        # Trailing-colon narration is nudged
+        d_colon = state.evaluate(
+            is_finished=True,
+            step_trace=_Trace("Checking the verifier:"),
+            completed_step=2,
+            has_remaining_steps=True,
+        )
+        self.assertEqual(d_colon.action, "nudge_empty")
+        self.assertIn("Incomplete no-tool turn (narration)", d_colon.message)
+
+        # Tool call resets consecutive count, and finish_reason='length' is nudged
+        length_trace = _Trace("Partial output")
+        length_trace.model_response["finish_reason"] = "length"
+        d_len = state.evaluate(
+            is_finished=True,
+            step_trace=length_trace,
+            completed_step=3,
+            has_remaining_steps=True,
+        )
+        self.assertEqual(d_len.action, "nudge_empty")
+        self.assertIn("(length)", d_len.message)
+
+        # Empty response is nudged
+        d_empty = state.evaluate(
+            is_finished=True,
+            step_trace=_Trace("   "),
+            completed_step=4,
+            has_remaining_steps=True,
+        )
+        self.assertEqual(d_empty.action, "nudge_empty")
+        self.assertIn("(empty)", d_empty.message)
+
+        # Negative case: disabled guard allows trailing colon and length without nudging
+        off = TurnContinuationState(require_finish_tool=False, guard_incomplete_turns=False)
+        self.assertEqual(
+            off.evaluate(
+                is_finished=True,
+                step_trace=_Trace("Checking:"),
+                completed_step=1,
+                has_remaining_steps=True,
+            ).action,
+            "finished",
+        )
+        self.assertEqual(
+            off.evaluate(
+                is_finished=True,
+                step_trace=length_trace,
+                completed_step=2,
+                has_remaining_steps=True,
+            ).action,
+            "finished",
+        )
+
+    def test_guard_incomplete_turns_caps_total_nudges_across_interleaved_tool_calls(self):
+        """Invariant: per-turn nudge cap stops repeated narration loops even when tools run between nudges."""
+        from core.session import TurnContinuationState
+
+        state = TurnContinuationState(
+            require_finish_tool=False,
+            guard_incomplete_turns=True,
+            max_empty_nudges=3,
+            max_turn_nudges=2,
+        )
+        tool_trace = _Trace("ok")
+        tool_trace.model_response["tool_calls"] = [{"id": "t1", "name": "bash", "arguments": {}}]
+
+        # Nudge 1 -> tool call (resets consecutive) -> Nudge 2 -> tool call -> 3rd triggers cap
+        d1 = state.evaluate(
+            is_finished=True,
+            step_trace=_Trace("Step A:"),
+            completed_step=1,
+            has_remaining_steps=True,
+        )
+        self.assertEqual(d1.action, "nudge_empty")
+        self.assertEqual(
+            state.evaluate(
+                is_finished=False,
+                step_trace=tool_trace,
+                completed_step=2,
+                has_remaining_steps=True,
+            ).action,
+            "continue",
+        )
+        d2 = state.evaluate(
+            is_finished=True,
+            step_trace=_Trace("Step B:"),
+            completed_step=3,
+            has_remaining_steps=True,
+        )
+        self.assertEqual(d2.action, "nudge_empty")
+        self.assertEqual(
+            state.evaluate(
+                is_finished=False,
+                step_trace=tool_trace,
+                completed_step=4,
+                has_remaining_steps=True,
+            ).action,
+            "continue",
+        )
+        d3 = state.evaluate(
+            is_finished=True,
+            step_trace=_Trace("Step C:"),
+            completed_step=5,
+            has_remaining_steps=True,
+        )
+        self.assertEqual(d3.action, "stop_empty")
+        self.assertIn("per-turn continuation nudge limit (2)", d3.message)
+
+    def test_agent_loop_aborts_sequential_multi_tool_step_on_cancel_probe(self):
+        """Invariant: AgentLoop.step aborts between sequential tool calls when cancel_probe fires."""
+        from core.environment import Environment
+        from core.loop import AgentLoop
+        from core.memory import Memory
+        from core.protocols import ModelCancelledError
+        from core.tools import ToolRegistry
+        from core.types import ToolCall
+
+        calls_seen: list[str] = []
+        cancelled = False
+
+        class _SeqTool:
+            name = "seq_tool"
+            description = "seq"
+            parameters = {"type": "object", "properties": {"label": {"type": "string"}}}
+
+            def execute(self, label: str = ""):
+                nonlocal cancelled
+                calls_seen.append(label)
+                if label == "first":
+                    cancelled = True
+                return 0, f"ran:{label}"
+
+        class _TwoToolModel(MockModel):
+            def get_last_finish_reason(self):
+                return "tool_calls"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Environment(workspace_dir=tmp)
+            reg = ToolRegistry(env)
+            reg.register(_SeqTool())
+            model = _TwoToolModel(
+                [
+                    (
+                        "Running two tools",
+                        [
+                            ToolCall(id="c1", name="seq_tool", arguments={"label": "first"}),
+                            ToolCall(id="c2", name="seq_tool", arguments={"label": "second"}),
+                        ],
+                    )
+                ]
+            )
+            loop = AgentLoop(
+                model,
+                Memory(system_prompt="sys", user_prompt="go"),
+                reg,
+                cancel_probe=lambda: cancelled,
+            )
+            with self.assertRaises(ModelCancelledError):
+                loop.step(step_index=1)
+            self.assertEqual(calls_seen, ["first"])

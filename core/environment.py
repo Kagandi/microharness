@@ -7,13 +7,19 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
+import time
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from core.defaults import load_defaults
 from core.editing import apply_text_edit, apply_text_edits
+from core.protocols import ModelCancelledError
 from core.types import normalize_permission_mode
+
+_CANCEL_POLL_INTERVAL_S: float = float(load_defaults()["cancel_poll_interval"])
 
 
 @runtime_checkable
@@ -117,6 +123,11 @@ class Environment:
             self.logs_dir = self.workspace_dir / ".logs"
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self._teardown_hooks: list[Callable[[], None]] = []
+        self._cancel_probe: Callable[[], bool] | None = None
+
+    def set_cancel_probe(self, probe: Callable[[], bool] | None) -> None:
+        """Installs or clears a cooperative cancellation probe for bash execution."""
+        self._cancel_probe = probe
 
     def populate_files(self, files: dict[str, str]) -> None:
         """Populate initial workspace files."""
@@ -280,8 +291,103 @@ class Environment:
             return None
         return diff_out if diff_out.endswith("\n") else f"{diff_out}\n"
 
+    @staticmethod
+    def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+        else:
+            proc.kill()
+
+    def _run_cancellable_popen(
+        self,
+        command: str,
+        *,
+        timeout: float,
+        cancel_probe: Callable[[], bool],
+    ) -> tuple[int, str]:
+        if cancel_probe():
+            raise ModelCancelledError("Session cancelled.")
+
+        popen_kwargs: dict[str, Any] = {
+            "shell": True,
+            "cwd": str(self.workspace_dir),
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+
+        proc = subprocess.Popen(command, **popen_kwargs)
+        chunks: list[str] = []
+
+        def _drain() -> None:
+            if proc.stdout is None:
+                return
+            try:
+                chunks.append(proc.stdout.read())
+            except Exception:
+                pass
+
+        reader = threading.Thread(target=_drain, daemon=True)
+        reader.start()
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        try:
+            while True:
+                if cancel_probe():
+                    self._kill_process_tree(proc)
+                    try:
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        pass
+                    reader.join(timeout=0.5)
+                    raise ModelCancelledError("Session cancelled.")
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._kill_process_tree(proc)
+                    try:
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        pass
+                    reader.join(timeout=1.0)
+                    raise subprocess.TimeoutExpired(command, timeout, output="".join(chunks))
+
+                try:
+                    proc.wait(timeout=min(_CANCEL_POLL_INTERVAL_S, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except ModelCancelledError:
+            raise
+        except subprocess.TimeoutExpired as exc:
+            return _decode_timeout_output(exc, timeout, stdout_override="".join(chunks))
+        except Exception:
+            self._kill_process_tree(proc)
+            raise
+
+        reader.join(timeout=1.0)
+        return proc.returncode, "".join(chunks)
+
     def execute_bash(self, command: str, timeout: float = 30.0) -> tuple[int, str]:
         """Execute a shell command inside the workspace directory."""
+        cancel_probe = getattr(self, "_cancel_probe", None)
+        if callable(cancel_probe):
+            try:
+                return self._run_cancellable_popen(
+                    command, timeout=timeout, cancel_probe=cancel_probe
+                )
+            except ModelCancelledError:
+                raise
+            except Exception as exc:
+                return 1, f"[Execution error: {exc}]"
+
         if os.name != "posix":
             try:
                 process = _run_command_process(
@@ -674,6 +780,11 @@ class ReadOnlyEnvironment(Environment):
             return 1, f"Error: Read-only environment blocked bash command: {reason}"
         return self._inner.execute_bash(command, timeout=timeout)
 
+    def set_cancel_probe(self, probe: Callable[[], bool] | None) -> None:
+        setter = getattr(self._inner, "set_cancel_probe", None)
+        if callable(setter):
+            setter(probe)
+
     def register_teardown_hook(self, callback: Callable[[], None]) -> None:
         return None
 
@@ -810,6 +921,11 @@ class GuardedEnvironment(Environment):
         if not ok:
             return 1, f"Error: {reason}"
         return self._inner.execute_bash(command, timeout=timeout)
+
+    def set_cancel_probe(self, probe: Callable[[], bool] | None) -> None:
+        setter = getattr(self._inner, "set_cancel_probe", None)
+        if callable(setter):
+            setter(probe)
 
     def register_teardown_hook(self, callback: Callable[[], None]) -> None:
         self._inner.register_teardown_hook(callback)

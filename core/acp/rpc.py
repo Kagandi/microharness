@@ -147,7 +147,12 @@ def _extract_reasoning_text(extra_fields: Mapping[str, Any] | None) -> str:
     return "".join(parts)
 
 
-def _tool_locations(tool_name: str, args: Any) -> list[dict[str, Any]] | None:
+def _tool_locations(
+    tool_name: str,
+    args: Any,
+    *,
+    workspace_dir: Path | None = None,
+) -> list[dict[str, Any]] | None:
     """Extracts ACP ToolCallLocation entries from file-oriented tool arguments."""
     if not isinstance(args, Mapping):
         return None
@@ -156,7 +161,18 @@ def _tool_locations(tool_name: str, args: Any) -> list[dict[str, Any]] | None:
         return None
     if tool_name not in ("read_file", "write_file", "edit_file", "grep", "glob"):
         return None
-    loc: dict[str, Any] = {"path": raw_path.strip()}
+    clean_path = raw_path.strip()
+    if workspace_dir is not None:
+        candidate = Path(clean_path).expanduser()
+        if not candidate.is_absolute():
+            candidate = workspace_dir / candidate
+        try:
+            resolved_path = str(candidate.resolve())
+        except OSError:
+            resolved_path = str(candidate)
+    else:
+        resolved_path = clean_path
+    loc: dict[str, Any] = {"path": resolved_path}
     start_line = args.get("start_line")
     if isinstance(start_line, int) and not isinstance(start_line, bool) and start_line >= 1:
         loc["line"] = start_line

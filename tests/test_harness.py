@@ -2875,8 +2875,8 @@ class TestCliContext(unittest.TestCase):
         self.assertEqual(len(captured_tasks), 1)
         self.assertFalse(captured_tasks[0].require_finish_tool)
 
-    def test_acp_and_tui_entrypoints_enable_require_finish_tool_for_real_models(self):
-        """Invariant: _run_acp_cli and interactive main() set require_finish_tool=True for non-MockModel."""
+    def test_acp_and_tui_entrypoints_guard_incomplete_turns_without_requiring_finish(self):
+        """Invariant: _run_acp_cli and interactive main() use guard_incomplete_turns=True (not require_finish_tool) for real models."""
         import argparse
         import io
 
@@ -2930,7 +2930,8 @@ class TestCliContext(unittest.TestCase):
             )
 
         self.assertEqual(len(captured_harnesses), 1)
-        self.assertTrue(captured_harnesses[0].require_finish_tool)
+        self.assertFalse(captured_harnesses[0].require_finish_tool)
+        self.assertTrue(captured_harnesses[0].guard_incomplete_turns)
 
         captured_harnesses.clear()
         mock_ctx = self._context(
@@ -2950,6 +2951,7 @@ class TestCliContext(unittest.TestCase):
             )
         self.assertEqual(len(captured_harnesses), 1)
         self.assertFalse(captured_harnesses[0].require_finish_tool)
+        self.assertFalse(captured_harnesses[0].guard_incomplete_turns)
 
         tui_harnesses: list[Harness] = []
 
@@ -2965,7 +2967,8 @@ class TestCliContext(unittest.TestCase):
             cli_main()
 
         self.assertEqual(len(tui_harnesses), 1)
-        self.assertTrue(tui_harnesses[0].require_finish_tool)
+        self.assertFalse(tui_harnesses[0].require_finish_tool)
+        self.assertTrue(tui_harnesses[0].guard_incomplete_turns)
 
 
 class TestFinishToolAndContinuation(unittest.TestCase):
