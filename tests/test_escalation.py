@@ -31,6 +31,7 @@ from core.escalation import (
     build_run_telemetry,
     check_escalation_guards,
     evaluate_run,
+    extract_attempt_failure_output,
     merge_escalated_attempts,
     truncate_handoff_text,
     write_run_patch,
@@ -1457,6 +1458,96 @@ class TestTaskBoundaryEscalation(unittest.TestCase):
         self.assertEqual(len(attempts_meta), 2)
         self.assertFalse(attempts_meta[0]["passed"])
         self.assertTrue(attempts_meta[1]["passed"])
+
+    def test_handoff_preserves_middle_failure_headers_across_truncation(self) -> None:
+        """Invariant: oversized failure output pins every unique failing test line up top while staying bounded."""
+        feedback = "\n".join(
+            [
+                "Score: 0.99 | Partial: 0.99 | F2P: 67/69 | P2P: 280/282",
+                "[verifier] ===== FAILURES (4) =====",
+                "[verifier] ✗ [p2p] tests.test_one",
+                "    " + ("traceback_one " * 30),
+                "[verifier] ✗ [p2p] tests.test_two_middle_hidden",
+                "    " + ("traceback_two " * 80),
+                "[verifier] ✗ [f2p] tests.test_three",
+                "    " + ("traceback_three " * 30),
+                "[verifier] ✗ [f2p] tests.test_four",
+                "    TAIL_ASSERTION_MARKER",
+            ]
+        )
+        extracted = extract_attempt_failure_output(
+            finish_reason="completed",
+            eval_result=EvalResult(passed=False, score=0.99, feedback=feedback),
+            max_output_chars=500,
+        )
+        self.assertLessEqual(len(extracted), 500)
+        self.assertTrue(extracted.startswith("Failure summary:"))
+        self.assertIn("[verifier] ✗ [p2p] tests.test_one", extracted)
+        self.assertIn("[verifier] ✗ [p2p] tests.test_two_middle_hidden", extracted)
+        self.assertIn("[verifier] ✗ [f2p] tests.test_three", extracted)
+        self.assertIn("[verifier] ✗ [f2p] tests.test_four", extracted)
+        self.assertIn("TAIL_ASSERTION_MARKER", extracted)
+
+        # Negative / overflow guard: when failing lines exceed half budget, truncates gracefully within max_chars.
+        many_failures = "\n".join(
+            f"FAILED tests/test_mod.py::test_case_{idx:03d} - assertion details {idx}"
+            for idx in range(40)
+        )
+        bounded = extract_attempt_failure_output(
+            finish_reason="completed",
+            eval_result=EvalResult(passed=False, score=0.0, feedback=many_failures),
+            max_output_chars=260,
+        )
+        self.assertLessEqual(len(bounded), 260)
+        self.assertIn("FAILED tests/test_mod.py::test_case_000", bounded)
+        self.assertIn("more)", bounded)
+
+    def test_handoff_includes_changed_files_summary_and_workspace_mode_guidance(self) -> None:
+        """Invariant: truncated multi-file diffs prepend a changed-files summary and Attempt 2 instructions distinguish dirty vs clean workspace."""
+        multi_diff = "\n".join(
+            [
+                "diff --git a/alpha.py b/alpha.py",
+                "--- a/alpha.py",
+                "+++ b/alpha.py",
+                "@@ -1,2 +1,3 @@",
+                "-old_a",
+                "+new_a1",
+                "+new_a2",
+                "+ " + ("A" * 240),
+                "diff --git a/zeta/csv_stream.go b/zeta/csv_stream.go",
+                "--- a/zeta/csv_stream.go",
+                "+++ b/zeta/csv_stream.go",
+                "@@ -10,1 +10,2 @@",
+                "+added_stream_fix",
+            ]
+        )
+        dirty_prompt = build_escalation_handoff_prompt(
+            original_instruction="Fix csv stream",
+            finish_reason="completed",
+            step_count=12,
+            eval_result=EvalResult(passed=False, score=0.9, feedback="FAIL\tpkg/stream"),
+            patch_diff=multi_diff,
+            clean_workspace=False,
+            max_output_chars=400,
+            max_diff_chars=360,
+        )
+        self.assertIn("Changed files in Attempt 1 diff (2):", dirty_prompt)
+        self.assertIn("- `alpha.py` (+3 / -1)", dirty_prompt)
+        self.assertIn("- `zeta/csv_stream.go` (+1 / -0)", dirty_prompt)
+        self.assertIn("Do NOT repeat greenfield discovery", dirty_prompt)
+
+        clean_prompt = build_escalation_handoff_prompt(
+            original_instruction="Fix csv stream",
+            finish_reason="completed",
+            step_count=12,
+            eval_result=EvalResult(passed=False, score=0.9, feedback="FAIL\tpkg/stream"),
+            patch_diff=multi_diff,
+            clean_workspace=True,
+            max_output_chars=400,
+            max_diff_chars=360,
+        )
+        self.assertIn("workspace was reset to its clean pre-task state", clean_prompt)
+        self.assertNotIn("Do NOT repeat greenfield discovery", clean_prompt)
 
 
 if __name__ == "__main__":
