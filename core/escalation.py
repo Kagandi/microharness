@@ -105,6 +105,143 @@ def truncate_handoff_text(
     return f"{cleaned[:keep]}{marker}"
 
 
+_FAILURE_HEADER_PREFIXES: tuple[str, ...] = (
+    "[verifier] ✗",
+    "FAILED ",
+    "ERROR ",
+    "--- FAIL:",
+    "FAIL\t",
+    "FAIL:",
+    "ERROR:",
+    "✗ ",
+)
+
+
+def truncate_preserving_matching_lines(
+    text: str,
+    max_chars: int,
+    *,
+    prefixes: Sequence[str],
+    heading: str,
+) -> str:
+    """Truncates ``text`` to ``<= max_chars`` while keeping unique matching header lines up top."""
+    cleaned = text.strip()
+    if max_chars <= 0 or not cleaned:
+        return ""
+    if len(cleaned) <= max_chars:
+        return cleaned
+
+    matching = [
+        line.strip()
+        for line in cleaned.splitlines()
+        if any(line.strip().startswith(prefix) for prefix in prefixes)
+    ]
+    if not matching or max_chars < 64:
+        return truncate_handoff_text(cleaned, max_chars, preserve_tail=True)
+
+    deduped = list(dict.fromkeys(matching))
+    header_budget = max_chars // 2
+    more_reserve = 32
+    kept_headers: list[str] = [heading]
+    used = len(heading)
+    omitted = 0
+    for idx, item in enumerate(deduped):
+        item_budget = max(16, header_budget - len(heading) - more_reserve - 1)
+        clipped_item = truncate_handoff_text(item, item_budget, preserve_tail=False)
+        reserve = more_reserve if idx < len(deduped) - 1 else 0
+        candidate_len = used + 1 + len(clipped_item)
+        if candidate_len + reserve > header_budget and idx > 0:
+            omitted = len(deduped) - idx
+            break
+        kept_headers.append(clipped_item)
+        used = candidate_len
+
+    if omitted:
+        kept_headers.append(f"... (+{omitted} more)")
+
+    header_block = "\n".join(kept_headers)
+    if len(header_block) >= max_chars:
+        return truncate_handoff_text(cleaned, max_chars, preserve_tail=True)
+
+    tail_budget = max_chars - len(header_block) - 2
+    if tail_budget < 24:
+        return header_block[:max_chars]
+    tail_block = truncate_handoff_text(cleaned, tail_budget, preserve_tail=True)
+    return f"{header_block}\n\n{tail_block}" if tail_block else header_block
+
+
+def _summarize_unified_diff(patch_diff: str) -> list[str]:
+    """Extracts per-file ``path (+adds / -dels)`` entries from a unified git diff."""
+    files: list[tuple[str, int, int]] = []
+    cur_path: str | None = None
+    adds = 0
+    dels = 0
+    in_hunk = False
+
+    def _flush() -> None:
+        if cur_path is not None:
+            files.append((cur_path, adds, dels))
+
+    for line in patch_diff.splitlines():
+        if line.startswith("diff --git "):
+            _flush()
+            parts = line.split()
+            b_part = parts[3] if len(parts) >= 4 else ""
+            a_part = parts[2] if len(parts) >= 3 else ""
+            if b_part.startswith("b/") and b_part != "b/dev/null":
+                cur_path = b_part[2:]
+            elif a_part.startswith("a/") and a_part != "a/dev/null":
+                cur_path = a_part[2:]
+            else:
+                cur_path = parts[-1] if parts else "unknown"
+            adds = 0
+            dels = 0
+            in_hunk = False
+        elif cur_path is not None:
+            if line.startswith("@@"):
+                in_hunk = True
+            elif in_hunk and line.startswith("+") and not line.startswith("+++ "):
+                adds += 1
+            elif in_hunk and line.startswith("-") and not line.startswith("--- "):
+                dels += 1
+    _flush()
+    return [f"- `{path}` (+{added} / -{removed})" for path, added, removed in files]
+
+
+def _format_handoff_diff(patch_diff: str, max_diff_chars: int) -> tuple[list[str], str]:
+    """Formats a bounded unified diff plus a changed-files summary when truncated."""
+    cleaned = patch_diff.strip()
+    if max_diff_chars <= 0 or not cleaned:
+        return [], ""
+    if len(cleaned) <= max_diff_chars:
+        return [], cleaned
+
+    file_entries = _summarize_unified_diff(cleaned)
+    summary_lines: list[str] = []
+    diff_budget = max_diff_chars
+    if file_entries and max_diff_chars >= 200:
+        header = f"Changed files in Attempt 1 diff ({len(file_entries)}):"
+        summary_budget = max_diff_chars // 3
+        kept: list[str] = [header]
+        used = len(header)
+        omitted = 0
+        for idx, entry in enumerate(file_entries):
+            reserve = 26 if idx < len(file_entries) - 1 else 0
+            if used + 1 + len(entry) + reserve > summary_budget and idx > 0:
+                omitted = len(file_entries) - idx
+                break
+            kept.append(entry)
+            used += 1 + len(entry)
+        if omitted:
+            kept.append(f"- ... (+{omitted} more files)")
+        candidate = "\n".join(kept)
+        if len(candidate) + 32 <= max_diff_chars:
+            summary_lines = kept
+            diff_budget = max_diff_chars - len(candidate) - 1
+
+    return summary_lines, truncate_handoff_text(cleaned, diff_budget, preserve_tail=False)
+
+
 def extract_attempt_failure_output(
     *,
     finish_reason: str,
@@ -138,7 +275,12 @@ def extract_attempt_failure_output(
 
     if not parts:
         return ""
-    return truncate_handoff_text("\n\n".join(parts), max_output_chars, preserve_tail=True)
+    return truncate_preserving_matching_lines(
+        "\n\n".join(parts),
+        max_output_chars,
+        prefixes=_FAILURE_HEADER_PREFIXES,
+        heading="Failure summary:",
+    )
 
 
 def _find_last_failing_tool_output(steps: Sequence[StepTrace]) -> str:
@@ -198,24 +340,36 @@ def build_escalation_handoff_prompt(
     if max_diff_chars <= 0:
         diff_lines.append("(Omitted: max handoff diff chars is 0.)")
     elif isinstance(patch_diff, str) and patch_diff.strip():
-        truncated_diff = truncate_handoff_text(
-            patch_diff,
-            max_diff_chars,
-            preserve_tail=False,
-        )
+        diff_summary, truncated_diff = _format_handoff_diff(patch_diff, max_diff_chars)
+        if diff_summary:
+            diff_lines.extend(diff_summary)
         diff_lines.extend(["```diff", truncated_diff, "```"])
     else:
         diff_lines.append("No uncommitted workspace git diff from Attempt 1.")
+
+    if clean_workspace:
+        attempt2_instructions = (
+            "## Instructions for Attempt 2\n"
+            "Attempt 1 did not succeed and the workspace was reset to its clean pre-task state. "
+            "Review the failure summary and Attempt 1 diff above to avoid repeating the same mistakes, "
+            "implement a complete fix, verify with unfiltered tests, and finish cleanly."
+        )
+    else:
+        attempt2_instructions = (
+            "## Instructions for Attempt 2\n"
+            "Attempt 1 left a partial implementation in the workspace but did not pass verification. "
+            "Do NOT repeat greenfield discovery, initial specification planning, or rewrite working code from scratch "
+            "unless the existing design itself is broken.\n"
+            "1. Start directly from the existing workspace changes and every failure listed above.\n"
+            "2. Inspect the modified files on disk and reproduce the failing checks locally.\n"
+            "3. Fix all failing cases and regressions, run full unfiltered verification, and complete the task cleanly."
+        )
 
     sections = [
         f"## Original Task\n{original_instruction.strip()}",
         "\n".join(summary_lines),
         "\n".join(diff_lines),
-        (
-            "## Instructions for Attempt 2\n"
-            "Attempt 1 did not succeed. Review the failure summary and diff above, "
-            "verify the current workspace state, and complete the original task cleanly."
-        ),
+        attempt2_instructions,
     ]
     return "\n\n".join(sections)
 

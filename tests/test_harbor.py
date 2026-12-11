@@ -409,6 +409,44 @@ class TestHarborBenchmark(unittest.TestCase):
             self.assertFalse((ws / "hidden_test.py").exists())
             shutil.rmtree(backup, ignore_errors=True)
 
+    def test_format_harbor_output_preview_preserves_grade_and_failing_checks(self) -> None:
+        """Invariant: Harbor output preview drops build preamble and retains all [verifier] failure headers within max_chars."""
+        from benchmarks.harbor import format_harbor_output_preview
+
+        self.assertEqual(format_harbor_output_preview("   \n"), "(no output)")
+        self.assertEqual(format_harbor_output_preview("short ok", max_chars=0), "")
+
+        preamble = "PREAMBLE_NOISE\n" * 60
+        grade_small = (
+            "===== grade =====\n"
+            "[verifier] ===== FAILURES (1) =====\n"
+            "[verifier] ✗ [p2p] tests.test_alpha\n"
+            "P2P 9/10 pass 1 fail; F2P 2/2 pass 0 fail"
+        )
+        focused = format_harbor_output_preview(preamble + grade_small, max_chars=300)
+        self.assertEqual(focused, grade_small)
+
+        oversized_grade = "\n".join(
+            [
+                "===== grade =====",
+                "[verifier] ===== FAILURES (3) =====",
+                "[verifier] ✗ [p2p] tests.test_first",
+                "    " + ("trace_first " * 40),
+                "[verifier] ✗ [p2p] tests.test_middle",
+                "    " + ("trace_middle " * 40),
+                "[verifier] ✗ [f2p] tests.test_last",
+                "    " + ("trace_last " * 40),
+                "FINAL_GRADE_LINE",
+            ]
+        )
+        bounded = format_harbor_output_preview(preamble + oversized_grade, max_chars=450)
+        self.assertLessEqual(len(bounded), 450)
+        self.assertTrue(bounded.startswith("Failing checks:"))
+        self.assertIn("[verifier] ✗ [p2p] tests.test_first", bounded)
+        self.assertIn("[verifier] ✗ [p2p] tests.test_middle", bounded)
+        self.assertIn("[verifier] ✗ [f2p] tests.test_last", bounded)
+        self.assertIn("FINAL_GRADE_LINE", bounded)
+
 
 if __name__ == "__main__":
     unittest.main()

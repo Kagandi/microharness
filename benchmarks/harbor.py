@@ -9,8 +9,39 @@ from typing import Any
 import tomllib
 
 from benchmarks.runner import matches_task_filter, split_task_filters
+from core.defaults import get_default
 from core.environment import ContainerEnvironment, Environment
+from core.escalation import truncate_preserving_matching_lines
 from core.types import EvalResult, StepTrace, Task
+
+DEFAULT_HARBOR_OUTPUT_PREVIEW_CHARS: int = int(get_default("harbor_output_preview_chars"))
+
+_HARBOR_GRADE_MARKER = "===== grade ====="
+_HARBOR_FAILURE_LINE_PREFIXES: tuple[str, ...] = ("[verifier] ✗",)
+
+
+def format_harbor_output_preview(
+    test_output: str,
+    max_chars: int = DEFAULT_HARBOR_OUTPUT_PREVIEW_CHARS,
+) -> str:
+    """Formats Harbor verifier output while preserving grade details and failing test headers."""
+    cleaned = test_output.strip()
+    if not cleaned:
+        return "(no output)"
+    if max_chars <= 0:
+        return ""
+    if len(cleaned) <= max_chars:
+        return cleaned
+
+    grade_idx = cleaned.rfind(_HARBOR_GRADE_MARKER)
+    focus = cleaned[grade_idx:].strip() if grade_idx != -1 else cleaned
+    return truncate_preserving_matching_lines(
+        focus,
+        max_chars,
+        prefixes=_HARBOR_FAILURE_LINE_PREFIXES,
+        heading="Failing checks:",
+    )
+
 
 DEEPSWE_MINI_TASKS: list[str] = [
     "aiomonitor-task-snapshots-diff",
@@ -120,7 +151,7 @@ class HarborEvaluator:
         p2p_tot = reward_data.get("p2p_total", 0)
         partial_val = float(partial) if partial is not None else float(reward)
 
-        output_preview = test_output.strip()[-2000:] if test_output.strip() else "(no output)"
+        output_preview = format_harbor_output_preview(test_output)
         feedback = (
             f"Harbor/DeepSWE Verification {'PASSED ✅' if passed else 'FAILED ❌'} (exit {exit_code})\n"
             f"Score: {score:.2f} | Partial: {partial_val:.2f} | F2P: {f2p}/{f2p_tot} | P2P: {p2p}/{p2p_tot}\n"
