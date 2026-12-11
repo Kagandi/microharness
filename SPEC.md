@@ -52,7 +52,8 @@ microharness/
 │   │   ├── plugin.py           # `microharness plugin` CLI (`install`, `list`, `enable`, `disable`, `update`, `remove`)
 │   │   └── acp.py              # `microharness acp` stdio JSON-RPC 2.0 server entrypoint
 │   ├── types.py                # Data contracts (Message, ToolCall, Task, Trajectory, RunResult)
-│   ├── prompts.py              # System prompt templates & prompt assembly
+│   ├── prompts.py              # System prompt templates, context discovery & prompt assembly
+│   ├── escalation.py           # Task-boundary escalation, post-run finalization & telemetry rollup
 │   ├── environment.py          # Workspace & bash execution (in-place & sandbox)
 │   ├── tools.py                # Pluggable tool protocol & built-ins (bash, read_file, write_file)
 │   ├── memory.py               # Context manager, stats & compaction policies
@@ -92,7 +93,19 @@ microharness/
 │   │   └── loader.py           # Component/provider loading, auth signers & CLI flag wiring
 │   └── harness.py              # Harness orchestrator (batch, CLI chat & TUI)
 ├── plugins/                    # Bundled first-party ToolProvider plugins (optional/swappable)
-│   └── mcp.py                  # Zero-dependency stdlib MCP client (stdio, Streamable HTTP & SSE)
+│   ├── mcp/                    # Zero-dependency stdlib MCP client (stdio, Streamable HTTP & SSE)
+│   │   ├── __init__.py         # MCP client, transports & progressive/direct/code-mode tools
+│   │   ├── config.py           # MCP server config normalization & mode resolution
+│   │   ├── defaults.json       # Declarative MCP timeouts & sandbox defaults
+│   │   ├── plugin.json         # Plugin manifest (`activate_on_config_keys`, CLI flags)
+│   │   └── plugin.py           # MCP ToolProvider & CodeModeHelperProvider registration
+│   └── background_shell/       # Background shell process manager plugin
+│       ├── __init__.py         # Package exports
+│       ├── config.py           # Background shell config normalization
+│       ├── defaults.json       # Declarative buffer & lifecycle defaults
+│       ├── manager.py          # Process lifecycle, output buffering & sandboxed execution
+│       ├── plugin.json         # Plugin manifest (`bg_start`, `bg_status`, `bg_write`, `bg_kill`)
+│       └── plugin.py           # BackgroundShellToolProvider & `bg` code-mode helper
 └── tests/
     ├── test_benchmarks.py      # Mini-SWE baseline failure, anti-cheating & reference tests
     ├── test_environment.py     # Path sandboxing, traversal rejection & bash timeout tests
@@ -111,6 +124,7 @@ microharness/
     ├── test_session.py         # Step driver, session index & trace reconstruction
     ├── test_interactive.py     # Command router & rendering
     ├── test_tui_session.py     # TUI turn rendering & cancellation
+    ├── test_escalation.py      # Task-boundary escalation, handoff & telemetry rollup tests
     └── test_harness.py         # End-to-end lifecycle, multi-turn chat, skills & guardrails
 ```
 
@@ -522,9 +536,9 @@ Deliberately unimplemented or bounded behaviour, recorded so it is not mistaken 
    * `core/` remains strictly MCP-agnostic and exposes generic extension primitives:
      * `ToolProvider` protocol (`startup(env)`, `get_tools()`, `prompt_summary()`, `teardown()`) in `core/protocols.py`, wired into `Harness` startup/teardown (`finally:` blocks alongside `env.teardown()`).
      * `deferred` tool registration in `ToolRegistry`: deferred tools are excluded from `to_openai_schemas()` and `to_system_prompt_snippet()` while remaining dispatchable through `PRE_TOOL`/`POST_TOOL` hooks, `confirm_action`, and `format_tool_output` spillover.
-   * MCP ships in the bundled first-party plugin package (`plugins/mcp.py`, included in the wheel alongside `core`, `benchmarks`, and `microharness` in `pyproject.toml`).
+   * MCP ships in the bundled first-party plugin package (`plugins/mcp/`, included in the wheel alongside `core`, `benchmarks`, and `microharness` in `pyproject.toml`).
    * Dependency direction is one-way (`plugins/` imports `core/` protocols; `core/` never hard-imports `plugins/`). `Harness` lazy-loads `plugins.mcp` only when `mcp_servers` is configured and `enable_mcp` is true. Headless embeds (`AgentLoop` directly or `enable_mcp=False`) load zero MCP code, and users can swap in custom `ToolProvider` implementations via `Harness(tool_providers=[...])`.
-2. **Bundled Pure-Stdlib Transport (`plugins/mcp.py`)**:
+2. **Bundled Pure-Stdlib Transport (`plugins/mcp/`)**:
    * **Stdio**: JSON-RPC 2.0 over `subprocess.Popen` (newline-delimited JSON, stderr captured to run logs, `SIGTERM` → `SIGKILL` shutdown on `teardown()`).
    * **Streamable HTTP & Legacy HTTP+SSE**: `urllib.request` JSON-RPC POST with `Mcp-Session-Id` tracking, streaming SSE response parsing, `env:VAR` header resolution, plus `GET /sse` + `POST /message` SSE transport support.
    * **Fail-open startup**: Unhealthy servers warn and are skipped by default (`"required": true` per server opts into fail-fast).

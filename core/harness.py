@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import math
-import shlex
 import sys
 import time
 import uuid
@@ -23,6 +22,7 @@ from core.config import (
     PROJECT_TRUST_NOTICE,
     ConfigLayers,
     HarnessConfig,
+    ResolvedConfig,
     _parse_optional_positive_number,
     get_default_global_dir,
     load_global_config,
@@ -35,11 +35,19 @@ from core.config import (
 from core.discovery import discover_workspace_files
 from core.environment import DockerEnvironment, Environment, GuardedEnvironment
 from core.escalation import (
-    AttemptSummary,
+    AttemptMetrics,
+    bind_subagent_budget,
     build_escalation_handoff_prompt,
-    combine_attempt_attributions,
+    check_escalation_guards,
+    evaluate_run,
+    finalize_run_result,
     format_escalation_target_label,
+    make_attempt_cost_getter,
+    merge_escalated_attempts,
+    reset_subagent_for_escalation,
+    reset_workspace_for_escalation,
     select_escalation_reason,
+    snapshot_subagent_usage,
 )
 from core.evaluator import Evaluator
 from core.hooks import HookProtocol, HookRegistry, build_hook_registry, parse_hook_specs
@@ -79,15 +87,20 @@ from core.plugins import (
 )
 from core.presets import (
     AgentPreset,
-    discover_preset_commands,
-    discover_preset_skills,
-    discover_preset_subagents,
     discover_preset_tools,
     discover_presets,
     resolve_preset,
     resolve_preset_context_cap,
 )
-from core.prompts import DEFAULT_SYSTEM_PROMPT, build_system_prompt, load_agents_instructions
+from core.prompts import (
+    assemble_harness_system_prompt,
+    collect_provider_prompt_summaries,
+    discover_context_commands,
+    discover_context_skills,
+    discover_context_subagents,
+    load_preset_agents_instructions,
+    resolve_base_system_prompt,
+)
 from core.protocols import (
     AuthFlowProvider,
     ModelProvider,
@@ -125,7 +138,6 @@ from core.skills import (
     render_skills_index,
 )
 from core.subagents import (
-    BUILTIN_SUBAGENTS,
     Subagent,
     SubagentTool,
     discover_subagents,
@@ -150,7 +162,6 @@ from core.tracer import ActionFormatter, Tracer, _format_action_summary
 from core.tui_session import TuiTurnRunner, replay_messages
 from core.types import (
     ContentPart,
-    EvalResult,
     Message,
     MessageContent,
     RunResult,
@@ -159,10 +170,8 @@ from core.types import (
     build_multimodal_content,
 )
 from core.usage import (
-    TokenUsage,
     extract_reported_cost,
     summarize_run_attribution,
-    summarize_run_cost,
 )
 
 __all__ = [
@@ -263,11 +272,175 @@ class Harness:
         escalate_max_handoff_output_chars: int | None = None,
     ):
         self.model = model
+        config_hook_arg, extra_hook_items = self._parse_hooks_arg(hooks)
+        cfg = self._init_config_and_plugins(
+            workspace_dir=workspace_dir,
+            global_dir=global_dir,
+            preset=preset,
+            sandbox=sandbox,
+            docker=docker,
+            docker_image=docker_image,
+            docker_network=docker_network,
+            auto_discover_tools=auto_discover_tools,
+            allow_network_tools=allow_network_tools,
+            disable_default_tools=disable_default_tools,
+            trust_project_tools=trust_project_tools,
+            runs_dir=runs_dir,
+            max_tool_tokens=max_tool_tokens,
+            max_context_tokens=max_context_tokens,
+            trigger_ratio=trigger_ratio,
+            cache_ttl=cache_ttl,
+            reasoning_effort=reasoning_effort,
+            max_step_retries=max_step_retries,
+            step_retry_delay=step_retry_delay,
+            bash_timeout=bash_timeout,
+            subagent_max_steps=subagent_max_steps,
+            max_cost_usd=max_cost_usd,
+            max_completion_tokens=max_completion_tokens,
+            config_hook_arg=config_hook_arg,
+            disabled_hooks=disabled_hooks,
+            include_default_hooks=include_default_hooks,
+            finish_verification_gate=finish_verification_gate,
+            finish_gate_require_unfiltered=finish_gate_require_unfiltered,
+            include_tool_docs=include_tool_docs,
+            include_inspection_tools=include_inspection_tools,
+            permission_mode=permission_mode,
+            checkpoints=checkpoints,
+            enable_plugins=enable_plugins,
+            enable_entrypoint_plugins=enable_entrypoint_plugins,
+            enable_code_mode=enable_code_mode,
+            plugins=plugins,
+            disabled_plugins=disabled_plugins,
+            plugin_options=plugin_options,
+            enable_mcp=enable_mcp,
+            mcp_mode=mcp_mode,
+            mcp_servers=mcp_servers,
+            docker_memory=docker_memory,
+            docker_cpus=docker_cpus,
+            docker_pids_limit=docker_pids_limit,
+            stream=stream,
+            escalate_model=escalate_model,
+            escalate_reasoning_effort=escalate_reasoning_effort,
+            escalate_on=escalate_on,
+            escalate_clean_workspace=escalate_clean_workspace,
+            escalate_max_handoff_diff_chars=escalate_max_handoff_diff_chars,
+            escalate_max_handoff_output_chars=escalate_max_handoff_output_chars,
+        )
+        self._init_tools_and_hooks(
+            cfg=cfg,
+            hooks=hooks,
+            extra_hook_items=extra_hook_items,
+            tools=tools,
+            custom_tools=custom_tools,
+            extra_tools=extra_tools,
+            tool_providers=tool_providers,
+            confirm_handler=confirm_handler,
+        )
+        self._init_model_and_memory(
+            evaluator=evaluator,
+            action_formatters=action_formatters,
+            verbose=verbose,
+            require_finish_tool=require_finish_tool,
+            model_providers=model_providers,
+            auth_flows=auth_flows,
+            plugin_provider_profiles=plugin_provider_profiles,
+        )
+
+    @staticmethod
+    def _parse_hooks_arg(
+        hooks: HookRegistry | Mapping[str, Any] | Iterable[HookProtocol | Mapping[str, Any]] | None,
+    ) -> tuple[Mapping[str, Any] | None, list[HookProtocol | Mapping[str, Any]]]:
+        """Normalizes mapping or iterable hook arguments for config resolution and registration."""
+        config_hook_arg: Mapping[str, Any] | None = None
+        extra_hook_items: list[HookProtocol | Mapping[str, Any]] = []
+        if isinstance(hooks, Mapping):
+            config_hook_arg = {str(k): v for k, v in hooks.items()}
+        elif isinstance(hooks, Iterable) and not isinstance(hooks, (str, bytes, HookRegistry)):
+            for item in hooks:
+                if isinstance(item, Mapping):
+                    extra_hook_items.extend(parse_hook_specs([item], scope="explicit"))
+                else:
+                    extra_hook_items.append(item)
+        return config_hook_arg, extra_hook_items
+
+    @staticmethod
+    def _merge_plugin_options(
+        plugin_options: Mapping[str, Any] | None,
+        *,
+        enable_mcp: bool | None,
+        mcp_mode: str | None,
+        mcp_servers: Mapping[str, Mapping[str, Any]] | None,
+    ) -> dict[str, Any]:
+        merged = dict(plugin_options) if plugin_options else {}
+        if enable_mcp is not None:
+            merged["enable_mcp"] = enable_mcp
+        if mcp_mode is not None:
+            merged["mcp_mode"] = mcp_mode
+        if mcp_servers is not None:
+            merged["mcp_servers"] = mcp_servers
+        return merged
+
+    def _init_config_and_plugins(
+        self,
+        *,
+        workspace_dir: Path | str | None,
+        global_dir: Path | str | None,
+        preset: AgentPreset | str | Path | None,
+        sandbox: bool | None,
+        docker: bool | None,
+        docker_image: str | None,
+        docker_network: str | None,
+        auto_discover_tools: bool | None,
+        allow_network_tools: bool | None,
+        disable_default_tools: bool | None,
+        trust_project_tools: bool | None,
+        runs_dir: Path | str | None,
+        max_tool_tokens: int | None,
+        max_context_tokens: int | None,
+        trigger_ratio: float | None,
+        cache_ttl: str | None,
+        reasoning_effort: str | None,
+        max_step_retries: int | None,
+        step_retry_delay: float | None,
+        bash_timeout: float | None,
+        subagent_max_steps: int | None,
+        max_cost_usd: float | None,
+        max_completion_tokens: int | None,
+        config_hook_arg: Mapping[str, Any] | None,
+        disabled_hooks: Sequence[str] | None,
+        include_default_hooks: bool | None,
+        finish_verification_gate: bool | None,
+        finish_gate_require_unfiltered: bool | None,
+        include_tool_docs: bool | None,
+        include_inspection_tools: bool | None,
+        permission_mode: str | None,
+        checkpoints: bool | None,
+        enable_plugins: bool | None,
+        enable_entrypoint_plugins: bool | None,
+        enable_code_mode: bool | None,
+        plugins: Mapping[str, Mapping[str, Any]] | None,
+        disabled_plugins: Sequence[str] | None,
+        plugin_options: Mapping[str, Any] | None,
+        enable_mcp: bool | None,
+        mcp_mode: str | None,
+        mcp_servers: Mapping[str, Mapping[str, Any]] | None,
+        docker_memory: str | None,
+        docker_cpus: float | None,
+        docker_pids_limit: int | None,
+        stream: bool | None,
+        escalate_model: Model | str | Mapping[str, Any] | None,
+        escalate_reasoning_effort: str | None,
+        escalate_on: Sequence[str] | str | None,
+        escalate_clean_workspace: bool | None,
+        escalate_max_handoff_diff_chars: int | None,
+        escalate_max_handoff_output_chars: int | None,
+    ) -> ResolvedConfig:
+        """Stage 1: resolve preset, cascading config layers, trust boundary, and plugin options."""
         self.explicit_workspace_dir = Path(workspace_dir).resolve() if workspace_dir else None
         self.global_dir = (
             Path(global_dir).resolve() if global_dir is not None else get_default_global_dir()
         )
-        self.preset: AgentPreset | None = (
+        self.preset = (
             resolve_preset(
                 preset,
                 workspace=self.explicit_workspace_dir,
@@ -288,25 +461,12 @@ class Harness:
         self.project_config = self.layers.project_config
         self.merged_config = self.layers.merged
 
-        config_hook_arg: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None
-        extra_hook_items: list[HookProtocol | Mapping[str, Any]] = []
-        if isinstance(hooks, Mapping):
-            config_hook_arg = {str(k): v for k, v in hooks.items()}
-        elif isinstance(hooks, Iterable) and not isinstance(hooks, (str, bytes, HookRegistry)):
-            for item in hooks:
-                if isinstance(item, Mapping):
-                    extra_hook_items.extend(parse_hook_specs([item], scope="explicit"))
-                else:
-                    extra_hook_items.append(item)
-
-        merged_plugin_options: dict[str, Any] = dict(plugin_options) if plugin_options else {}
-        if enable_mcp is not None:
-            merged_plugin_options["enable_mcp"] = enable_mcp
-        if mcp_mode is not None:
-            merged_plugin_options["mcp_mode"] = mcp_mode
-        if mcp_servers is not None:
-            merged_plugin_options["mcp_servers"] = mcp_servers
-
+        merged_plugin_options = self._merge_plugin_options(
+            plugin_options,
+            enable_mcp=enable_mcp,
+            mcp_mode=mcp_mode,
+            mcp_servers=mcp_servers,
+        )
         is_explicit_escalate_model_obj = escalate_model is not None and not isinstance(
             escalate_model, (str, Mapping)
         )
@@ -357,6 +517,26 @@ class Harness:
             escalate_max_handoff_output_chars=escalate_max_handoff_output_chars,
         ).resolve(self.layers)
 
+        self._apply_resolved_config(
+            cfg,
+            explicit_max_context=max_context_tokens,
+            escalate_model=escalate_model,
+        )
+        self.trust_project_tools, project_claim_ignored = resolve_project_tool_trust(
+            trust_project_tools, self.layers
+        )
+        if project_claim_ignored:
+            print(f"⚠️ Notice: {PROJECT_TRUST_NOTICE}", file=sys.stderr)
+        return cfg
+
+    def _apply_resolved_config(
+        self,
+        cfg: ResolvedConfig,
+        *,
+        explicit_max_context: int | None,
+        escalate_model: Model | str | Mapping[str, Any] | None,
+    ) -> None:
+        """Applies resolved ``ResolvedConfig`` attributes onto the harness instance."""
         self.sandbox = cfg.sandbox
         self.docker = cfg.docker
         self.docker_image = cfg.docker_image
@@ -370,7 +550,7 @@ class Harness:
         self.max_tool_tokens = cfg.max_tool_tokens
         self.max_context_tokens = cfg.max_context_tokens
         if (
-            max_context_tokens is None
+            explicit_max_context is None
             and resolve_model_context_tokens(None, self.layers.merged, {}) is None
             and isinstance(self.model, ContextWindowAwareModel)
         ):
@@ -396,43 +576,47 @@ class Harness:
         self.plugin_configs = cfg.plugins
         self.disabled_plugins = cfg.disabled_plugins
         self.plugin_options = cfg.plugin_options
-        self.explicit_tool_providers = list(tool_providers or [])
-        self.confirm_handler = confirm_handler
         self.docker_memory = cfg.docker_memory
         self.docker_cpus = cfg.docker_cpus
         self.docker_pids_limit = cfg.docker_pids_limit
         self.stream: bool = cfg.stream
         self.finish_verification_gate: bool = cfg.finish_verification_gate
         self.finish_gate_require_unfiltered: bool = cfg.finish_gate_require_unfiltered
-        self._explicit_escalate_model: Model | None = (
-            escalate_model if is_explicit_escalate_model_obj else None
-        )
-        self.escalate_model: Model | str | dict[str, Any] | None = (
-            escalate_model if is_explicit_escalate_model_obj else cfg.escalate_model
-        )
+        if escalate_model is not None and not isinstance(escalate_model, (str, Mapping)):
+            self._explicit_escalate_model: Model | None = escalate_model
+            self.escalate_model: Model | str | dict[str, Any] | None = escalate_model
+        else:
+            self._explicit_escalate_model = None
+            self.escalate_model = cfg.escalate_model
         self.escalate_reasoning_effort: str | None = cfg.escalate_reasoning_effort
         self.escalate_on: tuple[str, ...] = cfg.escalate_on
         self.escalate_clean_workspace: bool = cfg.escalate_clean_workspace
         self.escalate_max_handoff_diff_chars: int = cfg.escalate_max_handoff_diff_chars
         self.escalate_max_handoff_output_chars: int = cfg.escalate_max_handoff_output_chars
 
-        self.trust_project_tools, project_claim_ignored = resolve_project_tool_trust(
-            trust_project_tools, self.layers
-        )
-        if project_claim_ignored:
-            print(f"⚠️ Notice: {PROJECT_TRUST_NOTICE}", file=sys.stderr)
-
-        plugin_hook_specs: list[Mapping[str, Any]] = []
-        if not isinstance(hooks, HookRegistry):
-            for p_disc in self._discover_enabled_plugins(self.explicit_workspace_dir).values():
-                for spec in p_disc.manifest.hooks:
-                    plugin_hook_specs.append(spec)
-
+    def _init_tools_and_hooks(
+        self,
+        *,
+        cfg: ResolvedConfig,
+        hooks: HookRegistry | Mapping[str, Any] | Iterable[HookProtocol | Mapping[str, Any]] | None,
+        extra_hook_items: list[HookProtocol | Mapping[str, Any]],
+        tools: list[Tool] | None,
+        custom_tools: list[Tool] | None,
+        extra_tools: list[Tool] | None,
+        tool_providers: Sequence[ToolProvider] | None,
+        confirm_handler: Callable[[str, str], bool] | None,
+    ) -> None:
+        """Stage 2: wire hook registry (including plugin hooks), tool overrides, and providers."""
         if isinstance(hooks, HookRegistry):
             self.hooks = hooks
             for name in cfg.disabled_hooks:
                 self.hooks.disable(name)
         else:
+            plugin_hook_specs = [
+                spec
+                for p_disc in self._discover_enabled_plugins(self.explicit_workspace_dir).values()
+                for spec in p_disc.manifest.hooks
+            ]
             self.hooks = build_hook_registry(
                 include_defaults=cfg.include_default_hooks,
                 hook_specs=tuple(plugin_hook_specs) + cfg.hooks,
@@ -443,6 +627,23 @@ class Harness:
                 finish_gate_require_unfiltered=cfg.finish_gate_require_unfiltered,
             )
 
+        self.custom_tools = tools if tools is not None else custom_tools
+        self.extra_tools = list(extra_tools or [])
+        self.explicit_tool_providers = list(tool_providers or [])
+        self.confirm_handler = confirm_handler
+
+    def _init_model_and_memory(
+        self,
+        *,
+        evaluator: Evaluator | None,
+        action_formatters: dict[str, ActionFormatter] | None,
+        verbose: bool,
+        require_finish_tool: bool,
+        model_providers: Sequence[ModelProvider] | None,
+        auth_flows: Sequence[AuthFlowProvider] | None,
+        plugin_provider_profiles: Mapping[str, Mapping[str, Any]] | None,
+    ) -> None:
+        """Stage 3: apply model capabilities, load auth/provider plugins, and init runtime state."""
         if isinstance(self.model, CacheAwareModel):
             self.model.set_cache_ttl(self.cache_ttl)
         if isinstance(self.model, ReasoningAwareModel):
@@ -452,14 +653,10 @@ class Harness:
             if callable(set_limit):
                 set_limit(self.max_completion_tokens)
 
-        self.custom_tools = tools if tools is not None else custom_tools
-        self.extra_tools = list(extra_tools or [])
         self.evaluator = evaluator
         self.action_formatters = action_formatters
         self.verbose = verbose
         self.require_finish_tool = bool(require_finish_tool)
-
-        from core.model import load_provider_registry
 
         self.model_providers: list[ModelProvider] = list(model_providers or [])
         self.auth_flows: list[AuthFlowProvider] = list(auth_flows or [])
@@ -489,12 +686,7 @@ class Harness:
             )
             self._merge_model_plugin_contrib(model_contrib)
 
-        self.provider_registry = load_provider_registry(
-            global_dir=self.global_dir,
-            project_dir=self.explicit_workspace_dir,
-            inline_providers=self.merged_config.get("providers"),
-            plugin_providers=self.plugin_provider_profiles,
-        )
+        self.provider_registry = self._reload_provider_registry()
         self.active_loop: AgentLoop | None = None
         self.active_env: Environment | None = None
         self._active_tool_providers: list[ToolProvider] = []
@@ -502,28 +694,15 @@ class Harness:
         self._initial_git_head: str | None = None
         self.checkpoint_manager: CheckpointManager | None = None
 
-    def _evaluate(self, env: Environment, tracer: Tracer) -> EvalResult | None:
-        """Grades a finished run when an evaluator is configured."""
-        if not self.evaluator:
-            return None
-        if self.verbose:
-            print(f"\n{'=' * 20} Running Evaluation {'=' * 20}")
-        result = self.evaluator.evaluate(env, tracer.steps)
-        if self.verbose:
-            emoji = "✅" if result.passed else "❌"
-            print(f"{emoji} Evaluation Passed: {result.passed} (Score: {result.score})")
-            print(f"Feedback: {result.feedback.strip()}")
-        return result
+    def _reload_provider_registry(self) -> dict[str, dict[str, Any]]:
+        from core.model import load_provider_registry
 
-    def _write_patch(self, patch_diff: str | None, run_dir: Path) -> str | None:
-        """Persists the workspace diff next to the trace, returning its path."""
-        if not patch_diff:
-            return None
-        patch_file = run_dir / "patch.diff"
-        patch_file.write_text(patch_diff, encoding="utf-8")
-        if self.verbose:
-            print(f"📦 Git patch saved to: {patch_file}")
-        return str(patch_file)
+        return load_provider_registry(
+            global_dir=self.global_dir,
+            project_dir=self.explicit_workspace_dir,
+            inline_providers=self.merged_config.get("providers"),
+            plugin_providers=self.plugin_provider_profiles,
+        )
 
     def _rate_limit_wait(self) -> float:
         """Cumulative seconds this model has spent honouring provider rate limits."""
@@ -1005,19 +1184,10 @@ class Harness:
 
     def _default_system_prompt(self) -> str:
         """Returns the base system prompt from the active preset or the built-in default."""
-        if self.preset is not None and self.preset.system_prompt:
-            return self.preset.system_prompt
-        return DEFAULT_SYSTEM_PROMPT
+        return resolve_base_system_prompt(self.preset)
 
     def _load_agents_instructions(self, workspace: Path) -> str:
-        if self.preset is None:
-            return load_agents_instructions(workspace, self.global_dir)
-        g_dir = self.global_dir if self.preset.inherit_global else None
-        return load_agents_instructions(
-            workspace,
-            g_dir,
-            include_workspace=self.preset.include_workspace_agents_md,
-        )
+        return load_preset_agents_instructions(workspace, self.global_dir, preset=self.preset)
 
     def _discover_enabled_plugins(self, workspace: Path | None) -> dict[str, DiscoveredPlugin]:
         if not self.enable_plugins:
@@ -1139,54 +1309,32 @@ class Harness:
         *,
         path_base: Path | None = None,
     ) -> dict[str, Skill]:
-        merged: dict[str, Skill] = dict(
-            self._discover_plugin_declarative(workspace, path_base=path_base).skills
+        plugin_skills = self._discover_plugin_declarative(workspace, path_base=path_base).skills
+        return discover_context_skills(
+            workspace,
+            self.global_dir,
+            preset=self.preset,
+            plugin_skills=plugin_skills,
+            path_base=path_base,
         )
-        if self.preset is None:
-            merged.update(discover_skills(workspace, self.global_dir, path_base=path_base))
-            return merged
-        if self.preset.inherit_global and self.global_dir is not None:
-            merged.update(discover_skills(None, self.global_dir, path_base=path_base))
-        merged.update(discover_preset_skills(self.preset, path_base=path_base))
-        if self.preset.inherit_project and workspace is not None:
-            merged.update(discover_skills(workspace, None, path_base=path_base))
-        return merged
 
     def _discover_subagents(self, config_ws: Path | None) -> dict[str, Subagent]:
         plugin_subagents = self._discover_plugin_declarative(config_ws).subagents
-        if self.preset is None:
-            merged = discover_subagents(config_ws, self.global_dir)
-            # Layer plugin subagents above builtins but below global/project user subagents.
-            out = dict(BUILTIN_SUBAGENTS)
-            out.update(plugin_subagents)
-            out.update(
-                {
-                    k: v
-                    for k, v in merged.items()
-                    if k not in BUILTIN_SUBAGENTS or v != BUILTIN_SUBAGENTS[k]
-                }
-            )
-            return out
-        merged = dict(BUILTIN_SUBAGENTS) if self.preset.include_builtin_subagents else {}
-        merged.update(plugin_subagents)
-        if self.preset.inherit_global and self.global_dir is not None:
-            merged.update(discover_subagents(None, self.global_dir, include_builtins=False))
-        merged.update(discover_preset_subagents(self.preset))
-        if self.preset.inherit_project and config_ws is not None:
-            merged.update(discover_subagents(config_ws, None, include_builtins=False))
-        return merged
+        return discover_context_subagents(
+            config_ws,
+            self.global_dir,
+            preset=self.preset,
+            plugin_subagents=plugin_subagents,
+        )
 
     def _discover_commands(self, config_ws: Path | None) -> dict[str, Command]:
-        merged: dict[str, Command] = dict(self._discover_plugin_declarative(config_ws).commands)
-        if self.preset is None:
-            merged.update(discover_commands(config_ws, self.global_dir))
-            return merged
-        if self.preset.inherit_global and self.global_dir is not None:
-            merged.update(discover_commands(None, self.global_dir))
-        merged.update(discover_preset_commands(self.preset))
-        if self.preset.inherit_project and config_ws is not None:
-            merged.update(discover_commands(config_ws, None))
-        return merged
+        plugin_commands = self._discover_plugin_declarative(config_ws).commands
+        return discover_context_commands(
+            config_ws,
+            self.global_dir,
+            preset=self.preset,
+            plugin_commands=plugin_commands,
+        )
 
     def _discover_tool_plugins(
         self,
@@ -1196,122 +1344,125 @@ class Harness:
         deferred_tool_names: set[str] | None = None,
     ) -> list[Tool]:
         by_name: dict[str, Tool] = {}
-        for tool in self._discover_plugin_declarative(
-            config_ws,
-            env=env,
-            deferred_tool_names=deferred_tool_names,
-        ).tools:
-            by_name[tool.name] = tool
-        if self.preset is None:
-            for tool in discover_tool_plugins(
-                workspace_dir=config_ws,
-                global_dir=self.global_dir,
-                env=env,
-                trust_project_tools=self.trust_project_tools,
-            ):
+
+        def _add_tools(tools: Iterable[Tool]) -> None:
+            for tool in tools:
                 by_name[tool.name] = tool
+
+        _add_tools(
+            self._discover_plugin_declarative(
+                config_ws,
+                env=env,
+                deferred_tool_names=deferred_tool_names,
+            ).tools
+        )
+        if self.preset is None:
+            _add_tools(
+                discover_tool_plugins(
+                    workspace_dir=config_ws,
+                    global_dir=self.global_dir,
+                    env=env,
+                    trust_project_tools=self.trust_project_tools,
+                )
+            )
             return list(by_name.values())
         if self.preset.inherit_global and self.global_dir is not None:
-            for tool in discover_tool_plugins(
-                workspace_dir=None,
-                global_dir=self.global_dir,
+            _add_tools(
+                discover_tool_plugins(
+                    workspace_dir=None,
+                    global_dir=self.global_dir,
+                    env=env,
+                    trust_project_tools=self.trust_project_tools,
+                )
+            )
+        _add_tools(
+            discover_preset_tools(
+                self.preset,
                 env=env,
                 trust_project_tools=self.trust_project_tools,
-            ):
-                by_name[tool.name] = tool
-        for tool in discover_preset_tools(
-            self.preset,
-            env=env,
-            trust_project_tools=self.trust_project_tools,
-        ):
-            by_name[tool.name] = tool
+            )
+        )
         if self.preset.inherit_project and config_ws is not None:
-            for tool in discover_tool_plugins(
-                workspace_dir=config_ws,
-                global_dir=None,
-                env=env,
-                trust_project_tools=self.trust_project_tools,
-            ):
-                by_name[tool.name] = tool
+            _add_tools(
+                discover_tool_plugins(
+                    workspace_dir=config_ws,
+                    global_dir=None,
+                    env=env,
+                    trust_project_tools=self.trust_project_tools,
+                )
+            )
         return list(by_name.values())
 
-    def _build_tool_providers(
+    def _register_plugin_contribution(
+        self,
+        item: DiscoveredPlugin,
+        contrib: PluginContribution,
+        *,
+        providers: list[ToolProvider],
+        existing_names: set[str],
+        plugin_mcp_servers: dict[str, dict[str, Any]],
+        extra_helpers: list[Any],
+    ) -> bool:
+        """Merges a plugin contribution into active providers/registries; returns code_mode request."""
+        extra_helpers.extend(contrib.code_mode_helpers)
+        for srv_name, srv_spec in contrib.mcp_servers.items():
+            plugin_mcp_servers[srv_name] = dict(srv_spec)
+
+        if (
+            contrib.model_providers
+            or contrib.provider_profiles
+            or contrib.auth_signers
+            or contrib.auth_flows
+        ):
+            self._merge_model_plugin_contrib(contrib)
+            if contrib.provider_profiles:
+                self.provider_registry = self._reload_provider_registry()
+
+        defer_spec = resolve_plugin_deferral(
+            item.manifest,
+            self.layers,
+            explicit_plugins=self.plugin_configs,
+        )
+        for prov in contrib.tool_providers:
+            pname = getattr(prov, "name", "")
+            if pname and pname in existing_names:
+                continue
+            if pname:
+                existing_names.add(pname)
+            self._provider_deferrals[id(prov)] = defer_spec
+            providers.append(prov)
+        return contrib.request_code_mode
+
+    def _collect_plugin_tool_providers(
         self,
         *,
+        config_ws: Path | None,
+        providers: list[ToolProvider],
+        existing_names: set[str],
         allow_network_tools: bool,
         sandboxed: bool,
-        docker: bool = False,
-        registry_getter: Callable[[], ToolRegistry | None] | None = None,
-    ) -> list[ToolProvider]:
-        providers: list[ToolProvider] = list(self.explicit_tool_providers)
-        existing_names = {getattr(p, "name", "") for p in providers if getattr(p, "name", "")}
-
-        preset_allows_code_mode = True
-        if self.preset is not None and self.preset.tools is not None:
-            preset_allows_code_mode = "code_mode" in self.preset.tools
-        can_enable_code_mode = preset_allows_code_mode and registry_getter is not None
-
-        config_ws = (
-            self._config_workspace(self.explicit_workspace_dir)
-            if self.explicit_workspace_dir
-            else None
-        )
+        docker: bool,
+        registry_getter: Callable[[], ToolRegistry | None] | None,
+    ) -> tuple[bool, list[Any]]:
+        """Runs two-pass plugin provider loading (unconditional first, config-key lazy second)."""
         enabled_plugins = self._discover_enabled_plugins(config_ws)
-
         plugin_mcp_servers: dict[str, dict[str, Any]] = {}
         extra_helpers: list[Any] = []
         wants_code_mode = bool(self.enable_code_mode)
         deferred_plugins: list[DiscoveredPlugin] = []
 
-        def _register_contrib(item: DiscoveredPlugin, contrib: PluginContribution) -> None:
-            nonlocal wants_code_mode
-            if contrib.request_code_mode:
-                wants_code_mode = True
-            for helper in contrib.code_mode_helpers:
-                extra_helpers.append(helper)
-            for srv_name, srv_spec in contrib.mcp_servers.items():
-                plugin_mcp_servers[srv_name] = dict(srv_spec)
-            if (
-                contrib.model_providers
-                or contrib.provider_profiles
-                or contrib.auth_signers
-                or contrib.auth_flows
-            ):
-                self._merge_model_plugin_contrib(contrib)
-                if contrib.provider_profiles:
-                    from core.model import load_provider_registry
-
-                    self.provider_registry = load_provider_registry(
-                        global_dir=self.global_dir,
-                        project_dir=self.explicit_workspace_dir,
-                        inline_providers=self.merged_config.get("providers"),
-                        plugin_providers=self.plugin_provider_profiles,
-                    )
-            defer_spec = resolve_plugin_deferral(
-                item.manifest,
-                self.layers,
-                explicit_plugins=self.plugin_configs,
-            )
-            for prov in contrib.tool_providers:
-                pname = getattr(prov, "name", "")
-                if pname and pname in existing_names:
-                    continue
-                if pname:
-                    existing_names.add(pname)
-                self._provider_deferrals[id(prov)] = defer_spec
-                providers.append(prov)
-
         # Pass 1: unconditional plugins (may contribute mcp_servers or providers)
         for item in enabled_plugins.values():
-            if item.manifest.activate_on_config_keys:
+            manifest = item.manifest
+            if manifest.activate_on_config_keys:
                 deferred_plugins.append(item)
                 continue
             if not (
-                item.manifest.provider
-                or item.manifest.entrypoint_object
-                or item.manifest.runtime
-                or item.manifest.mcp_servers
-                or item.manifest.providers
+                manifest.provider
+                or manifest.entrypoint_object
+                or manifest.runtime
+                or manifest.mcp_servers
+                or manifest.providers
             ):
                 continue
             ctx = self._plugin_context(
@@ -1322,7 +1473,15 @@ class Harness:
                 docker=docker,
                 registry_getter=registry_getter,
             )
-            _register_contrib(item, load_plugin_contribution(item.manifest, ctx))
+            if self._register_plugin_contribution(
+                item,
+                load_plugin_contribution(manifest, ctx),
+                providers=providers,
+                existing_names=existing_names,
+                plugin_mcp_servers=plugin_mcp_servers,
+                extra_helpers=extra_helpers,
+            ):
+                wants_code_mode = True
 
         # Pass 2: lazily activated plugins (e.g. plugins/mcp)
         extra_keys = ("mcp_servers",) if plugin_mcp_servers else ()
@@ -1343,54 +1502,122 @@ class Harness:
                 registry_getter=registry_getter,
                 plugin_mcp_servers=plugin_mcp_servers,
             )
-            _register_contrib(item, load_plugin_contribution(item.manifest, ctx))
+            if self._register_plugin_contribution(
+                item,
+                load_plugin_contribution(item.manifest, ctx),
+                providers=providers,
+                existing_names=existing_names,
+                plugin_mcp_servers=plugin_mcp_servers,
+                extra_helpers=extra_helpers,
+            ):
+                wants_code_mode = True
+
+        return wants_code_mode, extra_helpers
+
+    def _resolve_code_mode_settings(self) -> tuple[Any, Any]:
+        """Resolves trusted ``code_mode_bridge`` and ``code_mode_sandbox`` settings."""
+        trusted_layers: list[Mapping[str, Any]] = [self.layers.global_config]
+        if self.layers.preset_scope == "global" or self.trust_project_tools:
+            trusted_layers.append(self.layers.preset_config)
+        if self.trust_project_tools:
+            trusted_layers.append(self.layers.project_config)
+
+        raw_bridge: Any = None
+        raw_sandbox: Any = None
+        for layer in trusted_layers:
+            if not isinstance(layer, Mapping):
+                continue
+            if layer.get("code_mode_bridge") is not None:
+                raw_bridge = layer["code_mode_bridge"]
+            layer_sb = layer.get("code_mode_sandbox")
+            if layer_sb is None:
+                continue
+            if isinstance(raw_sandbox, dict) and isinstance(layer_sb, Mapping):
+                raw_sandbox = {**raw_sandbox, **layer_sb}
+            elif isinstance(layer_sb, Mapping):
+                raw_sandbox = dict(layer_sb)
+            else:
+                raw_sandbox = layer_sb
+        return raw_bridge, raw_sandbox
+
+    def _build_code_mode_provider(
+        self,
+        *,
+        providers: list[ToolProvider],
+        extra_helpers: list[Any],
+        sandboxed: bool,
+        docker: bool,
+        allow_network_tools: bool,
+        registry_getter: Callable[[], ToolRegistry | None],
+    ) -> ToolProvider:
+        """Constructs ``CodeModeToolProvider`` wired with merged plugin helpers and sandbox policy."""
+        from core.code_mode import CodeModeHelper, CodeModeToolProvider
+
+        def _merged_helpers() -> list[CodeModeHelper]:
+            by_name: dict[str, CodeModeHelper] = {}
+            for helper in extra_helpers:
+                if isinstance(helper, CodeModeHelper):
+                    by_name[helper.name] = helper
+            for helper in collect_code_mode_helpers(providers):
+                by_name[helper.name] = helper
+            return list(by_name.values())
+
+        raw_bridge, raw_sandbox = self._resolve_code_mode_settings()
+        cm_kwargs: dict[str, Any] = {
+            "helpers": _merged_helpers,
+            "sandboxed": sandboxed,
+            "docker": docker,
+            "allow_network_tools": allow_network_tools,
+        }
+        if raw_bridge is not None:
+            cm_kwargs["bridge"] = str(raw_bridge)
+        if raw_sandbox is not None:
+            cm_kwargs["sandbox_policy"] = raw_sandbox
+        return CodeModeToolProvider(registry_getter, **cm_kwargs)
+
+    def _build_tool_providers(
+        self,
+        *,
+        allow_network_tools: bool,
+        sandboxed: bool,
+        docker: bool = False,
+        registry_getter: Callable[[], ToolRegistry | None] | None = None,
+    ) -> list[ToolProvider]:
+        providers: list[ToolProvider] = list(self.explicit_tool_providers)
+        existing_names = {getattr(p, "name", "") for p in providers if getattr(p, "name", "")}
+
+        preset_allows_code_mode = (
+            self.preset is None or self.preset.tools is None or "code_mode" in self.preset.tools
+        )
+        can_enable_code_mode = preset_allows_code_mode and registry_getter is not None
+
+        config_ws = (
+            self._config_workspace(self.explicit_workspace_dir)
+            if self.explicit_workspace_dir
+            else None
+        )
+        wants_code_mode, extra_helpers = self._collect_plugin_tool_providers(
+            config_ws=config_ws,
+            providers=providers,
+            existing_names=existing_names,
+            allow_network_tools=allow_network_tools,
+            sandboxed=sandboxed,
+            docker=docker,
+            registry_getter=registry_getter,
+        )
 
         if wants_code_mode and can_enable_code_mode and "code_mode" not in existing_names:
-            from core.code_mode import CodeModeHelper, CodeModeToolProvider
-
-            def _merged_helpers() -> list[CodeModeHelper]:
-                by_name: dict[str, CodeModeHelper] = {}
-                for h in extra_helpers:
-                    if isinstance(h, CodeModeHelper):
-                        by_name[h.name] = h
-                for h in collect_code_mode_helpers(providers):
-                    by_name[h.name] = h
-                return list(by_name.values())
-
-            trusted_layers: list[Mapping[str, Any]] = [self.layers.global_config]
-            if self.layers.preset_scope == "global" or self.trust_project_tools:
-                trusted_layers.append(self.layers.preset_config)
-            if self.trust_project_tools:
-                trusted_layers.append(self.layers.project_config)
-
-            raw_bridge: Any = None
-            raw_sandbox: Any = None
-            for layer in trusted_layers:
-                if not isinstance(layer, Mapping):
-                    continue
-                if layer.get("code_mode_bridge") is not None:
-                    raw_bridge = layer["code_mode_bridge"]
-                if "code_mode_sandbox" in layer and layer["code_mode_sandbox"] is not None:
-                    layer_sb = layer["code_mode_sandbox"]
-                    if isinstance(raw_sandbox, dict) and isinstance(layer_sb, Mapping):
-                        raw_sandbox = {**raw_sandbox, **layer_sb}
-                    elif isinstance(layer_sb, Mapping):
-                        raw_sandbox = dict(layer_sb)
-                    else:
-                        raw_sandbox = layer_sb
-
-            cm_kwargs: dict[str, Any] = {
-                "helpers": _merged_helpers,
-                "sandboxed": sandboxed,
-                "docker": docker,
-                "allow_network_tools": allow_network_tools,
-            }
-            if raw_bridge is not None:
-                cm_kwargs["bridge"] = str(raw_bridge)
-            if raw_sandbox is not None:
-                cm_kwargs["sandbox_policy"] = raw_sandbox
-
-            providers.append(CodeModeToolProvider(registry_getter, **cm_kwargs))
+            assert registry_getter is not None
+            providers.append(
+                self._build_code_mode_provider(
+                    providers=providers,
+                    extra_helpers=extra_helpers,
+                    sandboxed=sandboxed,
+                    docker=docker,
+                    allow_network_tools=allow_network_tools,
+                    registry_getter=registry_getter,
+                )
+            )
         return providers
 
     def _teardown_tool_providers(self) -> None:
@@ -1401,6 +1628,117 @@ class Harness:
                 provider.teardown()
             except Exception:
                 pass
+
+    def _make_subagent_tool_factory(
+        self,
+        env: Environment,
+        registry: ToolRegistry,
+        *,
+        sandboxed: bool,
+        agents_instructions: str,
+        skills_index: str,
+    ) -> Callable[[dict[str, Subagent]], SubagentTool]:
+        def _make_subagent_tool(subagents: dict[str, Subagent]) -> SubagentTool:
+            return SubagentTool(
+                env=env,
+                parent_registry=registry,
+                subagents=subagents,
+                model_getter=lambda: self.model,
+                model_builder=self.build_subagent_model,
+                effort_getter=self.get_reasoning_effort,
+                run_dir_getter=lambda: env.logs_dir.parent,
+                max_context_tokens_getter=lambda: self.max_context_tokens,
+                context_tokens_resolver=self.resolve_subagent_context_tokens,
+                trigger_ratio=self.trigger_ratio,
+                max_retries=self.max_step_retries,
+                retry_delay=self.step_retry_delay,
+                sandboxed=sandboxed,
+                agents_instructions=agents_instructions,
+                skills_index=skills_index,
+                default_max_steps=self.subagent_max_steps,
+                include_tool_docs=self.include_tool_docs,
+            )
+
+        return _make_subagent_tool
+
+    def _register_base_or_custom_tools(
+        self,
+        registry: ToolRegistry,
+        env: Environment,
+        config_ws: Path,
+        *,
+        effective_bash_timeout: float,
+        effective_allow_network: bool,
+        make_subagent_tool: Callable[[dict[str, Subagent]], SubagentTool],
+    ) -> None:
+        """Registers either default built-in tools or explicit ``custom_tools`` + ``extra_tools``."""
+        if not self.disable_default_tools and not self.custom_tools:
+            registry.register(BashTool(env, timeout=effective_bash_timeout))
+            registry.register(ReadFileTool(env))
+            preset_tools = (
+                set(self.preset.tools)
+                if self.preset is not None and self.preset.tools is not None
+                else set()
+            )
+            if self.include_inspection_tools or "grep" in preset_tools:
+                registry.register(GrepTool(env))
+            if self.include_inspection_tools or "glob" in preset_tools:
+                registry.register(GlobTool(env))
+            if self.include_inspection_tools or "git_read" in preset_tools:
+                registry.register(GitReadTool(env))
+            registry.register(WriteFileTool(env))
+            registry.register(EditFileTool(env))
+            registry.register(make_subagent_tool(self._discover_subagents(config_ws)))
+        elif self.custom_tools:
+            for tool in self.custom_tools:
+                if effective_allow_network or not is_network_tool(tool):
+                    registry.register(tool)
+
+        for tool in self.extra_tools:
+            if effective_allow_network or not is_network_tool(tool):
+                registry.register(tool)
+
+    def _register_discovered_tool_plugins(
+        self,
+        registry: ToolRegistry,
+        env: Environment,
+        config_ws: Path,
+        *,
+        effective_allow_network: bool,
+    ) -> None:
+        """Auto-discovers tool plugins across global, preset, and project scopes."""
+        if not self.auto_discover_tools:
+            return
+        deferred_names: set[str] = set()
+        discovered = self._discover_tool_plugins(config_ws, env, deferred_tool_names=deferred_names)
+        for tool in discovered:
+            if not effective_allow_network and is_network_tool(tool):
+                continue
+            if tool.name in registry:
+                print(
+                    f"⚠️ Warning: Discovered tool plugin '{tool.name}' overrides existing tool '{tool.name}'.",
+                    file=sys.stderr,
+                )
+            is_deferred = True if tool.name in deferred_names else None
+            registry.register(tool, deferred=is_deferred)
+
+    def _register_provider_tools(
+        self,
+        registry: ToolRegistry,
+        tool_providers: Sequence[ToolProvider],
+        *,
+        effective_allow_network: bool,
+    ) -> None:
+        """Registers tools exposed by active lifecycle-managed ``ToolProvider`` instances."""
+        for provider in tool_providers:
+            defer_all, defer_names = self._provider_deferrals.get(
+                id(provider), (False, frozenset())
+            )
+            for tool in provider.get_tools():
+                if not effective_allow_network and is_network_tool(tool):
+                    continue
+                is_deferred = True if (defer_all or tool.name in defer_names) else None
+                registry.register(tool, deferred=is_deferred)
 
     def _init_tools(
         self,
@@ -1443,102 +1781,45 @@ class Harness:
             if skills_index is not None
             else render_skills_index(self._discover_skills(config_ws, path_base=env.workspace_dir))
         )
+        make_subagent_tool = self._make_subagent_tool_factory(
+            env,
+            registry,
+            sandboxed=effective_sandboxed,
+            agents_instructions=effective_agents,
+            skills_index=effective_skills,
+        )
 
-        def _make_subagent_tool(subagents: dict[str, Subagent]) -> SubagentTool:
-            return SubagentTool(
-                env=env,
-                parent_registry=registry,
-                subagents=subagents,
-                model_getter=lambda: self.model,
-                model_builder=self.build_subagent_model,
-                effort_getter=self.get_reasoning_effort,
-                run_dir_getter=lambda: env.logs_dir.parent,
-                max_context_tokens_getter=lambda: self.max_context_tokens,
-                context_tokens_resolver=self.resolve_subagent_context_tokens,
-                trigger_ratio=self.trigger_ratio,
-                max_retries=self.max_step_retries,
-                retry_delay=self.step_retry_delay,
-                sandboxed=effective_sandboxed,
-                agents_instructions=effective_agents,
-                skills_index=effective_skills,
-                default_max_steps=self.subagent_max_steps,
-                include_tool_docs=self.include_tool_docs,
-            )
-
-        # 1. Base tools (unless disabled or explicit custom_tools override)
-        if not self.disable_default_tools and not self.custom_tools:
-            registry.register(BashTool(env, timeout=effective_bash_timeout))
-            registry.register(ReadFileTool(env))
-            preset_tools = (
-                set(self.preset.tools)
-                if self.preset is not None and self.preset.tools is not None
-                else set()
-            )
-            if self.include_inspection_tools or "grep" in preset_tools:
-                registry.register(GrepTool(env))
-            if self.include_inspection_tools or "glob" in preset_tools:
-                registry.register(GlobTool(env))
-            if self.include_inspection_tools or "git_read" in preset_tools:
-                registry.register(GitReadTool(env))
-            registry.register(WriteFileTool(env))
-            registry.register(EditFileTool(env))
-            registry.register(_make_subagent_tool(self._discover_subagents(config_ws)))
-        elif self.custom_tools:
-            for t in self.custom_tools:
-                if not effective_allow_network and is_network_tool(t):
-                    continue
-                registry.register(t)
-
-        # 2. Additive extra_tools explicitly provided
-        for t in self.extra_tools:
-            if not effective_allow_network and is_network_tool(t):
-                continue
-            registry.register(t)
-
-        # 3. Dynamic plugins auto-discovered from global, preset, and project directories
-        if self.auto_discover_tools:
-            deferred_plugin_tool_names: set[str] = set()
-            discovered = self._discover_tool_plugins(
-                config_ws, env, deferred_tool_names=deferred_plugin_tool_names
-            )
-            for t in discovered:
-                if not effective_allow_network and is_network_tool(t):
-                    continue
-                if t.name in registry:
-                    print(
-                        f"⚠️ Warning: Discovered tool plugin '{t.name}' overrides existing tool '{t.name}'.",
-                        file=sys.stderr,
-                    )
-                is_deferred = True if t.name in deferred_plugin_tool_names else None
-                registry.register(t, deferred=is_deferred)
-
-        # If defaults were disabled for a preset that defines its own subagents,
-        # expose SubagentTool unless disallowed by preset.tools.
+        self._register_base_or_custom_tools(
+            registry,
+            env,
+            config_ws,
+            effective_bash_timeout=effective_bash_timeout,
+            effective_allow_network=effective_allow_network,
+            make_subagent_tool=make_subagent_tool,
+        )
+        self._register_discovered_tool_plugins(
+            registry,
+            env,
+            config_ws,
+            effective_allow_network=effective_allow_network,
+        )
         if (
             self.preset is not None
             and "subagent" not in registry
             and (self.preset.tools is None or "subagent" in self.preset.tools)
         ):
-            preset_subagents = self._discover_subagents(config_ws)
-            if preset_subagents:
-                registry.register(_make_subagent_tool(preset_subagents))
+            if preset_subagents := self._discover_subagents(config_ws):
+                registry.register(make_subagent_tool(preset_subagents))
 
-        # 4. Lifecycle-managed ToolProviders (e.g., bundled plugins/mcp or custom providers)
-        for provider in tool_providers:
-            defer_all, defer_names = self._provider_deferrals.get(
-                id(provider), (False, frozenset())
-            )
-            for t in provider.get_tools():
-                if not effective_allow_network and is_network_tool(t):
-                    continue
-                is_deferred = True if (defer_all or t.name in defer_names) else None
-                registry.register(t, deferred=is_deferred)
+        self._register_provider_tools(
+            registry,
+            tool_providers,
+            effective_allow_network=effective_allow_network,
+        )
 
-        # 5. Preset tool allow-list (keep 'finish' intact when required)
         if self.preset is not None and self.preset.tools is not None:
             registry.filter_names(self.preset.tools)
 
-        # 6. Generic tool_search helper when discoverable deferred tools are registered
         if (
             registry.discoverable_deferred_tools()
             and "tool_search" not in registry
@@ -1550,7 +1831,6 @@ class Harness:
         ):
             registry.register(ToolSearchTool(registry))
 
-        # 7. Explicit completion tool for autonomous runs unless already supplied
         if require_finish_tool and "finish" not in registry:
             registry.register(FinishTool())
 
@@ -1570,33 +1850,21 @@ class Harness:
     ) -> str:
         """Assembles the system prompt from tools, steering, skills, and subagents."""
         config_ws = self._config_workspace(workspace)
-        subagent_tool = tool_registry.get("subagent")
-        if isinstance(subagent_tool, SubagentTool):
-            subagents_index = render_subagents_index(subagent_tool.subagents)
-        elif "subagent" in tool_registry:
-            subagents_index = render_subagents_index(self._discover_subagents(config_ws))
-        else:
-            subagents_index = ""
-        effective_agents = (
-            agents_instructions
-            if agents_instructions is not None
-            else self._load_agents_instructions(config_ws)
-        )
-        effective_skills = (
-            skills_index
-            if skills_index is not None
-            else render_skills_index(self._discover_skills(config_ws))
-        )
-        return build_system_prompt(
-            base_prompt,
-            tool_docs=tool_registry.to_system_prompt_snippet() if self.include_tool_docs else "",
+        return assemble_harness_system_prompt(
             workspace=workspace,
+            config_ws=config_ws,
+            base_prompt=base_prompt,
+            tool_registry=tool_registry,
             sandboxed=use_sandbox,
-            agents_instructions=effective_agents,
-            skills_index=effective_skills,
-            subagents_index=subagents_index,
-            provider_summaries=provider_summaries,
+            global_dir=self.global_dir,
+            preset=self.preset,
+            include_tool_docs=self.include_tool_docs,
             require_finish_tool=require_finish_tool,
+            agents_instructions=agents_instructions,
+            skills_index=skills_index,
+            provider_summaries=provider_summaries,
+            discover_skills_fn=self._discover_skills,
+            discover_subagents_fn=self._discover_subagents,
         )
 
     def _setup_run(
@@ -1706,19 +1974,7 @@ class Harness:
                 tool_providers=started_providers,
             )
             registry_holder.append(tool_registry)
-            provider_summaries = [
-                summary.strip()
-                for provider in started_providers
-                if any(getattr(t, "name", "") in tool_registry for t in provider.get_tools())
-                and (summary := provider.prompt_summary())
-                and summary.strip()
-            ]
-            deferred_count = len(tool_registry.discoverable_deferred_tools())
-            if deferred_count > 0 and "tool_search" in tool_registry:
-                provider_summaries.append(
-                    f"Deferred tools available ({deferred_count} tools hidden from upfront schemas): "
-                    "use `tool_search` to inspect schemas and activate matching tools."
-                )
+            provider_summaries = collect_provider_prompt_summaries(started_providers, tool_registry)
             active_system_prompt = self._build_system_prompt(
                 workspace,
                 system_prompt,
@@ -1857,6 +2113,27 @@ class Harness:
             or self.escalate_reasoning_effort is not None
         )
 
+    def _cap_escalation_context(
+        self,
+        raw_cap: int | None,
+        fallback: int,
+        *,
+        task_max_context: int | None,
+    ) -> int:
+        resolved = raw_cap if type(raw_cap) is int and raw_cap > 0 else fallback
+        preset_cap = resolve_preset_context_cap(self.preset)
+        if preset_cap is not None:
+            resolved = min(resolved, preset_cap)
+        if type(task_max_context) is int and task_max_context > 0:
+            resolved = min(resolved, task_max_context)
+        return resolved
+
+    def _apply_escalation_model_limits(self, model: Model) -> None:
+        if self.max_completion_tokens is not None:
+            set_limit = getattr(model, "set_max_completion_tokens", None)
+            if callable(set_limit):
+                set_limit(self.max_completion_tokens)
+
     def _resolve_escalation_runtime(
         self,
         *,
@@ -1871,15 +2148,6 @@ class Harness:
             if self.escalate_reasoning_effort is not None
             else base_effort
         )
-        preset_cap = resolve_preset_context_cap(self.preset)
-
-        def _cap_context(raw_cap: int | None, fallback: int) -> int:
-            resolved = raw_cap if type(raw_cap) is int and raw_cap > 0 else fallback
-            if preset_cap is not None:
-                resolved = min(resolved, preset_cap)
-            if type(task_max_context) is int and task_max_context > 0:
-                resolved = min(resolved, task_max_context)
-            return resolved
 
         if self._explicit_escalate_model is not None:
             new_model = self._explicit_escalate_model
@@ -1887,16 +2155,16 @@ class Harness:
                 new_model, ReasoningAwareModel
             ):
                 new_model.set_reasoning_effort(target_effort)
-            if self.max_completion_tokens is not None:
-                set_limit = getattr(new_model, "set_max_completion_tokens", None)
-                if callable(set_limit):
-                    set_limit(self.max_completion_tokens)
+            self._apply_escalation_model_limits(new_model)
             detected = (
                 new_model.get_context_window()
                 if isinstance(new_model, ContextWindowAwareModel)
                 else None
             )
-            return True, "", new_model, target_effort, _cap_context(detected, base_max_context)
+            capped = self._cap_escalation_context(
+                detected, base_max_context, task_max_context=task_max_context
+            )
+            return True, "", new_model, target_effort, capped
 
         if isinstance(self.escalate_model, (str, Mapping)):
             raw_spec: str | dict[str, Any] = (
@@ -1925,62 +2193,19 @@ class Harness:
                     base_effort,
                     base_max_context,
                 )
-            if self.max_completion_tokens is not None:
-                set_limit = getattr(new_model, "set_max_completion_tokens", None)
-                if callable(set_limit):
-                    set_limit(self.max_completion_tokens)
+            self._apply_escalation_model_limits(new_model)
             cap = self._resolve_model_context_cap(target_spec, new_model)
-            return True, "", new_model, target_effort, _cap_context(cap, base_max_context)
+            capped = self._cap_escalation_context(
+                cap, base_max_context, task_max_context=task_max_context
+            )
+            return True, "", new_model, target_effort, capped
 
         if isinstance(base_model, ReasoningAwareModel):
             base_model.set_reasoning_effort(target_effort)
         return True, "", base_model, target_effort, base_max_context
 
-    def _reset_workspace_for_escalation(
-        self,
-        env: Environment,
-        task: Task,
-        *,
-        use_sandbox: bool,
-        checkpoint_mgr: CheckpointManager | None,
-    ) -> None:
-        """Restores the workspace to its pre-Attempt-1 state when ``escalate_clean_workspace`` is on."""
-        if use_sandbox and self._initial_git_head:
-            code, obj_type = env.execute_bash(
-                f"git cat-file -t {shlex.quote(self._initial_git_head)}"
-            )
-            if code == 0 and obj_type.strip() == "commit":
-                env.execute_bash(
-                    f"git reset --hard {shlex.quote(self._initial_git_head)} && git clean -fd -e .logs"
-                )
-                if task.initial_files:
-                    env.populate_files(task.initial_files)
-                return
-
-        if checkpoint_mgr is not None and checkpoint_mgr.has_checkpoints:
-            checkpoint_mgr.undo()
-        if task.initial_files:
-            env.populate_files(task.initial_files)
-
-    def run(self, task: Task) -> RunResult:
-        """One-shot batch execution mode (e.g. for benchmarks or tests)."""
-        run_start = time.time()
-        base_model = self.model
-        base_effort = self.reasoning_effort
-        base_max_context = self.max_context_tokens
-        start_rl_wait = self._rate_limit_wait()
-        start_cost = extract_reported_cost(self.get_cache_stats())
-        system_prompt = task.system_prompt or self._default_system_prompt()
-        require_finish = bool(self.require_finish_tool or task.require_finish_tool)
-
-        active_docker = self.docker or bool(task.docker_image)
-        active_image = task.docker_image or self.docker_image
-        effective_network = (
-            task.docker_network if task.docker_network is not None else self.docker_network
-        )
-        effective_allow_network = (
-            self.allow_network_tools and task.allow_network_tools and (effective_network != "none")
-        )
+    def _resolve_task_run_params(self, task: Task) -> dict[str, Any]:
+        """Validates task overrides and computes effective execution parameters for ``run()``."""
         effective_bash_timeout = (
             task.bash_timeout if task.bash_timeout is not None else self.bash_timeout
         )
@@ -1988,6 +2213,9 @@ class Harness:
             raise ValueError(
                 f"Unsupported bash_timeout: {effective_bash_timeout}. Must be greater than 0."
             )
+        effective_network = (
+            task.docker_network if task.docker_network is not None else self.docker_network
+        )
         effective_max_cost = (
             _parse_optional_positive_number(
                 task.max_cost_usd,
@@ -1999,20 +2227,263 @@ class Harness:
             else self.max_cost_usd
         )
         force_sandbox = bool(task.initial_files) or bool(task.init_workdir)
-        use_sandbox = self.sandbox or force_sandbox or (self.explicit_workspace_dir is None)
+        return {
+            "system_prompt": task.system_prompt or self._default_system_prompt(),
+            "require_finish": bool(self.require_finish_tool or task.require_finish_tool),
+            "active_docker": self.docker or bool(task.docker_image),
+            "active_image": task.docker_image or self.docker_image,
+            "effective_network": effective_network,
+            "effective_allow_network": (
+                self.allow_network_tools
+                and task.allow_network_tools
+                and (effective_network != "none")
+            ),
+            "effective_bash_timeout": effective_bash_timeout,
+            "effective_max_cost": effective_max_cost,
+            "force_sandbox": force_sandbox,
+            "use_sandbox": self.sandbox or force_sandbox or (self.explicit_workspace_dir is None),
+        }
+
+    def _log_task_banner(
+        self,
+        task: Task,
+        env: Environment,
+        *,
+        active_docker: bool,
+        active_image: str,
+        effective_network: str | None,
+        effective_allow_network: bool,
+    ) -> None:
+        if not self.verbose:
+            return
+        print(f"\n🚀 Starting Harness for Task: {task.id}")
+        print(f"📁 Workspace: {env.workspace_dir}")
+        if active_docker:
+            net_label = f", network: {effective_network}" if effective_network else ""
+            print(f"🐳 Docker Sandbox: ACTIVE ({active_image}{net_label})")
+        if not effective_allow_network:
+            print("🔒 Network tools: DISABLED")
+        print(f"📝 Instruction: {task.instruction.strip()}\n")
+        if task.images:
+            print(f"🖼️  Attached {len(task.images)} image(s)\n")
+
+    def _collect_attempt_metrics(
+        self,
+        *,
+        env: Environment,
+        tracer: Tracer,
+        subagent_tool: Any,
+        step_offset: int,
+        start_cost: float | None,
+        start_rl_wait: float,
+        duration_s: float,
+        finish_reason: str,
+    ) -> AttemptMetrics:
+        """Evaluates workspace output and captures usage/cost metrics for a single attempt."""
+        steps = tracer.steps[step_offset:]
+        patch_diff = env.get_git_patch(base_ref=self._initial_git_head)
+        eval_result = evaluate_run(self.evaluator, env, tracer.steps, verbose=self.verbose)
+        c_stats = self.get_cache_stats()
+        if not isinstance(c_stats, dict):
+            c_stats = {"cache_ttl": self.cache_ttl}
+        sub_steps, sub_usage, sub_cost = snapshot_subagent_usage(subagent_tool)
+        attribution = summarize_run_attribution(
+            (step.usage for step in steps),
+            c_stats,
+            start_cost_usd=start_cost,
+            subagent_usage=sub_usage,
+            subagent_cost_usd=sub_cost,
+        )
+        rl_wait = max(0.0, self._rate_limit_wait() - start_rl_wait)
+        return AttemptMetrics(
+            finish_reason=finish_reason,
+            steps=list(steps),
+            duration_s=duration_s,
+            eval_result=eval_result,
+            patch_diff=patch_diff,
+            attribution=attribution,
+            subagent_steps=sub_steps,
+            rate_limit_wait_s=rl_wait,
+            cache_stats=c_stats,
+            start_cost=start_cost,
+        )
+
+    def _execute_escalated_attempt(
+        self,
+        *,
+        task: Task,
+        env: Environment,
+        tool_registry: ToolRegistry,
+        tracer: Tracer,
+        attempt1_loop: AgentLoop,
+        attempt1: AttemptMetrics,
+        escalation_reason: str,
+        base_model: Model,
+        base_effort: str | None,
+        use_sandbox: bool,
+        escalation_checkpoint: CheckpointManager | None,
+        task_deadline: float | None,
+        require_finish: bool,
+        remaining_cost_budget: float | None,
+        subagent_tool: Any,
+    ) -> tuple[AttemptMetrics, str, str, str | None] | None:
+        """Resolves escalation target, prepares Attempt 2 handoff, and runs Attempt 2."""
+        ok_esc, err_esc, esc_model, esc_effort, esc_max_context = self._resolve_escalation_runtime(
+            base_model=base_model,
+            base_effort=base_effort,
+            base_max_context=attempt1_loop.memory.max_context_tokens,
+            task_max_context=task.max_context_tokens,
+        )
+        if not ok_esc:
+            tracer.log(f"\n⚠️ Escalation skipped ({escalation_reason}): {err_esc}")
+            return None
+
+        escalated_from = format_escalation_target_label(base_model, base_effort)
+        escalated_to = format_escalation_target_label(
+            esc_model,
+            esc_effort,
+            fallback_spec=(
+                self.escalate_model if isinstance(self.escalate_model, (str, Mapping)) else None
+            ),
+        )
+        tracer.log(
+            f"\n🔼 Escalating task '{task.id}' (reason: {escalation_reason}): "
+            f"{escalated_from} -> {escalated_to}"
+        )
+
+        if self.escalate_clean_workspace:
+            reset_workspace_for_escalation(
+                env,
+                task,
+                use_sandbox=use_sandbox,
+                initial_git_head=self._initial_git_head,
+                checkpoint_mgr=(
+                    self.checkpoint_manager
+                    if self.checkpoint_manager is not None
+                    else escalation_checkpoint
+                ),
+            )
+            tracer.log("🧹 Reset workspace to clean pre-task state for Attempt 2.")
+
+        attempt1_stop_detail = attempt1.steps[-1].stop_detail if attempt1.steps else None
+        handoff_prompt = build_escalation_handoff_prompt(
+            original_instruction=tracer.task.instruction,
+            finish_reason=attempt1.finish_reason,
+            step_count=len(attempt1.steps),
+            eval_result=attempt1.eval_result,
+            steps=attempt1.steps,
+            patch_diff=attempt1.patch_diff,
+            clean_workspace=self.escalate_clean_workspace,
+            stop_detail=attempt1_stop_detail,
+            max_output_chars=self.escalate_max_handoff_output_chars,
+            max_diff_chars=self.escalate_max_handoff_diff_chars,
+        )
+        handoff_content: MessageContent = (
+            build_multimodal_content(handoff_prompt, task.images) if task.images else handoff_prompt
+        )
+        memory2 = Memory(
+            system_prompt=attempt1_loop.memory.system_prompt,
+            user_prompt=handoff_content,
+            max_context_tokens=esc_max_context,
+            trigger_ratio=attempt1_loop.memory.trigger_ratio,
+        )
+
+        self.model = esc_model
+        self.reasoning_effort = esc_effort
+        self.max_context_tokens = esc_max_context
+        if isinstance(esc_model, DeadlineAwareModel):
+            esc_model.set_deadline(task_deadline)
+        reset_subagent_for_escalation(subagent_tool, memory2)
+
+        step_offset = len(attempt1.steps)
+        attempt2_start_cost = extract_reported_cost(self.get_cache_stats())
+        attempt2_start_rl = self._rate_limit_wait()
+        attempt2_start_time = time.time()
+        attempt2_cost_getter = make_attempt_cost_getter(
+            lambda: tracer.steps,
+            self.get_cache_stats,
+            subagent_tool,
+            step_offset,
+            attempt2_start_cost,
+        )
+        bind_subagent_budget(subagent_tool, attempt2_cost_getter, remaining_cost_budget)
+
+        loop2 = AgentLoop(model=esc_model, memory=memory2, tools=tool_registry)
+        self.active_loop = loop2
+
+        _, finish_reason2, _ = self._execute_steps(
+            loop=loop2,
+            tracer=tracer,
+            start_step=step_offset + 1,
+            max_steps=task.max_steps,
+            deadline=task_deadline,
+            require_finish_tool=require_finish,
+            max_cost_usd=remaining_cost_budget,
+            cost_getter=attempt2_cost_getter if remaining_cost_budget is not None else None,
+        )
+        attempt2 = self._collect_attempt_metrics(
+            env=env,
+            tracer=tracer,
+            subagent_tool=subagent_tool,
+            step_offset=step_offset,
+            start_cost=attempt2_start_cost,
+            start_rl_wait=attempt2_start_rl,
+            duration_s=time.time() - attempt2_start_time,
+            finish_reason=finish_reason2,
+        )
+        return attempt2, escalated_from, escalated_to, esc_effort
+
+    def _cleanup_task_run(
+        self,
+        *,
+        base_model: Model,
+        base_effort: str | None,
+        base_max_context: int,
+        subagent_tool: Any,
+        escalation_checkpoint: CheckpointManager | None,
+        env: Environment,
+    ) -> None:
+        """Restores base model/effort state and tears down checkpoints, providers, and env."""
+        if isinstance(subagent_tool, SubagentTool):
+            subagent_tool.remaining_cost_getter = None
+        if isinstance(self.model, DeadlineAwareModel):
+            self.model.set_deadline(None)
+        self.model = base_model
+        self.reasoning_effort = base_effort
+        self.max_context_tokens = base_max_context
+        if isinstance(base_model, ReasoningAwareModel):
+            base_model.set_reasoning_effort(base_effort)
+        if isinstance(base_model, DeadlineAwareModel):
+            base_model.set_deadline(None)
+        if self.checkpoint_manager is not None:
+            self.checkpoint_manager.cleanup()
+        if escalation_checkpoint is not None:
+            escalation_checkpoint.cleanup()
+        self._teardown_tool_providers()
+        env.teardown()
+
+    def run(self, task: Task) -> RunResult:
+        """One-shot batch execution mode (e.g. for benchmarks or tests)."""
+        run_start = time.time()
+        base_model = self.model
+        base_effort = self.reasoning_effort
+        base_max_context = self.max_context_tokens
+        start_rl_wait = self._rate_limit_wait()
+        start_cost = extract_reported_cost(self.get_cache_stats())
+        params = self._resolve_task_run_params(task)
 
         env, tool_registry, _, tracer, loop, run_dir = self._setup_run(
             task_id=task.id,
-            system_prompt=system_prompt,
+            system_prompt=params["system_prompt"],
             initial_instruction=task.instruction,
             initial_files=task.initial_files,
-            force_sandbox=force_sandbox,
+            force_sandbox=params["force_sandbox"],
             docker_image=task.docker_image,
             init_workdir=task.init_workdir,
-            require_finish_tool=require_finish,
-            docker_network=effective_network,
-            allow_network_tools=effective_allow_network,
-            bash_timeout=effective_bash_timeout,
+            require_finish_tool=params["require_finish"],
+            docker_network=params["effective_network"],
+            allow_network_tools=params["effective_allow_network"],
+            bash_timeout=params["effective_bash_timeout"],
             initial_images=task.images,
             max_context_tokens=task.max_context_tokens,
             trigger_ratio=task.trigger_ratio,
@@ -2030,67 +2501,25 @@ class Harness:
                 storage_dir=run_dir / "escalation_checkpoint",
             )
 
-        def _subagent_snapshot() -> tuple[int, TokenUsage | None, float | None]:
-            if not isinstance(subagent_tool, SubagentTool):
-                return 0, None, None
-            steps = int(getattr(subagent_tool, "total_steps", 0) or 0)
-            usage = subagent_tool.total_usage
-            cost = (
-                float(getattr(subagent_tool, "total_cost_usd", 0.0) or 0.0)
-                if getattr(subagent_tool, "has_reported_cost", False)
-                else None
-            )
-            return steps, usage, cost
-
-        def _make_attempt_cost_getter(
-            step_offset: int,
-            attempt_start_cost: float | None,
-        ) -> Callable[[], float | None]:
-            def _cost() -> float | None:
-                _, _, sub_cost = _subagent_snapshot()
-                return summarize_run_cost(
-                    (step.usage for step in tracer.steps[step_offset:]),
-                    self.get_cache_stats(),
-                    start_cost_usd=attempt_start_cost,
-                    subagent_cost_usd=sub_cost,
-                )
-
-            return _cost
-
-        def _bind_subagent_budget(
-            attempt_cost_fn: Callable[[], float | None],
-            budget_usd: float | None,
-        ) -> None:
-            if not isinstance(subagent_tool, SubagentTool):
-                return
-            if budget_usd is None:
-                subagent_tool.remaining_cost_getter = None
-                return
-
-            def _remaining_subagent_cost() -> float | None:
-                spent = attempt_cost_fn()
-                if spent is None:
-                    return budget_usd
-                return max(0.0, budget_usd - spent)
-
-            subagent_tool.remaining_cost_getter = _remaining_subagent_cost
-
-        attempt1_cost_getter = _make_attempt_cost_getter(0, start_cost)
-        _bind_subagent_budget(attempt1_cost_getter, effective_max_cost)
+        effective_max_cost: float | None = params["effective_max_cost"]
+        attempt1_cost_getter = make_attempt_cost_getter(
+            lambda: tracer.steps,
+            self.get_cache_stats,
+            subagent_tool,
+            0,
+            start_cost,
+        )
+        bind_subagent_budget(subagent_tool, attempt1_cost_getter, effective_max_cost)
 
         try:
-            if self.verbose:
-                print(f"\n🚀 Starting Harness for Task: {task.id}")
-                print(f"📁 Workspace: {env.workspace_dir}")
-                if active_docker:
-                    net_label = f", network: {effective_network}" if effective_network else ""
-                    print(f"🐳 Docker Sandbox: ACTIVE ({active_image}{net_label})")
-                if not effective_allow_network:
-                    print("🔒 Network tools: DISABLED")
-                print(f"📝 Instruction: {task.instruction.strip()}\n")
-                if task.images:
-                    print(f"🖼️  Attached {len(task.images)} image(s)\n")
-
+            self._log_task_banner(
+                task,
+                env,
+                active_docker=params["active_docker"],
+                active_image=params["active_image"],
+                effective_network=params["effective_network"],
+                effective_allow_network=params["effective_allow_network"],
+            )
             task_deadline = (run_start + task.timeout_seconds) if task.timeout_seconds else None
             if isinstance(self.model, DeadlineAwareModel):
                 self.model.set_deadline(task_deadline)
@@ -2106,333 +2535,114 @@ class Harness:
                 start_step=1,
                 max_steps=task.max_steps,
                 deadline=task_deadline,
-                require_finish_tool=require_finish,
+                require_finish_tool=params["require_finish"],
                 max_cost_usd=effective_max_cost,
                 cost_getter=attempt1_cost_getter if effective_max_cost is not None else None,
             )
-
-            attempt1_duration = time.time() - run_start
-            attempt1_steps = list(tracer.steps)
-            attempt1_stop_detail = attempt1_steps[-1].stop_detail if attempt1_steps else None
-            patch_diff = env.get_git_patch(base_ref=self._initial_git_head)
-            eval_result = self._evaluate(env, tracer)
-
-            c_stats1 = self.get_cache_stats()
-            if not isinstance(c_stats1, dict):
-                c_stats1 = {"cache_ttl": self.cache_ttl}
-            sub_steps1, sub_usage1, sub_cost1 = _subagent_snapshot()
-            attr1 = summarize_run_attribution(
-                (step.usage for step in attempt1_steps),
-                c_stats1,
-                start_cost_usd=start_cost,
-                subagent_usage=sub_usage1,
-                subagent_cost_usd=sub_cost1,
+            attempt1 = self._collect_attempt_metrics(
+                env=env,
+                tracer=tracer,
+                subagent_tool=subagent_tool,
+                step_offset=0,
+                start_cost=start_cost,
+                start_rl_wait=start_rl_wait,
+                duration_s=time.time() - run_start,
+                finish_reason=finish_reason1,
             )
-            attempt1_rl_wait = max(0.0, self._rate_limit_wait() - start_rl_wait)
-            attempt1_passed = eval_result.passed if eval_result else (finish_reason1 == "completed")
+            attempt1_passed = (
+                attempt1.eval_result.passed
+                if attempt1.eval_result
+                else (finish_reason1 == "completed")
+            )
 
             escalation_reason = select_escalation_reason(
                 passed=attempt1_passed,
                 finish_reason=finish_reason1,
                 escalate_on=self.escalate_on,
                 has_target=self._has_escalation_target(),
-                eval_result=eval_result,
+                eval_result=attempt1.eval_result,
                 hook_state=loop._hook_state,
             )
-
-            remaining_cost_budget: float | None = effective_max_cost
-            if escalation_reason is not None and effective_max_cost is not None:
-                if attr1.total_cost_usd is not None and attr1.total_cost_usd >= effective_max_cost:
-                    tracer.log(
-                        f"\n⚠️ Escalation skipped ({escalation_reason}): "
-                        f"max_cost_usd=${effective_max_cost:.4f} already reached "
-                        f"(${attr1.total_cost_usd:.4f} spent in Attempt 1)."
-                    )
-                    escalation_reason = None
-                elif attr1.total_cost_usd is not None:
-                    remaining_cost_budget = round(
-                        max(0.0, effective_max_cost - attr1.total_cost_usd), 10
-                    )
-
-            if (
-                escalation_reason is not None
-                and task_deadline is not None
-                and time.time() >= task_deadline
-            ):
-                tracer.log(
-                    f"\n⚠️ Escalation skipped ({escalation_reason}): task timeout already reached."
-                )
-                escalation_reason = None
+            escalation_reason, remaining_cost_budget = check_escalation_guards(
+                escalation_reason,
+                attempt1_cost_usd=attempt1.attribution.total_cost_usd,
+                max_cost_usd=effective_max_cost,
+                deadline=task_deadline,
+                now=time.time(),
+                log_fn=tracer.log,
+            )
 
             escalated = False
             escalated_from: str | None = None
             escalated_to: str | None = None
             attempts_meta: list[dict[str, Any]] | None = None
-            finish_reason = finish_reason1
-            c_stats_final = c_stats1
-            final_start_cost = start_cost
-            attr = attr1
-            sub_steps = sub_steps1
-            task_rl_wait = attempt1_rl_wait
+            final_attempt = attempt1
+            attr = attempt1.attribution
+            sub_steps = attempt1.subagent_steps
+            task_rl_wait = attempt1.rate_limit_wait_s
 
             if escalation_reason is not None:
-                ok_esc, err_esc, esc_model, esc_effort, esc_max_context = (
-                    self._resolve_escalation_runtime(
-                        base_model=base_model,
-                        base_effort=base_effort,
-                        base_max_context=loop.memory.max_context_tokens,
-                        task_max_context=task.max_context_tokens,
-                    )
+                esc_outcome = self._execute_escalated_attempt(
+                    task=task,
+                    env=env,
+                    tool_registry=tool_registry,
+                    tracer=tracer,
+                    attempt1_loop=loop,
+                    attempt1=attempt1,
+                    escalation_reason=escalation_reason,
+                    base_model=base_model,
+                    base_effort=base_effort,
+                    use_sandbox=params["use_sandbox"],
+                    escalation_checkpoint=escalation_checkpoint,
+                    task_deadline=task_deadline,
+                    require_finish=params["require_finish"],
+                    remaining_cost_budget=remaining_cost_budget,
+                    subagent_tool=subagent_tool,
                 )
-                if not ok_esc:
-                    tracer.log(f"\n⚠️ Escalation skipped ({escalation_reason}): {err_esc}")
-                    escalation_reason = None
-                else:
+                if esc_outcome is not None:
+                    attempt2, escalated_from, escalated_to, esc_effort = esc_outcome
                     escalated = True
-                    escalated_from = format_escalation_target_label(base_model, base_effort)
-                    escalated_to = format_escalation_target_label(
-                        esc_model,
-                        esc_effort,
-                        fallback_spec=(
-                            self.escalate_model
-                            if isinstance(self.escalate_model, (str, Mapping))
-                            else None
-                        ),
-                    )
-                    tracer.log(
-                        f"\n🔼 Escalating task '{task.id}' (reason: {escalation_reason}): "
-                        f"{escalated_from} -> {escalated_to}"
+                    final_attempt = attempt2
+                    attr, sub_steps, task_rl_wait, attempts_meta = merge_escalated_attempts(
+                        first=attempt1,
+                        second=attempt2,
+                        escalated_from=escalated_from,
+                        escalated_to=escalated_to,
+                        base_effort=base_effort,
+                        esc_effort=esc_effort,
                     )
 
-                    if self.escalate_clean_workspace:
-                        self._reset_workspace_for_escalation(
-                            env,
-                            task,
-                            use_sandbox=use_sandbox,
-                            checkpoint_mgr=(
-                                self.checkpoint_manager
-                                if self.checkpoint_manager is not None
-                                else escalation_checkpoint
-                            ),
-                        )
-                        tracer.log("🧹 Reset workspace to clean pre-task state for Attempt 2.")
-
-                    handoff_prompt = build_escalation_handoff_prompt(
-                        original_instruction=tracer.task.instruction,
-                        finish_reason=finish_reason1,
-                        step_count=len(attempt1_steps),
-                        eval_result=eval_result,
-                        steps=attempt1_steps,
-                        patch_diff=patch_diff,
-                        clean_workspace=self.escalate_clean_workspace,
-                        stop_detail=attempt1_stop_detail,
-                        max_output_chars=self.escalate_max_handoff_output_chars,
-                        max_diff_chars=self.escalate_max_handoff_diff_chars,
-                    )
-                    handoff_content: MessageContent = (
-                        build_multimodal_content(handoff_prompt, task.images)
-                        if task.images
-                        else handoff_prompt
-                    )
-                    memory2 = Memory(
-                        system_prompt=loop.memory.system_prompt,
-                        user_prompt=handoff_content,
-                        max_context_tokens=esc_max_context,
-                        trigger_ratio=loop.memory.trigger_ratio,
-                    )
-
-                    self.model = esc_model
-                    self.reasoning_effort = esc_effort
-                    self.max_context_tokens = esc_max_context
-                    if isinstance(esc_model, DeadlineAwareModel):
-                        esc_model.set_deadline(task_deadline)
-
-                    if isinstance(subagent_tool, SubagentTool):
-                        subagent_tool.total_usage = TokenUsage()
-                        subagent_tool.total_steps = 0
-                        subagent_tool.total_cost_usd = 0.0
-                        subagent_tool.has_reported_cost = False
-                        subagent_tool.max_context_tokens_getter = lambda: memory2.max_context_tokens
-                        subagent_tool.trigger_ratio = memory2.trigger_ratio
-                        subagent_tool.on_file_modified = memory2.record_modified_file
-
-                    attempt2_step_offset = len(attempt1_steps)
-                    attempt2_start_cost = extract_reported_cost(self.get_cache_stats())
-                    attempt2_start_rl = self._rate_limit_wait()
-                    attempt2_start_time = time.time()
-                    attempt2_cost_getter = _make_attempt_cost_getter(
-                        attempt2_step_offset, attempt2_start_cost
-                    )
-                    _bind_subagent_budget(attempt2_cost_getter, remaining_cost_budget)
-
-                    loop2 = AgentLoop(model=esc_model, memory=memory2, tools=tool_registry)
-                    self.active_loop = loop2
-
-                    _, finish_reason, _ = self._execute_steps(
-                        loop=loop2,
-                        tracer=tracer,
-                        start_step=attempt2_step_offset + 1,
-                        max_steps=task.max_steps,
-                        deadline=task_deadline,
-                        require_finish_tool=require_finish,
-                        max_cost_usd=remaining_cost_budget,
-                        cost_getter=(
-                            attempt2_cost_getter if remaining_cost_budget is not None else None
-                        ),
-                    )
-                    attempt2_duration = time.time() - attempt2_start_time
-                    attempt2_steps = tracer.steps[attempt2_step_offset:]
-
-                    patch_diff = env.get_git_patch(base_ref=self._initial_git_head)
-                    eval_result = self._evaluate(env, tracer)
-
-                    c_stats2 = self.get_cache_stats()
-                    if not isinstance(c_stats2, dict):
-                        c_stats2 = {"cache_ttl": self.cache_ttl}
-                    sub_steps2, sub_usage2, sub_cost2 = _subagent_snapshot()
-                    attr2 = summarize_run_attribution(
-                        (step.usage for step in attempt2_steps),
-                        c_stats2,
-                        start_cost_usd=attempt2_start_cost,
-                        subagent_usage=sub_usage2,
-                        subagent_cost_usd=sub_cost2,
-                    )
-                    attempt2_rl_wait = max(0.0, self._rate_limit_wait() - attempt2_start_rl)
-                    attempt2_passed = (
-                        eval_result.passed if eval_result else (finish_reason == "completed")
-                    )
-
-                    attr = combine_attempt_attributions(attr1, attr2)
-                    sub_steps = sub_steps1 + sub_steps2
-                    task_rl_wait = attempt1_rl_wait + attempt2_rl_wait
-                    c_stats_final = c_stats2
-                    final_start_cost = attempt2_start_cost
-                    attempts_meta = [
-                        AttemptSummary(
-                            attempt=1,
-                            model=escalated_from,
-                            reasoning_effort=base_effort,
-                            finish_reason=finish_reason1,
-                            passed=attempt1_passed,
-                            steps=len(attempt1_steps),
-                            duration_s=attempt1_duration,
-                            attribution=attr1,
-                            subagent_steps=sub_steps1,
-                            rate_limit_wait_s=attempt1_rl_wait,
-                        ).to_trace_dict(),
-                        AttemptSummary(
-                            attempt=2,
-                            model=escalated_to,
-                            reasoning_effort=esc_effort,
-                            finish_reason=finish_reason,
-                            passed=attempt2_passed,
-                            steps=len(attempt2_steps),
-                            duration_s=attempt2_duration,
-                            attribution=attr2,
-                            subagent_steps=sub_steps2,
-                            rate_limit_wait_s=attempt2_rl_wait,
-                        ).to_trace_dict(),
-                    ]
-
-            total_duration = time.time() - run_start
-            total_steps = len(tracer.steps)
-            patch_path = self._write_patch(patch_diff, run_dir)
-
-            if effective_max_cost is not None and attr.total_cost_usd is None:
-                tracer.log(
-                    f"\n⚠️ max_cost_usd=${effective_max_cost:.4f} was configured, "
-                    "but no provider cost telemetry was reported; spend limit was not triggered."
-                )
-
-            trace_telemetry = dict(c_stats_final)
-            trace_telemetry["total_prompt_tokens"] = attr.total_usage.prompt_tokens
-            trace_telemetry["total_completion_tokens"] = attr.total_usage.completion_tokens
-            trace_telemetry["total_cached_tokens"] = attr.total_usage.cached_tokens
-            trace_telemetry["cache_hit_rate_pct"] = attr.total_usage.cache_hit_rate_pct
-            trace_telemetry["compactions"] = sum(1 for s in tracer.steps if s.compaction_applied)
-            if attr.total_cost_usd is not None:
-                trace_telemetry["total_cost_usd"] = attr.total_cost_usd
-            elif final_start_cost is not None or escalated:
-                trace_telemetry.pop("total_cost_usd", None)
-
-            parent_meta: dict[str, Any] = {
-                "steps": total_steps,
-                **attr.parent_usage.as_dict(),
-            }
-            if attr.parent_cost_usd is not None:
-                parent_meta["total_cost_usd"] = attr.parent_cost_usd
-            subagent_meta: dict[str, Any] = {
-                "steps": sub_steps,
-                **attr.subagent_usage.as_dict(),
-            }
-            if attr.subagent_cost_usd is not None:
-                subagent_meta["total_cost_usd"] = attr.subagent_cost_usd
-            trace_telemetry["parent"] = parent_meta
-            trace_telemetry["subagents"] = subagent_meta
-            if escalated:
-                trace_telemetry["escalated"] = True
-                trace_telemetry["escalation_reason"] = escalation_reason
-                trace_telemetry["escalated_from"] = escalated_from
-                trace_telemetry["escalated_to"] = escalated_to
-                if attempts_meta is not None:
-                    trace_telemetry["attempts"] = attempts_meta
-
-            json_trace_path, md_trace_path = tracer.finalize(
-                finish_reason=finish_reason,
-                eval_result=eval_result,
-                patch_diff=patch_diff,
-                telemetry=trace_telemetry,
-            )
-
-            passed = eval_result.passed if eval_result else (finish_reason == "completed")
-            score = eval_result.score if eval_result else (1.0 if passed else 0.0)
-
-            return RunResult(
-                task_id=task.id,
-                passed=passed,
-                score=score,
-                total_steps=total_steps,
-                duration_s=total_duration,
-                finish_reason=finish_reason,
-                trace_path=str(json_trace_path),
-                workspace_path=str(env.workspace_dir),
-                eval_result=eval_result,
-                patch_path=patch_path,
-                prompt_tokens=attr.total_usage.prompt_tokens,
-                completion_tokens=attr.total_usage.completion_tokens,
-                cached_tokens=attr.total_usage.cached_tokens,
-                cache_hit_rate_pct=attr.total_usage.cache_hit_rate_pct,
-                rate_limit_wait_s=task_rl_wait,
-                total_cost_usd=attr.total_cost_usd,
+            return finalize_run_result(
+                task=task,
+                env=env,
+                tracer=tracer,
+                run_dir=run_dir,
+                duration_s=time.time() - run_start,
+                finish_reason=final_attempt.finish_reason,
+                eval_result=final_attempt.eval_result,
+                patch_diff=final_attempt.patch_diff,
+                attribution=attr,
+                cache_stats=final_attempt.cache_stats,
+                start_cost=final_attempt.start_cost,
                 subagent_steps=sub_steps,
-                subagent_prompt_tokens=attr.subagent_usage.prompt_tokens,
-                subagent_completion_tokens=attr.subagent_usage.completion_tokens,
-                subagent_cached_tokens=attr.subagent_usage.cached_tokens,
-                parent_cost_usd=attr.parent_cost_usd,
-                subagent_cost_usd=attr.subagent_cost_usd,
+                rate_limit_wait_s=task_rl_wait,
+                effective_max_cost=effective_max_cost,
                 escalated=escalated,
                 escalation_reason=escalation_reason if escalated else None,
                 escalated_from=escalated_from,
                 escalated_to=escalated_to,
+                attempts_meta=attempts_meta,
+                verbose=self.verbose,
             )
         finally:
-            if isinstance(subagent_tool, SubagentTool):
-                subagent_tool.remaining_cost_getter = None
-            if isinstance(self.model, DeadlineAwareModel):
-                self.model.set_deadline(None)
-            self.model = base_model
-            self.reasoning_effort = base_effort
-            self.max_context_tokens = base_max_context
-            if isinstance(base_model, ReasoningAwareModel):
-                base_model.set_reasoning_effort(base_effort)
-            if isinstance(base_model, DeadlineAwareModel):
-                base_model.set_deadline(None)
-            if self.checkpoint_manager is not None:
-                self.checkpoint_manager.cleanup()
-            if escalation_checkpoint is not None:
-                escalation_checkpoint.cleanup()
-            self._teardown_tool_providers()
-            env.teardown()
+            self._cleanup_task_run(
+                base_model=base_model,
+                base_effort=base_effort,
+                base_max_context=base_max_context,
+                subagent_tool=subagent_tool,
+                escalation_checkpoint=escalation_checkpoint,
+                env=env,
+            )
 
     def _make_router(
         self,

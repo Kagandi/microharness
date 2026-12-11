@@ -24,9 +24,16 @@ from core.config import (
     normalize_escalate_on,
 )
 from core.defaults import load_defaults
+from core.environment import Environment
 from core.escalation import (
+    AttemptMetrics,
     build_escalation_handoff_prompt,
+    build_run_telemetry,
+    check_escalation_guards,
+    evaluate_run,
+    merge_escalated_attempts,
     truncate_handoff_text,
+    write_run_patch,
 )
 from core.evaluator import FileContentEvaluator
 from core.harness import Harness
@@ -34,6 +41,7 @@ from core.model import MockModel
 from core.presets import load_preset
 from core.protocols import StreamCallback
 from core.types import EvalResult, Message, StepTrace, StreamEvent, Task, ToolCall
+from core.usage import RunAttribution, TokenUsage
 from main import _benchmark_metadata, _build_arg_parser, _resolve_cli_context
 
 
@@ -1298,6 +1306,157 @@ class TestTaskBoundaryEscalation(unittest.TestCase):
         self.assertFalse(res_bad.passed)
         self.assertFalse(res_bad.escalated)
         self.assertIsNone(res_bad.escalation_reason)
+
+    def test_finalization_and_guard_helpers_positive_and_negative(self) -> None:
+        """Invariant: evaluate_run, write_run_patch, check_escalation_guards, and build_run_telemetry enforce strict invariants."""
+        logs_dir = self.runs_dir / "helper_logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        env = Environment(workspace_dir=self.workspace, logs_dir=logs_dir)
+        (self.workspace / "target.txt").write_text("EXPECTED", encoding="utf-8")
+
+        self.assertIsNone(evaluate_run(None, env, [], verbose=False))
+        ev_res = evaluate_run(
+            FileContentEvaluator("target.txt", must_contain=["EXPECTED"]),
+            env,
+            [],
+            verbose=False,
+        )
+        assert ev_res is not None
+        self.assertTrue(ev_res.passed)
+        self.assertEqual(ev_res.score, 1.0)
+
+        patch_dir = self.runs_dir / "patch_dir"
+        patch_dir.mkdir(parents=True, exist_ok=True)
+        self.assertIsNone(write_run_patch(None, patch_dir, verbose=False))
+        self.assertIsNone(write_run_patch("", patch_dir, verbose=False))
+        self.assertFalse((patch_dir / "patch.diff").exists())
+
+        written_path = write_run_patch("diff --git a/x b/x\n", patch_dir, verbose=False)
+        self.assertEqual(written_path, str(patch_dir / "patch.diff"))
+        self.assertEqual(
+            (patch_dir / "patch.diff").read_text(encoding="utf-8"), "diff --git a/x b/x\n"
+        )
+
+        logs: list[str] = []
+        # Exhausted budget blocks escalation.
+        r1, rem1 = check_escalation_guards(
+            "eval_failed",
+            attempt1_cost_usd=0.50,
+            max_cost_usd=0.50,
+            deadline=None,
+            now=100.0,
+            log_fn=logs.append,
+        )
+        self.assertIsNone(r1)
+        self.assertEqual(rem1, 0.50)
+        self.assertTrue(any("already reached" in msg for msg in logs))
+
+        # Expired deadline blocks escalation.
+        logs.clear()
+        r2, rem2 = check_escalation_guards(
+            "eval_failed",
+            attempt1_cost_usd=0.10,
+            max_cost_usd=0.50,
+            deadline=100.0,
+            now=100.0,
+            log_fn=logs.append,
+        )
+        self.assertIsNone(r2)
+        self.assertEqual(rem2, 0.40)
+        self.assertTrue(any("task timeout already reached" in msg for msg in logs))
+
+        # Under budget and before deadline passes through with remaining budget.
+        r3, rem3 = check_escalation_guards(
+            "doom_loop",
+            attempt1_cost_usd=0.125,
+            max_cost_usd=0.50,
+            deadline=200.0,
+            now=100.0,
+            log_fn=logs.append,
+        )
+        self.assertEqual(r3, "doom_loop")
+        self.assertEqual(rem3, 0.375)
+
+        # build_run_telemetry strips stale total_cost_usd when attribution reports None on escalated/offset runs.
+        no_cost_attr = RunAttribution(
+            total_usage=TokenUsage(prompt_tokens=10, completion_tokens=5, cached_tokens=2),
+            parent_usage=TokenUsage(prompt_tokens=10, completion_tokens=5, cached_tokens=2),
+            subagent_usage=TokenUsage(),
+            total_cost_usd=None,
+            parent_cost_usd=None,
+            subagent_cost_usd=None,
+        )
+        telemetry = build_run_telemetry(
+            cache_stats={"cache_ttl": "5m", "total_cost_usd": 99.0},
+            attribution=no_cost_attr,
+            total_steps=1,
+            subagent_steps=0,
+            compactions=0,
+            start_cost=1.0,
+            escalated=True,
+            escalation_reason="eval_failed",
+            escalated_from="m1",
+            escalated_to="m2",
+        )
+        self.assertNotIn("total_cost_usd", telemetry)
+        self.assertEqual(telemetry["total_prompt_tokens"], 10)
+        self.assertEqual(telemetry["total_completion_tokens"], 5)
+        self.assertEqual(telemetry["total_cached_tokens"], 2)
+        self.assertTrue(telemetry["escalated"])
+
+        # merge_escalated_attempts rolls up attempts and attributions accurately.
+        a1 = AttemptMetrics(
+            finish_reason="completed",
+            steps=[],
+            duration_s=1.25,
+            eval_result=EvalResult(passed=False, score=0.0, feedback="fail"),
+            patch_diff=None,
+            attribution=RunAttribution(
+                total_usage=TokenUsage(prompt_tokens=10, completion_tokens=2),
+                parent_usage=TokenUsage(prompt_tokens=10, completion_tokens=2),
+                subagent_usage=TokenUsage(),
+                total_cost_usd=0.01,
+                parent_cost_usd=0.01,
+                subagent_cost_usd=None,
+            ),
+            subagent_steps=1,
+            rate_limit_wait_s=0.5,
+            cache_stats={},
+            start_cost=None,
+        )
+        a2 = AttemptMetrics(
+            finish_reason="completed",
+            steps=[],
+            duration_s=2.5,
+            eval_result=EvalResult(passed=True, score=1.0, feedback="pass"),
+            patch_diff=None,
+            attribution=RunAttribution(
+                total_usage=TokenUsage(prompt_tokens=20, completion_tokens=4),
+                parent_usage=TokenUsage(prompt_tokens=20, completion_tokens=4),
+                subagent_usage=TokenUsage(),
+                total_cost_usd=0.03,
+                parent_cost_usd=0.03,
+                subagent_cost_usd=None,
+            ),
+            subagent_steps=2,
+            rate_limit_wait_s=1.0,
+            cache_stats={},
+            start_cost=None,
+        )
+        merged_attr, merged_sub_steps, merged_rl, attempts_meta = merge_escalated_attempts(
+            first=a1,
+            second=a2,
+            escalated_from="m1",
+            escalated_to="m2",
+            base_effort="low",
+            esc_effort="high",
+        )
+        self.assertAlmostEqual(merged_attr.total_cost_usd or 0.0, 0.04, places=8)
+        self.assertEqual(merged_sub_steps, 3)
+        self.assertEqual(merged_rl, 1.5)
+        self.assertEqual(len(attempts_meta), 2)
+        self.assertFalse(attempts_meta[0]["passed"])
+        self.assertTrue(attempts_meta[1]["passed"])
 
 
 if __name__ == "__main__":
