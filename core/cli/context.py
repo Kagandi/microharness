@@ -130,6 +130,7 @@ class CliContext:
     preset: AgentPreset | None = None
     stream: bool | None = None
     finish_verification_gate: bool | None = None
+    finish_gate_require_unfiltered: bool | None = None
     max_cost_usd: float | None = None
     max_completion_tokens: int | None = None
     escalate_model: str | dict[str, Any] | None = None
@@ -217,6 +218,7 @@ class CliContext:
             preset=self.preset,
             stream=self.stream,
             finish_verification_gate=self.finish_verification_gate,
+            finish_gate_require_unfiltered=self.finish_gate_require_unfiltered,
             max_cost_usd=self.max_cost_usd,
             max_completion_tokens=self.max_completion_tokens,
             escalate_model=(

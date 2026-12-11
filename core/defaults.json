@@ -71,6 +71,72 @@
   "finish_gate_verify_tools": [
     "bash"
   ],
+  "finish_gate_require_unfiltered": false,
+  "finish_gate_filter_rules": [
+    {
+      "command": ["pytest", "py.test"],
+      "filter_flags": ["-k", "--lf", "--last-failed", "--ff", "--failed-first", "--sw", "--stepwise"],
+      "glued_short_flags": ["-k"],
+      "filter_arg_patterns": ["::"],
+      "value_flags": ["-c", "-m", "-o", "--rootdir", "--confcutdir", "--junitxml", "--maxfail", "--tb", "-n", "--dist", "--tx", "-W", "--ignore", "--ignore-glob", "--deselect", "--cov", "--cov-report"]
+    },
+    {
+      "command": ["go"],
+      "subcommand": "test",
+      "filter_flags": ["-run", "--run"]
+    },
+    {
+      "command": ["unittest"],
+      "filter_flags": ["-k"],
+      "glued_short_flags": ["-k"],
+      "filter_arg_patterns": ["::"],
+      "value_flags": ["-s", "--start-directory", "-t", "--top-level-directory", "-p", "--pattern"],
+      "positional_filter": {
+        "subcommand_ignore_positionals": ["discover"],
+        "ignore_values": [".", ".."],
+        "ignore_suffixes": [".py", ".pyw"],
+        "ignore_substrings": ["/", "\\"]
+      }
+    },
+    {
+      "command": ["stestr"],
+      "subcommand_filters": ["last"],
+      "subcommand": "run",
+      "global_value_flags": ["-d", "--here", "-c", "--config", "--repo-type", "--repo-url", "--test-path", "--top-dir", "--group-regex", "--user-config"],
+      "filter_flags": ["--failing", "--load-list", "--whitelist-file", "--blacklist-file", "--include-list", "--exclude-list"],
+      "value_flags": ["-c", "--config", "--concurrency", "--repo-type", "--repo-url", "--test-path", "--top-dir", "--group-regex", "--worker-path"],
+      "positional_filter": {}
+    },
+    {
+      "command": ["cargo"],
+      "subcommand": "test",
+      "ignore_leading_prefixes": ["+"],
+      "global_value_flags": ["-C", "--manifest-path", "--target-dir"],
+      "filter_flags": ["--exact"],
+      "value_flags": ["-p", "--package", "--manifest-path", "--target", "--target-dir", "-F", "--features", "-j", "--jobs", "--profile", "--message-format", "--color", "--bin", "--bins", "--example", "--examples", "--test", "--tests", "--bench", "--benches", "--exclude"],
+      "positional_filter": {
+        "include_after_double_dash": true
+      }
+    },
+    {
+      "command": ["jest", "vitest"],
+      "filter_flags": ["-t", "--testNamePattern", "--testPathPattern", "--onlyChanged", "-o", "--lastCommit", "--changedSince", "--changed", "--related"],
+      "glued_short_flags": ["-t"],
+      "value_flags": ["-c", "--config", "--root", "--dir", "--env", "--environment", "--reporter", "--reporters", "--coverageDirectory", "--maxWorkers", "-w", "--mode", "--pool"]
+    },
+    {
+      "command": ["tox", "nox"],
+      "filter_flags": ["-k", "--lf", "--last-failed", "--ff", "--failed-first"],
+      "glued_short_flags": ["-k"],
+      "filter_arg_patterns": ["::"],
+      "value_flags": ["-e", "-c", "-s", "--workdir", "-f", "--env", "--session"]
+    },
+    {
+      "command": ["npm", "pnpm", "yarn", "bun"],
+      "subcommand": "test",
+      "filter_flags": ["-t", "--testNamePattern", "--testPathPattern", "-k", "--grep"]
+    }
+  ],
   "escalate_model": null,
   "escalate_reasoning_effort": null,
   "escalate_on": [
