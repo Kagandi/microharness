@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-11
+
 ### Added
 - **Benchmark progression SVG exporter & cohort merging (`benchmarks/experiments.py`, `main.py`, `docs/benchmarks.md`, `docs/assets/deepswe_progression.svg`):** Added pure-stdlib `format_experiments_svg()`, `merge_experiment_cohort()`, and `resolve_export_data()` alongside `--write-svg`, `--svg-title`, and `--run LABEL=RUN1,RUN2` / `RUN1+RUN2` cohort syntax on `microharness experiments export`, generating self-contained MkDocs-compatible SVG charts for pass rate, steps/task, output/prompt tokens/task, and cache hit rate across versions and models.
 - **Intra-step streaming repetition guard, `max_completion_tokens` cap, & runaway-turn memory sanitization (`core/defaults.json`, `core/config.py`, `core/presets.py`, `core/types.py`, `core/model.py`, `core/loop.py`, `core/session.py`, `core/harness.py`, `main.py`, `docs/`):** Added SSE streaming detection for intra-step no-tool word/character repetition loops (`stream_repetition_min_chars = 8192`, `stream_repetition_window_chars = 4096`, `stream_repetition_max_unique_ratio = 0.5`) and excessive no-tool text (`stream_no_tool_max_chars = 32768`), optional `"max_completion_tokens"` / `--max-completion-tokens` payload cap (`max_tokens`), compact `Memory` truncation on aborted runaway turns (`max_runaway_memory_chars = 1500`) to preserve prefix KV caches, and `RUNAWAY_GENERATION = "runaway_generation"` termination after `max_runaway_aborts = 4` (#101).
