@@ -593,7 +593,12 @@ microharness/
 │   ├── prompts.py      # System prompt templates & prompt assembly
 │   ├── environment.py  # Workspace & bash runner (supports in-place, sandbox & Docker)
 │   ├── sandbox.py      # OS (sandbox-exec / bwrap), Docker & allowlist-proxy sandboxing
-│   ├── plugins.py      # Plugin bundle discovery, isolated runtimes & lifecycle management
+│   ├── plugins/        # Plugin subpackage (manifest, runtime, manager, loader & __init__ facade)
+│   │   ├── __init__.py # Public facade re-exports preserving `from core.plugins import ...`
+│   │   ├── manifest.py # Manifest schema, discovery, state persistence & trust checks
+│   │   ├── runtime.py  # Isolated uv/venv runtime & stdio JSON-RPC tool host
+│   │   ├── manager.py  # Plugin install, list, enable/disable, update & remove operations
+│   │   └── loader.py   # Component/provider loading, auth signers & CLI flag wiring
 │   ├── tools.py        # Pluggable tool protocol, deferred search & built-ins
 │   ├── code_mode.py    # Python Code Mode & authenticated stdio / loopback tool bridge
 │   ├── memory.py       # Context manager & 80% high-water mark compaction
