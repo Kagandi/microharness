@@ -198,7 +198,9 @@ class TestPluginManifestAndDiscovery(unittest.TestCase):
             def load(self):
                 return ep_plugin_dir
 
-        with patch("core.plugins.importlib.metadata.entry_points", return_value=[FakeEP()]):
+        with patch(
+            "core.plugins.manifest.importlib.metadata.entry_points", return_value=[FakeEP()]
+        ):
             off = discover_plugins(
                 workspace=self.workspace,
                 global_dir=self.global_dir,
@@ -531,8 +533,8 @@ class TestIsolatedPluginRuntime(unittest.TestCase):
         self.assertEqual(cwd, pdir.resolve())
 
         with (
-            patch("core.plugins.shutil.which", return_value="/usr/bin/uv"),
-            patch("core.plugins.subprocess.run") as mock_run,
+            patch("core.plugins.runtime.shutil.which", return_value="/usr/bin/uv"),
+            patch("core.plugins.runtime.subprocess.run") as mock_run,
         ):
             venv_path = prepare_plugin_venv(manifest)
         self.assertEqual(venv_path, pdir.resolve() / ".venv")
@@ -2189,6 +2191,29 @@ def create_plugin(ctx):
                 global_dir=self.global_dir,
             )
             self.assertIn("nonexistent-model", err.getvalue())
+
+    def test_plugins_subpackage_facade_and_bundled_dir(self):
+        """Invariant: core.plugins facade preserves all public exports and bundled plugins/ path."""
+        import core.plugins as plugins_pkg
+        from core.plugins import loader, manager, manifest, runtime
+
+        bundled_dir = plugins_pkg.get_bundled_plugins_dir()
+        self.assertTrue(bundled_dir.is_dir())
+        self.assertEqual(bundled_dir.name, "plugins")
+        self.assertTrue((bundled_dir / "mcp" / "plugin.json").is_file())
+        self.assertTrue((bundled_dir / "background_shell" / "plugin.json").is_file())
+
+        for symbol in plugins_pkg.__all__:
+            self.assertTrue(hasattr(plugins_pkg, symbol), f"Missing facade export: {symbol}")
+
+        self.assertIs(plugins_pkg.PluginManifest, manifest.PluginManifest)
+        self.assertIs(plugins_pkg.discover_plugins, manifest.discover_plugins)
+        self.assertIs(plugins_pkg.StdioPluginToolProvider, runtime.StdioPluginToolProvider)
+        self.assertIs(plugins_pkg.build_runtime_command, runtime.build_runtime_command)
+        self.assertIs(plugins_pkg.install_plugin, manager.install_plugin)
+        self.assertIs(plugins_pkg.update_plugins, manager.update_plugins)
+        self.assertIs(plugins_pkg.load_plugin_contribution, loader.load_plugin_contribution)
+        self.assertIs(plugins_pkg.load_model_plugins, loader.load_model_plugins)
 
 
 if __name__ == "__main__":

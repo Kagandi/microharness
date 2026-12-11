@@ -5,6 +5,7 @@ import io
 import json
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -1321,6 +1322,136 @@ class TestSubagentInteractiveAndTUI(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertAlmostEqual(tool.total_cost_usd, 0.002, places=8)
             self.assertAlmostEqual(parent_model.total_cost_usd, 0.012, places=8)
+
+    def test_subagent_finally_cleanup_finalizes_trace_and_clears_controls_on_interrupt_and_error(
+        self,
+    ):
+        """Invariant: ModelCancelledError and unexpected errors finalize child trace, record partial usage, and release controls."""
+        from core.usage import UsageTelemetry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "ws"
+            logs = root / "logs"
+            runs = root / "runs"
+            ws.mkdir()
+            logs.mkdir()
+            runs.mkdir()
+            env = Environment(workspace_dir=ws, logs_dir=logs)
+            registry = ToolRegistry(env=env)
+            registry.register(ReadFileTool(env))
+            subagents = discover_subagents(ws, None)
+
+            class _ParentModel(UsageTelemetry):
+                endpoint = "https://example.invalid/v1"
+                model = "parent"
+
+                def __init__(self):
+                    self._init_cache_telemetry()
+                    self.deadline = time.time() + 60.0
+                    self._cancel_probe = lambda: False
+                    self.reasoning_effort = "medium"
+
+                def get_reasoning_effort(self):
+                    return self.reasoning_effort
+
+                def set_reasoning_effort(self, effort):
+                    self.reasoning_effort = effort
+
+                def generate(self, messages, tools):
+                    return "parent", []
+
+            class _ChildCancelModel(UsageTelemetry):
+                def __init__(self):
+                    self._init_cache_telemetry()
+                    self.deadlines: list[float | None] = []
+                    self.probes: list[object] = []
+                    self.calls = 0
+
+                def set_deadline(self, deadline):
+                    self.deadlines.append(deadline)
+
+                def set_cancel_probe(self, probe):
+                    self.probes.append(probe)
+
+                def generate(self, messages, tools):
+                    self.calls += 1
+                    if self.calls == 1:
+                        self._update_usage(
+                            {"prompt_tokens": 12, "completion_tokens": 3, "cost": 0.001}
+                        )
+                        return "", [
+                            ToolCall(id="r1", name="read_file", arguments={"path": "missing.txt"})
+                        ]
+                    raise ModelCancelledError("user hit esc")
+
+            parent_model = _ParentModel()
+            child_model = _ChildCancelModel()
+            cancel_tool = SubagentTool(
+                env=env,
+                parent_registry=registry,
+                subagents=subagents,
+                model_getter=lambda: parent_model,
+                model_builder=lambda _spec, _eff: (True, "", child_model),
+                run_dir_getter=lambda: runs / "cancel_case",
+            )
+
+            with self.assertRaises(ModelCancelledError):
+                cancel_tool.execute(agent="explore", task="Inspect", model="custom-child")
+
+            self.assertEqual(child_model.deadlines[-1], None)
+            self.assertEqual(child_model.probes[-1], None)
+            self.assertEqual(cancel_tool.total_steps, 1)
+            self.assertEqual(cancel_tool.total_usage.prompt_tokens, 12)
+            self.assertAlmostEqual(cancel_tool.total_cost_usd, 0.001, places=8)
+            traces = list((runs / "cancel_case" / "subagents").glob("*/trace.json"))
+            self.assertEqual(len(traces), 1)
+            trace_data = json.loads(traces[0].read_text(encoding="utf-8"))
+            self.assertEqual(trace_data["finish_reason"], "interrupted")
+            self.assertEqual(trace_data["total_steps"], 1)
+
+            # Negative case: unexpected runtime exception inside _run_child_loop finalizes as 'error' and propagates
+            err_tool = SubagentTool(
+                env=env,
+                parent_registry=registry,
+                subagents=subagents,
+                model_getter=lambda: parent_model,
+                run_dir_getter=lambda: runs / "err_case",
+            )
+            with patch("core.subagents.run_steps", side_effect=RuntimeError("boom")):
+                with self.assertRaises(RuntimeError):
+                    err_tool.execute(agent="worker", task="Fail", effort="high")
+
+            self.assertEqual(parent_model.get_reasoning_effort(), "medium")
+            err_traces = list((runs / "err_case" / "subagents").glob("*/trace.json"))
+            self.assertEqual(len(err_traces), 1)
+            err_trace = json.loads(err_traces[0].read_text(encoding="utf-8"))
+            self.assertEqual(err_trace["finish_reason"], "error")
+
+    def test_subagent_exhausted_cost_budget_returns_cost_limit_without_running_model(self):
+        """Invariant: zero remaining spend budget short-circuits before model_getter or trace creation."""
+        called = False
+
+        def _fail_if_called():
+            nonlocal called
+            called = True
+            return MockModel([])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = Environment(workspace_dir=root / "ws", logs_dir=root / "logs")
+            tool = SubagentTool(
+                env=env,
+                parent_registry=ToolRegistry(env=env),
+                subagents=discover_subagents(root / "ws", None),
+                model_getter=_fail_if_called,
+                remaining_cost_getter=lambda: 0.0,
+            )
+            code, out = tool.execute(agent="explore", task="Inspect")
+            self.assertEqual(code, 1)
+            self.assertFalse(called)
+            self.assertIn("cost_limit in 0 step(s)", out)
+            self.assertIn("Spend budget exhausted", out)
 
 
 if __name__ == "__main__":

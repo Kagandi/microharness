@@ -11,6 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Changed
 - **Modularized `core/tui` subpackage (`core/tui/__init__.py`, `core/tui/markdown.py`, `core/tui/input.py`, `core/tui/state.py`, `core/tui/runner.py`, `tests/test_tui.py`, `tests/test_multimodal.py`, `docs/`):** Split `core/tui.py` into focused submodules separating pure markdown-to-TUI rendering (`markdown.py`), terminal escape/mouse/paste decoding (`input.py`), headless state management (`state.py`), and curses rendering/event-loop control (`runner.py`) with a key-dispatch table and flat modal/event-loop helpers, preserving `core.tui` facade re-exports (#119).
+- **Split `core/plugins.py` into `core/plugins/` subpackage (`core/plugins/__init__.py`, `core/plugins/manifest.py`, `core/plugins/runtime.py`, `core/plugins/manager.py`, `core/plugins/loader.py`, `README.md`, `SPEC.md`, `docs/plugins.md`, `tests/test_plugins.py`):** Separated plugin manifest/discovery/trust validation (`manifest.py`), isolated `uv`/venv runtime & stdio JSON-RPC host (`runtime.py`), CLI/interactive package management (`manager.py`), and component/provider/CLI option wiring (`loader.py`), while preserving all `from core.plugins import ...` exports via `core/plugins/__init__.py` (#121).
 
 ## [0.6.1] - 2026-12-11
 

@@ -45,7 +45,14 @@ from core.protocols import (
     ModelCancelledError,
     ReasoningAwareModel,
 )
-from core.session import INTERRUPTED, MAX_STEPS_EXCEEDED, _final_response_text, run_steps
+from core.session import (
+    ERROR,
+    INTERRUPTED,
+    MAX_STEPS_EXCEEDED,
+    StepOutcome,
+    _final_response_text,
+    run_steps,
+)
 from core.skills import _description_from_frontmatter, _first_heading, _split_frontmatter
 from core.tools import (
     BashTool,
@@ -596,6 +603,38 @@ def resolve_subagent_command(
     )
 
 
+@dataclass
+class _ChildExecutionContext:
+    """Prepared isolation, model, memory, and telemetry context for one subagent run."""
+
+    spec: Subagent
+    effective_max_steps: int | None
+    has_explicit_effort: bool
+    resolved_effort: str | None
+    parent_model: Model
+    child_model: Model
+    is_write_capable: bool
+    child_memory: Memory
+    child_tracer: Tracer
+    child_loop: AgentLoop
+    parent_deadline: float | None
+    child_budget_usd: float | None
+    committed_before_child: float
+    child_start_cost: float | None
+
+    def compute_cost(self) -> float | None:
+        stats = (
+            self.child_model.get_cache_stats()
+            if isinstance(self.child_model, CacheAwareModel)
+            else None
+        )
+        return summarize_run_cost(
+            (step.usage for step in self.child_tracer.steps),
+            stats,
+            start_cost_usd=self.child_start_cost,
+        )
+
+
 class SubagentTool:
     """Tool that runs an isolated child AgentLoop with its own Memory and scoped tools."""
 
@@ -968,57 +1007,28 @@ class SubagentTool:
                 return detected
         return DEFAULT_MAX_CONTEXT_TOKENS
 
-    def _run_single(
+    def _resolve_child_max_steps(
+        self, spec: Subagent, max_steps: int | None
+    ) -> tuple[bool, int | None, str]:
+        if max_steps is None:
+            resolved = spec.max_steps if spec.max_steps is not None else self.default_max_steps
+            return True, resolved, ""
+        if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps <= 0:
+            return False, None, "Error: `max_steps` must be a positive integer."
+        return True, max_steps, ""
+
+    def _resolve_child_model(
         self,
-        task: str = "",
-        agent: str = "worker",
-        model: str | None = None,
-        effort: str | None = None,
-        max_steps: int | None = None,
-    ) -> tuple[int, str]:
-        if not isinstance(task, str) or not task.strip():
-            return 1, "Error: `task` must be a non-empty string."
-        if not isinstance(agent, str):
-            return 1, "Error: `agent` must be a string."
-
-        spec, agent_err = self._resolve_agent(agent)
-        if spec is None:
-            return 1, agent_err
-
-        if max_steps is not None:
-            if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps <= 0:
-                return 1, "Error: `max_steps` must be a positive integer."
-            effective_max_steps = max_steps
-        elif spec.max_steps is not None:
-            effective_max_steps = spec.max_steps
-        else:
-            effective_max_steps = self.default_max_steps
-
-        ok_eff, has_explicit_effort, resolved_effort, eff_err = self._resolve_effort(effort, spec)
-        if not ok_eff:
-            return 1, eff_err
-
-        ok_mod, target_model_spec, mod_err = self._resolve_model_spec(model, spec)
-        if not ok_mod:
-            return 1, mod_err
-
-        with self._usage_lock:
-            child_budget_usd = (
-                self.remaining_cost_getter() if self.remaining_cost_getter is not None else None
-            )
-            committed_before_child = self.total_cost_usd
-        if child_budget_usd is not None and child_budget_usd <= 0:
-            return (
-                1,
-                f"[Subagent: {spec.name}] (cost_limit in 0 step(s))\n"
-                "Spend budget exhausted before subagent execution.",
-            )
-
-        parent_model = self.model_getter()
+        parent_model: Model,
+        target_model_spec: str | None,
+        *,
+        has_explicit_effort: bool,
+        resolved_effort: str | None,
+    ) -> tuple[Model | None, str]:
         if target_model_spec is not None:
             if self.model_builder is None:
                 return (
-                    1,
+                    None,
                     f"Error: Cannot resolve subagent model '{target_model_spec}': no model builder configured.",
                 )
             builder_effort = (
@@ -1026,45 +1036,30 @@ class SubagentTool:
             )
             ok_build, build_err, child_model = self.model_builder(target_model_spec, builder_effort)
             if not ok_build:
-                return 1, f"Error resolving subagent model '{target_model_spec}': {build_err}"
-        elif isinstance(parent_model, EndpointAwareModel):
-            child_model = copy.copy(parent_model)
-            if hasattr(child_model, "total_prompt_tokens"):
-                setattr(child_model, "total_prompt_tokens", 0)
-            if hasattr(child_model, "total_completion_tokens"):
-                setattr(child_model, "total_completion_tokens", 0)
-            if hasattr(child_model, "total_cached_tokens"):
-                setattr(child_model, "total_cached_tokens", 0)
-            if hasattr(child_model, "total_cost_usd"):
-                setattr(child_model, "total_cost_usd", 0.0)
-            if hasattr(child_model, "has_reported_cost"):
-                setattr(child_model, "has_reported_cost", False)
-            if hasattr(child_model, "last_usage"):
-                setattr(child_model, "last_usage", {})
-            if has_explicit_effort and isinstance(child_model, ReasoningAwareModel):
-                child_model.set_reasoning_effort(resolved_effort)
-        else:
-            child_model = parent_model
+                return None, f"Error resolving subagent model '{target_model_spec}': {build_err}"
+            return child_model, ""
 
-        is_write_capable = self._is_write_capable(spec)
-        child_env: Environment = ReadOnlyEnvironment(self.env) if spec.read_only else self.env
-        child_registry = self._build_child_registry(spec, child_env)
-        child_system_prompt = build_system_prompt(
-            spec.system_prompt,
-            tool_docs=child_registry.to_system_prompt_snippet() if self.include_tool_docs else "",
-            workspace=child_env.workspace_dir,
-            sandboxed=self.sandboxed,
-            agents_instructions=self.agents_instructions,
-            skills_index=self.skills_index,
-        )
-        max_ctx = self._resolve_child_max_context_tokens(target_model_spec, child_model)
-        child_memory = Memory(
-            system_prompt=child_system_prompt,
-            user_prompt=task.strip(),
-            max_context_tokens=max_ctx,
-            trigger_ratio=self.trigger_ratio,
-        )
+        if not isinstance(parent_model, EndpointAwareModel):
+            return parent_model, ""
 
+        child_model = copy.copy(parent_model)
+        for attr, zero in (
+            ("total_prompt_tokens", 0),
+            ("total_completion_tokens", 0),
+            ("total_cached_tokens", 0),
+            ("total_cost_usd", 0.0),
+            ("has_reported_cost", False),
+            ("last_usage", {}),
+        ):
+            if hasattr(child_model, attr):
+                setattr(child_model, attr, copy.copy(zero) if isinstance(zero, dict) else zero)
+        if has_explicit_effort and isinstance(child_model, ReasoningAwareModel):
+            child_model.set_reasoning_effort(resolved_effort)
+        return child_model, ""
+
+    def _build_child_tracer(
+        self, spec: Subagent, task_text: str, effective_max_steps: int | None
+    ) -> Tracer:
         base_run_dir = (
             self.run_dir_getter() if self.run_dir_getter is not None else None
         ) or self.env.logs_dir.parent
@@ -1072,7 +1067,7 @@ class SubagentTool:
         child_tracer = Tracer(
             task=Task(
                 id=f"subagent_{spec.name}",
-                instruction=task.strip(),
+                instruction=task_text,
                 max_steps=effective_max_steps or 0,
             ),
             output_dir=child_run_dir,
@@ -1088,121 +1083,264 @@ class SubagentTool:
                 on_step_cb(spec.name, step)
 
             child_tracer.record_step = _record_and_notify  # type: ignore[method-assign]
+        return child_tracer
 
+    @staticmethod
+    def _propagate_model_controls(
+        parent_model: Model, child_model: Model, parent_deadline: float | None
+    ) -> None:
+        if child_model is parent_model:
+            return
+        if isinstance(child_model, DeadlineAwareModel) and parent_deadline is not None:
+            child_model.set_deadline(parent_deadline)
+        parent_probe = getattr(parent_model, "_cancel_probe", None)
+        if isinstance(child_model, CancellableModel) and callable(parent_probe):
+            child_model.set_cancel_probe(parent_probe)
+
+    def _prepare_child_context(
+        self,
+        *,
+        task: str,
+        agent: str,
+        model: str | None,
+        effort: str | None,
+        max_steps: int | None,
+    ) -> tuple[_ChildExecutionContext | None, tuple[int, str] | None]:
+        """Validates inputs and prepares the isolated child model, registry, memory, and tracer."""
+        if not isinstance(task, str) or not task.strip():
+            return None, (1, "Error: `task` must be a non-empty string.")
+        if not isinstance(agent, str):
+            return None, (1, "Error: `agent` must be a string.")
+
+        spec, agent_err = self._resolve_agent(agent)
+        if spec is None:
+            return None, (1, agent_err)
+
+        ok_steps, effective_max_steps, steps_err = self._resolve_child_max_steps(spec, max_steps)
+        if not ok_steps:
+            return None, (1, steps_err)
+
+        ok_eff, has_explicit_effort, resolved_effort, eff_err = self._resolve_effort(effort, spec)
+        if not ok_eff:
+            return None, (1, eff_err)
+
+        ok_mod, target_model_spec, mod_err = self._resolve_model_spec(model, spec)
+        if not ok_mod:
+            return None, (1, mod_err)
+
+        with self._usage_lock:
+            child_budget_usd = (
+                self.remaining_cost_getter() if self.remaining_cost_getter is not None else None
+            )
+            committed_before_child = self.total_cost_usd
+        if child_budget_usd is not None and child_budget_usd <= 0:
+            return None, (
+                1,
+                f"[Subagent: {spec.name}] (cost_limit in 0 step(s))\n"
+                "Spend budget exhausted before subagent execution.",
+            )
+
+        parent_model = self.model_getter()
+        child_model, model_err = self._resolve_child_model(
+            parent_model,
+            target_model_spec,
+            has_explicit_effort=has_explicit_effort,
+            resolved_effort=resolved_effort,
+        )
+        if child_model is None:
+            return None, (1, model_err)
+
+        child_env: Environment = ReadOnlyEnvironment(self.env) if spec.read_only else self.env
+        child_registry = self._build_child_registry(spec, child_env)
+        child_system_prompt = build_system_prompt(
+            spec.system_prompt,
+            tool_docs=child_registry.to_system_prompt_snippet() if self.include_tool_docs else "",
+            workspace=child_env.workspace_dir,
+            sandboxed=self.sandboxed,
+            agents_instructions=self.agents_instructions,
+            skills_index=self.skills_index,
+        )
+        task_text = task.strip()
+        child_memory = Memory(
+            system_prompt=child_system_prompt,
+            user_prompt=task_text,
+            max_context_tokens=self._resolve_child_max_context_tokens(
+                target_model_spec, child_model
+            ),
+            trigger_ratio=self.trigger_ratio,
+        )
+        child_tracer = self._build_child_tracer(spec, task_text, effective_max_steps)
         parent_deadline = getattr(parent_model, "deadline", None)
-        if child_model is not parent_model:
-            if isinstance(child_model, DeadlineAwareModel) and parent_deadline is not None:
-                child_model.set_deadline(parent_deadline)
-            parent_probe = getattr(parent_model, "_cancel_probe", None)
-            if isinstance(child_model, CancellableModel) and callable(parent_probe):
-                child_model.set_cancel_probe(parent_probe)
+        self._propagate_model_controls(parent_model, child_model, parent_deadline)
 
-        child_loop = AgentLoop(model=child_model, memory=child_memory, tools=child_registry)
         child_start_cost = (
             extract_reported_cost(child_model.get_cache_stats())
             if child_model is parent_model and isinstance(child_model, CacheAwareModel)
             else None
         )
+        ctx = _ChildExecutionContext(
+            spec=spec,
+            effective_max_steps=effective_max_steps,
+            has_explicit_effort=has_explicit_effort,
+            resolved_effort=resolved_effort,
+            parent_model=parent_model,
+            child_model=child_model,
+            is_write_capable=self._is_write_capable(spec),
+            child_memory=child_memory,
+            child_tracer=child_tracer,
+            child_loop=AgentLoop(model=child_model, memory=child_memory, tools=child_registry),
+            parent_deadline=parent_deadline,
+            child_budget_usd=child_budget_usd,
+            committed_before_child=committed_before_child,
+            child_start_cost=child_start_cost,
+        )
+        return ctx, None
 
-        def _compute_child_cost() -> float | None:
-            stats = (
-                child_model.get_cache_stats() if isinstance(child_model, CacheAwareModel) else None
-            )
-            return summarize_run_cost(
-                (step.usage for step in child_tracer.steps),
-                stats,
-                start_cost_usd=child_start_cost,
-            )
+    @staticmethod
+    def _should_request_wrapup(ctx: _ChildExecutionContext, outcome: StepOutcome) -> bool:
+        if outcome.reason != MAX_STEPS_EXCEEDED or not ctx.child_tracer.steps:
+            return False
+        if ctx.parent_deadline is not None and time.time() >= ctx.parent_deadline:
+            return False
+        last_content = ctx.child_tracer.steps[-1].model_response.get("content")
+        return not (isinstance(last_content, str) and last_content.strip())
+
+    def _run_child_loop(self, ctx: _ChildExecutionContext) -> tuple[StepOutcome, str]:
+        """Executes the child step loop under write/model isolation locks with cleanup."""
 
         def _child_budget_spent() -> float | None:
-            own_cost = _compute_child_cost()
+            own_cost = ctx.compute_cost()
             with self._usage_lock:
-                sibling_delta = max(0.0, self.total_cost_usd - committed_before_child)
+                sibling_delta = max(0.0, self.total_cost_usd - ctx.committed_before_child)
             if own_cost is None and sibling_delta <= 0.0:
                 return None
             return (own_cost or 0.0) + sibling_delta
 
         with contextlib.ExitStack() as stack:
-            if is_write_capable:
+            if ctx.is_write_capable:
                 stack.enter_context(self._write_lock)
             if (
-                child_model is parent_model
-                and has_explicit_effort
-                and isinstance(parent_model, ReasoningAwareModel)
+                ctx.child_model is ctx.parent_model
+                and ctx.has_explicit_effort
+                and isinstance(ctx.parent_model, ReasoningAwareModel)
             ):
                 stack.enter_context(self._model_lock)
-                prev_effort = parent_model.get_reasoning_effort()
-                parent_model.set_reasoning_effort(resolved_effort)
-                stack.callback(parent_model.set_reasoning_effort, prev_effort)
+                prev_effort = ctx.parent_model.get_reasoning_effort()
+                ctx.parent_model.set_reasoning_effort(ctx.resolved_effort)
+                stack.callback(ctx.parent_model.set_reasoning_effort, prev_effort)
 
             try:
                 outcome = run_steps(
-                    child_model,
-                    child_loop,
-                    child_tracer,
+                    ctx.child_model,
+                    ctx.child_loop,
+                    ctx.child_tracer,
                     start_step=1,
-                    max_steps=effective_max_steps,
-                    deadline=parent_deadline,
+                    max_steps=ctx.effective_max_steps,
+                    deadline=ctx.parent_deadline,
                     max_retries=self.max_retries,
                     retry_delay=self.retry_delay,
                     require_finish_tool=False,
                     propagate_interrupts=True,
-                    max_cost_usd=child_budget_usd,
-                    cost_getter=_child_budget_spent if child_budget_usd is not None else None,
+                    max_cost_usd=ctx.child_budget_usd,
+                    cost_getter=_child_budget_spent if ctx.child_budget_usd is not None else None,
                 )
-                wrapup_text = ""
-                if (
-                    outcome.reason == MAX_STEPS_EXCEEDED
-                    and child_tracer.steps
-                    and not (
-                        isinstance(child_tracer.steps[-1].model_response.get("content"), str)
-                        and child_tracer.steps[-1].model_response.get("content", "").strip()
-                    )
-                    and (parent_deadline is None or time.time() < parent_deadline)
-                ):
-                    wrapup_text = self._request_wrapup_summary(child_model, child_memory)
+                wrapup_text = (
+                    self._request_wrapup_summary(ctx.child_model, ctx.child_memory)
+                    if self._should_request_wrapup(ctx, outcome)
+                    else ""
+                )
+                return outcome, wrapup_text
             finally:
-                if child_model is not parent_model:
-                    if isinstance(child_model, DeadlineAwareModel):
-                        child_model.set_deadline(None)
-                    if isinstance(child_model, CancellableModel):
-                        child_model.set_cancel_probe(None)
+                if ctx.child_model is not ctx.parent_model:
+                    if isinstance(ctx.child_model, DeadlineAwareModel):
+                        ctx.child_model.set_deadline(None)
+                    if isinstance(ctx.child_model, CancellableModel):
+                        ctx.child_model.set_cancel_probe(None)
+                if self.on_file_modified is not None:
+                    for path in sorted(ctx.child_memory.modified_files):
+                        self.on_file_modified(path)
 
-            if self.on_file_modified is not None:
-                for path in sorted(child_memory.modified_files):
-                    self.on_file_modified(path)
-
+    def _finalize_child_outcome(
+        self,
+        ctx: _ChildExecutionContext,
+        *,
+        outcome: StepOutcome | None,
+        failure_reason: str | None,
+    ) -> None:
+        """Records child token/cost usage onto the parent and persists the child trace."""
         child_c_stats = (
-            child_model.get_cache_stats() if isinstance(child_model, CacheAwareModel) else None
+            ctx.child_model.get_cache_stats()
+            if isinstance(ctx.child_model, CacheAwareModel)
+            else None
         )
         child_usage = summarize_run_usage(
-            (step.usage for step in child_tracer.steps), child_c_stats
+            (step.usage for step in ctx.child_tracer.steps), child_c_stats
         )
-        child_cost_usd = _compute_child_cost()
+        child_cost_usd = ctx.compute_cost()
         self._record_usage(
             child_usage,
-            parent_model,
-            child_model,
+            ctx.parent_model,
+            ctx.child_model,
             child_cost_usd=child_cost_usd,
-            child_steps=len(child_tracer.steps),
+            child_steps=len(ctx.child_tracer.steps),
         )
         telemetry = child_usage.as_dict()
         if child_cost_usd is not None:
             telemetry["total_cost_usd"] = round(child_cost_usd, 10)
-        child_tracer.finalize(finish_reason=outcome.reason, telemetry=telemetry)
+        finish_reason = outcome.reason if outcome is not None else (failure_reason or ERROR)
+        ctx.child_tracer.finalize(finish_reason=finish_reason, telemetry=telemetry)
+
+    @staticmethod
+    def _format_child_result(
+        ctx: _ChildExecutionContext, outcome: StepOutcome, wrapup_text: str
+    ) -> tuple[int, str]:
+        final_text = wrapup_text
+        if not final_text and ctx.child_tracer.steps:
+            final_text = _final_response_text(ctx.child_tracer.steps[-1]).strip()
+        if not final_text:
+            final_text = f"(Subagent exited with status '{outcome.reason}' without final text.)"
+
+        header = f"[Subagent: {ctx.spec.name}] ({outcome.reason} in {len(ctx.child_tracer.steps)} step(s))"
+        exit_code = 0 if outcome.finished else 1
+        return exit_code, f"{header}\n{final_text}"
+
+    def _run_single(
+        self,
+        task: str = "",
+        agent: str = "worker",
+        model: str | None = None,
+        effort: str | None = None,
+        max_steps: int | None = None,
+    ) -> tuple[int, str]:
+        ctx, error_result = self._prepare_child_context(
+            task=task,
+            agent=agent,
+            model=model,
+            effort=effort,
+            max_steps=max_steps,
+        )
+        if ctx is None:
+            assert error_result is not None
+            return error_result
+
+        outcome: StepOutcome | None = None
+        wrapup_text = ""
+        failure_reason: str | None = None
+        try:
+            outcome, wrapup_text = self._run_child_loop(ctx)
+        except (KeyboardInterrupt, ModelCancelledError):
+            failure_reason = INTERRUPTED
+            raise
+        except Exception:
+            failure_reason = ERROR
+            raise
+        finally:
+            self._finalize_child_outcome(ctx, outcome=outcome, failure_reason=failure_reason)
 
         if outcome.reason == INTERRUPTED:
             raise ModelCancelledError("Subagent interrupted.")
 
-        final_text = wrapup_text
-        if not final_text and child_tracer.steps:
-            final_text = _final_response_text(child_tracer.steps[-1]).strip()
-        if not final_text:
-            final_text = f"(Subagent exited with status '{outcome.reason}' without final text.)"
-
-        header = f"[Subagent: {spec.name}] ({outcome.reason} in {len(child_tracer.steps)} step(s))"
-        exit_code = 0 if outcome.finished else 1
-        return exit_code, f"{header}\n{final_text}"
+        return self._format_child_result(ctx, outcome, wrapup_text)
 
     @staticmethod
     def _request_wrapup_summary(child_model: Model, child_memory: Memory) -> str:

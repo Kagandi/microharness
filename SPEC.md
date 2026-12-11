@@ -67,6 +67,12 @@ microharness/
 │   │   └── runner.py           # CursesTUI drawing, key dispatch & event loop
 │   ├── tui_session.py          # TUI turn driver: step rendering & cooperative cancellation
 │   ├── code_mode.py            # Python Code Mode tool & authenticated loopback tool bridge
+│   ├── plugins/                # Plugin subpackage (manifest, runtime, manager, loader & facade)
+│   │   ├── __init__.py         # Public facade re-exporting all core.plugins symbols
+│   │   ├── manifest.py         # Manifest schema, discovery, state persistence & trust checks
+│   │   ├── runtime.py          # Isolated uv/venv runtime & stdio JSON-RPC tool host
+│   │   ├── manager.py          # Plugin install, list, enable/disable, update & remove
+│   │   └── loader.py           # Component/provider loading, auth signers & CLI flag wiring
 │   └── harness.py              # Harness orchestrator (batch, CLI chat & TUI)
 ├── plugins/                    # Bundled first-party ToolProvider plugins (optional/swappable)
 │   └── mcp.py                  # Zero-dependency stdlib MCP client (stdio, Streamable HTTP & SSE)

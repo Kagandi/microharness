@@ -1436,6 +1436,297 @@ class TestMiniSWEBenchmarks(unittest.TestCase):
             _run_mini_swe(ctx_no_spec)
         self.assertIn("Model isolation requires model_spec", stderr_no_spec.getvalue())
 
+    def test_expand_trials_and_trial_spec_immutability(self):
+        """Invariant: _expand_trials emits frozen TrialSpec items in deterministic slot/attempt order."""
+        from dataclasses import FrozenInstanceError
+
+        from benchmarks.runner import TrialSpec, _expand_trials
+
+        task1, eval1 = create_rate_limiter_task()
+        task2, eval2 = create_circular_serializer_task()
+
+        self.assertEqual(_expand_trials([], repeat=2), [])
+
+        trials = _expand_trials([(task1, eval1), (task2, eval2)], repeat=3)
+        self.assertEqual(len(trials), 6)
+        self.assertTrue(all(isinstance(item, TrialSpec) for item in trials))
+        self.assertEqual(
+            [(t.slot, t.task.id, t.attempt) for t in trials],
+            [
+                (0, task1.id, 1),
+                (1, task1.id, 2),
+                (2, task1.id, 3),
+                (3, task2.id, 1),
+                (4, task2.id, 2),
+                (5, task2.id, 3),
+            ],
+        )
+        with self.assertRaises(FrozenInstanceError):
+            trials[0].slot = 99  # type: ignore[misc]
+
+        for bad_repeat in (0, -1, True, False):
+            with self.subTest(bad_repeat=bad_repeat):
+                with self.assertRaises(ValueError):
+                    _expand_trials([(task1, eval1)], repeat=bad_repeat)  # type: ignore[arg-type]
+
+    def test_is_retriable_error_trial_filtering(self):
+        """Invariant: _is_retriable_error_trial retries error/rate_limited/zero-step fails and retains passed or completed fails."""
+        from benchmarks.runner import _is_retriable_error_trial
+
+        # Retained cases (False)
+        self.assertFalse(
+            _is_retriable_error_trial(
+                {"task_id": "t1", "passed": True, "total_steps": 0, "finish_reason": "error"}
+            )
+        )
+        self.assertFalse(
+            _is_retriable_error_trial(
+                {
+                    "task_id": "t2",
+                    "passed": False,
+                    "total_steps": 8,
+                    "finish_reason": "max_steps_exceeded",
+                }
+            )
+        )
+        self.assertFalse(
+            _is_retriable_error_trial(
+                {"task_id": "t3", "passed": False, "total_steps": 5, "finish_reason": "doom_loop"}
+            )
+        )
+
+        # Retriable cases (True)
+        for reason in ("error", "environment_error", "rate_limited"):
+            with self.subTest(reason=reason):
+                self.assertTrue(
+                    _is_retriable_error_trial(
+                        {
+                            "task_id": "t_err",
+                            "passed": False,
+                            "total_steps": 4,
+                            "finish_reason": reason,
+                        }
+                    )
+                )
+        self.assertTrue(
+            _is_retriable_error_trial(
+                {
+                    "task_id": "t_zero",
+                    "passed": False,
+                    "total_steps": 0,
+                    "finish_reason": "completed",
+                }
+            )
+        )
+
+    def test_task_report_from_dict_hydration_and_validation(self):
+        """Invariant: _task_report_from_dict hydrates defaults, escalation/subagent telemetry, and rejects blank task_id."""
+        from benchmarks.runner import _task_report_from_dict
+
+        minimal_pass = _task_report_from_dict({"task_id": "  task_a  ", "passed": True})
+        self.assertEqual(minimal_pass.task_id, "task_a")
+        self.assertTrue(minimal_pass.passed)
+        self.assertEqual(minimal_pass.score, 1.0)
+        self.assertEqual(minimal_pass.attempt, 1)
+        self.assertIsNone(minimal_pass.total_cost_usd)
+
+        rich = _task_report_from_dict(
+            {
+                "task_id": "task_b",
+                "passed": False,
+                "score": 0.25,
+                "total_steps": 12,
+                "duration_s": 9.5,
+                "finish_reason": "max_steps_exceeded",
+                "trace_path": "trace.json",
+                "workspace_path": "/ws",
+                "total_cost_usd": 0.1234,
+                "attempt": 2,
+                "subagent_steps": 4,
+                "parent_cost_usd": 0.1,
+                "subagent_cost_usd": "bad_value",
+                "escalated": True,
+                "escalation_reason": "doom_loop",
+                "escalated_from": "model-a",
+                "escalated_to": "model-b",
+            }
+        )
+        self.assertEqual(rich.score, 0.25)
+        self.assertEqual(rich.attempt, 2)
+        self.assertEqual(rich.total_cost_usd, 0.1234)
+        self.assertEqual(rich.subagent_steps, 4)
+        self.assertEqual(rich.parent_cost_usd, 0.1)
+        self.assertIsNone(rich.subagent_cost_usd)
+        self.assertTrue(rich.escalated)
+        self.assertEqual(rich.escalation_reason, "doom_loop")
+        self.assertEqual(rich.escalated_from, "model-a")
+        self.assertEqual(rich.escalated_to, "model-b")
+
+        for bad_row in ({}, {"task_id": ""}, {"task_id": "   "}):
+            with self.subTest(bad_row=bad_row):
+                with self.assertRaises(ValueError):
+                    _task_report_from_dict(bad_row)
+
+    def test_load_retained_trials_handles_corrupt_reports_and_attempt_warnings(self):
+        """Invariant: _load_retained_trials warns and falls back cleanly on corrupt files and warns when previous attempts exceed repeat."""
+        import contextlib
+        import io
+
+        from benchmarks.runner import _load_retained_trials
+
+        missing = Path(self.tmp_dir) / "missing_report.json"
+        base_cfg = {"model": "override-model"}
+        retained, merged_cfg = _load_retained_trials(missing, "Mini-SWE", 1, base_cfg, verbose=True)
+        self.assertEqual(retained, {})
+        self.assertEqual(merged_cfg, {"model": "override-model"})
+
+        # 1. Corrupt JSON file
+        corrupt_file = Path(self.tmp_dir) / "corrupt_report.json"
+        corrupt_file.write_text("{not valid json", encoding="utf-8")
+        out_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf):
+            retained, merged_cfg = _load_retained_trials(
+                corrupt_file, "Mini-SWE", 1, base_cfg, verbose=True
+            )
+        self.assertEqual(retained, {})
+        self.assertEqual(merged_cfg, {"model": "override-model"})
+        self.assertIn("Could not load previous report for resume", out_buf.getvalue())
+
+        # 2. Invalid tasks field (non-list) must not leak prev_cfg
+        bad_tasks_file = Path(self.tmp_dir) / "bad_tasks_report.json"
+        bad_tasks_file.write_text(
+            json.dumps({"config": {"provider": "leak"}, "tasks": "not-a-list"}),
+            encoding="utf-8",
+        )
+        out_buf2 = io.StringIO()
+        with contextlib.redirect_stdout(out_buf2):
+            retained, merged_cfg = _load_retained_trials(
+                bad_tasks_file, "Mini-SWE", 1, base_cfg, verbose=True
+            )
+        self.assertEqual(retained, {})
+        self.assertEqual(merged_cfg, {"model": "override-model"})
+        self.assertIn("Could not load previous report for resume", out_buf2.getvalue())
+
+        # 3. Valid file with config merge and attempt > repeat warning
+        valid_file = Path(self.tmp_dir) / "valid_report.json"
+        valid_file.write_text(
+            json.dumps(
+                {
+                    "config": {"provider": "prev-provider", "model": "prev-model"},
+                    "tasks": [
+                        {
+                            "task_id": "t1",
+                            "attempt": 3,
+                            "passed": True,
+                            "score": 1.0,
+                            "total_steps": 2,
+                            "finish_reason": "completed",
+                        },
+                        {
+                            "task_id": "t2",
+                            "attempt": 1,
+                            "passed": False,
+                            "score": 0.0,
+                            "total_steps": 1,
+                            "finish_reason": "rate_limited",
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        out_buf3 = io.StringIO()
+        with contextlib.redirect_stdout(out_buf3):
+            retained, merged_cfg = _load_retained_trials(
+                valid_file, "Mini-SWE", 1, base_cfg, verbose=True
+            )
+        self.assertEqual(list(retained.keys()), [("t1", 3)])
+        self.assertEqual(merged_cfg, {"provider": "prev-provider", "model": "override-model"})
+        self.assertIn("1 trial(s) already completed", out_buf3.getvalue())
+        self.assertIn("pass --repeat 3 to resume all attempts", out_buf3.getvalue())
+
+    def test_execute_pending_trials_sequential_parallel_and_empty(self):
+        """Invariant: _execute_pending_trials handles empty, sequential, and parallel trials while preserving initial_results."""
+        import contextlib
+        import io
+
+        from benchmarks.runner import TaskReport, _execute_pending_trials, _expand_trials
+
+        task1, eval1 = create_rate_limiter_task()
+        task2, eval2 = create_circular_serializer_task()
+        trials = _expand_trials([(task1, eval1), (task2, eval2)], repeat=1)
+
+        retained_seed = {
+            0: TaskReport(
+                task_id=task1.id,
+                passed=True,
+                score=1.0,
+                total_steps=2,
+                duration_s=1.0,
+                finish_reason="completed",
+                trace_path="",
+                workspace_path="",
+            )
+        }
+
+        # Empty pending returns retained seed without invoking factory.
+        unused_factory = MagicMock()
+        empty_res = _execute_pending_trials(
+            [], unused_factory, initial_results=retained_seed, verbose=False
+        )
+        unused_factory.assert_not_called()
+        self.assertEqual(empty_res, retained_seed)
+
+        # Sequential with rate_limited halt emits halt notice and invokes on_progress with retained + new row.
+        progress_snapshots: list[list[str]] = []
+        seq_harness = MagicMock()
+        seq_harness.run.return_value = RunResult(
+            task_id=task2.id,
+            passed=False,
+            score=0.0,
+            total_steps=1,
+            duration_s=1.0,
+            finish_reason="rate_limited",
+            trace_path="",
+            workspace_path="",
+        )
+        halt_buf = io.StringIO()
+        with contextlib.redirect_stdout(halt_buf):
+            seq_res = _execute_pending_trials(
+                [trials[1]],
+                lambda _ev: seq_harness,
+                jobs=1,
+                total_trials=2,
+                verbose=True,
+                initial_results=retained_seed,
+                on_progress=lambda reps: progress_snapshots.append([r.task_id for r in reps]),
+            )
+        self.assertEqual(sorted(seq_res.keys()), [0, 1])
+        self.assertEqual(progress_snapshots, [[task1.id, task2.id]])
+        self.assertIn("Benchmark halted due to rate limits", halt_buf.getvalue())
+
+        # Parallel execution across multiple pending trials.
+        par_res = _execute_pending_trials(
+            trials,
+            lambda _ev: MagicMock(
+                run=MagicMock(
+                    side_effect=lambda t: RunResult(
+                        task_id=t.id,
+                        passed=True,
+                        score=1.0,
+                        total_steps=1,
+                        duration_s=0.1,
+                        finish_reason="completed",
+                        trace_path="",
+                        workspace_path="",
+                    )
+                )
+            ),
+            jobs=2,
+            verbose=False,
+        )
+        self.assertEqual([par_res[i].task_id for i in sorted(par_res)], [task1.id, task2.id])
+
 
 if __name__ == "__main__":
     unittest.main()
