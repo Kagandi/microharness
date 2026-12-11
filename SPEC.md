@@ -59,7 +59,12 @@ microharness/
 │   ├── loop.py                 # Native tool-calling loop (~40 lines)
 │   ├── evaluator.py            # Automated graders (CommandTestEvaluator, FileContentEvaluator)
 │   ├── tracer.py               # Telemetry collector & trace exporter
-│   ├── tui.py                  # Full-screen curses TUI
+│   ├── tui/                    # Full-screen curses TUI subpackage
+│   │   ├── __init__.py         # Facade re-exports for core.tui
+│   │   ├── markdown.py         # Markdown-to-TUILine parsing & CJK-aware table layout
+│   │   ├── input.py            # Terminal escape, mouse, paste & raw-key decoding
+│   │   ├── state.py            # Headless TUIState, ScreenLayout & autocomplete menus
+│   │   └── runner.py           # CursesTUI drawing, key dispatch & event loop
 │   ├── tui_session.py          # TUI turn driver: step rendering & cooperative cancellation
 │   ├── code_mode.py            # Python Code Mode tool & authenticated loopback tool bridge
 │   ├── plugins/                # Plugin subpackage (manifest, runtime, manager, loader & facade)
@@ -337,15 +342,15 @@ while not done:
   * `trace.json`: Full machine-readable record of prompt states, latencies, tool calls, reconstructed messages, and patch diff.
   * `trace.md`: Formatted human-readable summary of the entire session including unified git diffs.
   * `patch.diff`: Dedicated unified patch file generated automatically when modifying git workspaces.
-* **Unified Command Dispatch & TUI Sink**: interactive mode runs in a full-screen curses TUI (`core/tui.py`).
+* **Unified Command Dispatch & TUI Sink**: interactive mode runs in a full-screen curses TUI (`core/tui/`).
   `core/interactive.py` holds the command table and handlers decoupled from terminal rendering via a
   `SessionUI` sink (`TuiUI` writes to `TUIState`). Handlers perform the work and report through the sink,
   then return one of `exit`, `turn`, or `skip`. A command is added once and automatically integrates with
   autocomplete, routing, and `/help`.
   * A `CommandSpec` is the single source of truth for a command: its `names` drive routing, its
-    `usage` and `description` drive `/help`, and `core/tui.py` derives its autocomplete catalog
+    `usage` and `description` drive `/help`, and `core/tui/` derives its autocomplete catalog
     from the same specs. The menu therefore cannot offer fewer commands than the router executes.
-  * `core/tui.py` owns curses rendering and key handling only; `core/tui_session.py` is the sole
+  * `core/tui/` (`markdown.py`, `input.py`, `state.py`, `runner.py`) owns markdown rendering, terminal input decoding, headless state, and curses rendering/key dispatch; `core/tui_session.py` is the sole
     bridge that runs an agent turn while the screen stays responsive.
 * **Interactive Meta-Commands & Resilience**:
   * Graceful interruption: `Ctrl+C` aborts the active step immediately (including a blocked request) and returns cleanly to the prompt without aborting the session. `Esc` is a cooperative cancel observed at step boundaries and between model retry attempts; it announces `⚠️ Cancelling…` as soon as it is seen. See §5.1 for why the two differ and §5.2 for the planned work to unify them.

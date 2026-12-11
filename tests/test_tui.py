@@ -396,7 +396,7 @@ class TestTUIInterrupt(unittest.TestCase):
         mock_stdscr = MagicMock()
         mock_stdscr.getmaxyx.return_value = (24, 120)
         clock = [0.0]
-        with patch("core.tui.time.monotonic", side_effect=lambda: clock[0]):
+        with patch("core.tui.runner.time.monotonic", side_effect=lambda: clock[0]):
             tui = CursesTUI(state)
             tui.draw(mock_stdscr)
 
@@ -449,7 +449,7 @@ class TestTUIInterrupt(unittest.TestCase):
         mock_stdscr = MagicMock()
         mock_stdscr.getmaxyx.return_value = (24, 120)
         clock = [0.0]
-        with patch("core.tui.time.monotonic", side_effect=lambda: clock[0]):
+        with patch("core.tui.runner.time.monotonic", side_effect=lambda: clock[0]):
             tui = CursesTUI(state)
             # 1. A long idle gap must not accumulate animation time.
             clock[0] += 5.0
@@ -465,7 +465,7 @@ class TestTUIInterrupt(unittest.TestCase):
         mock_stdscr = MagicMock()
         mock_stdscr.getmaxyx.return_value = (24, 120)
         clock = [0.0]
-        with patch("core.tui.time.monotonic", side_effect=lambda: clock[0]):
+        with patch("core.tui.runner.time.monotonic", side_effect=lambda: clock[0]):
             tui = CursesTUI(state)
             tui.draw(mock_stdscr)
             first_frame = state.spinner_frame
@@ -2403,7 +2403,7 @@ class TestCommandCatalog(unittest.TestCase):
         mouse_events = [(0, 5, 5, 0, curses.BUTTON4_PRESSED)]
         if button5:
             mouse_events.append((0, 5, 5, 0, button5))
-        with patch("core.tui.curses.getmouse", side_effect=mouse_events):
+        with patch("core.tui.runner.curses.getmouse", side_effect=mouse_events):
             tui.handle_key(curses.KEY_MOUSE, lambda _: None)
             self.assertEqual(state.scroll_offset, 3)
             if button5:
@@ -2517,13 +2517,13 @@ class TestCommandCatalog(unittest.TestCase):
         # 1. With 256-color support, _init_colors enables extended surface pairs and fills rows
         tui = CursesTUI(state)
         with (
-            patch("core.tui.curses.has_colors", return_value=True),
-            patch("core.tui.curses.start_color"),
-            patch("core.tui.curses.use_default_colors"),
-            patch("core.tui.curses.init_pair"),
-            patch("core.tui.curses.color_pair", side_effect=lambda p: p << 8),
-            patch("core.tui.curses.COLORS", 256, create=True),
-            patch("core.tui.curses.COLOR_PAIRS", 64, create=True),
+            patch("core.tui.runner.curses.has_colors", return_value=True),
+            patch("core.tui.runner.curses.start_color"),
+            patch("core.tui.runner.curses.use_default_colors"),
+            patch("core.tui.runner.curses.init_pair"),
+            patch("core.tui.runner.curses.color_pair", side_effect=lambda p: p << 8),
+            patch("core.tui.runner.curses.COLORS", 256, create=True),
+            patch("core.tui.runner.curses.COLOR_PAIRS", 64, create=True),
         ):
             tui._init_colors()
             self.assertTrue(tui.has_colors)
@@ -2574,12 +2574,12 @@ class TestCommandCatalog(unittest.TestCase):
         # 2. Fallback on 8-color terminal disables extended surfaces cleanly
         tui_basic = CursesTUI(state)
         with (
-            patch("core.tui.curses.has_colors", return_value=True),
-            patch("core.tui.curses.start_color"),
-            patch("core.tui.curses.use_default_colors"),
-            patch("core.tui.curses.init_pair"),
-            patch("core.tui.curses.COLORS", 8, create=True),
-            patch("core.tui.curses.COLOR_PAIRS", 64, create=True),
+            patch("core.tui.runner.curses.has_colors", return_value=True),
+            patch("core.tui.runner.curses.start_color"),
+            patch("core.tui.runner.curses.use_default_colors"),
+            patch("core.tui.runner.curses.init_pair"),
+            patch("core.tui.runner.curses.COLORS", 8, create=True),
+            patch("core.tui.runner.curses.COLOR_PAIRS", 64, create=True),
         ):
             tui_basic._init_colors()
             self.assertTrue(tui_basic.has_colors)
@@ -2885,7 +2885,7 @@ class TestCommandCatalog(unittest.TestCase):
 
         # 3. curses KEY_MOUSE click and release
         with patch(
-            "core.tui.curses.getmouse",
+            "core.tui.runner.curses.getmouse",
             side_effect=[
                 (0, 6, 23, 0, curses.BUTTON1_PRESSED),
                 (0, 2, 23, 0, curses.BUTTON1_RELEASED),
@@ -3026,7 +3026,9 @@ class TestCommandCatalog(unittest.TestCase):
                 return self._items.pop(0)
 
         tui.stdscr = X10TailWindow([" ", "$", "8"])
-        with patch("core.tui.curses.getmouse", side_effect=curses.error("getmouse() returned ERR")):
+        with patch(
+            "core.tui.runner.curses.getmouse", side_effect=curses.error("getmouse() returned ERR")
+        ):
             tui.handle_key(curses.KEY_MOUSE, lambda _: None)
         self.assertEqual(state.input_buffer, "abcdef")
         self.assertEqual(state.cursor_pos, 1)  # x=3 minus prompt(2) -> 1
@@ -3034,7 +3036,9 @@ class TestCommandCatalog(unittest.TestCase):
         # 2. Simulate SGR click where ncurses consumed '\x1b[<' -> KEY_MOUSE, getmouse() raised ERR,
         #    and '0;7;24M' remained in stdscr (x=6 -> cursor_pos 4).
         tui.stdscr = X10TailWindow(list("0;7;24M"))
-        with patch("core.tui.curses.getmouse", side_effect=curses.error("getmouse() returned ERR")):
+        with patch(
+            "core.tui.runner.curses.getmouse", side_effect=curses.error("getmouse() returned ERR")
+        ):
             tui.handle_key(curses.KEY_MOUSE, lambda _: None)
         self.assertEqual(state.input_buffer, "abcdef")
         self.assertEqual(state.cursor_pos, 4)
@@ -3042,8 +3046,8 @@ class TestCommandCatalog(unittest.TestCase):
         # 3. _read_pending never turns KEY_MOUSE (409 -> 'ƙ') or KEY_UP (259 -> 'ă') into text
         pending_win = X10TailWindow([curses.KEY_MOUSE, " ", "$", "8", curses.KEY_UP, "z"])
         with (
-            patch("core.tui.curses.getmouse", side_effect=curses.error("err")),
-            patch("core.tui.curses.tigetstr", return_value=b"\x1b[M"),
+            patch("core.tui.input.curses.getmouse", side_effect=curses.error("err")),
+            patch("core.tui.input.curses.tigetstr", return_value=b"\x1b[M"),
         ):
             drained = _read_pending(pending_win, timeout_ms=50)
         self.assertEqual(drained, ["\x1b[M", " ", "$", "8", "z"])
@@ -3123,8 +3127,8 @@ class TestCommandCatalog(unittest.TestCase):
 
         # 3. Ctrl+V clipboard text fallback also normalizes CRLF, CR, and tabs
         with (
-            patch("core.tui.read_clipboard_image", return_value=None),
-            patch("core.tui.read_clipboard_text", return_value="a\r\nb\rc\n\td"),
+            patch("core.tui.runner.read_clipboard_image", return_value=None),
+            patch("core.tui.runner.read_clipboard_text", return_value="a\r\nb\rc\n\td"),
         ):
             tui.handle_key("\x16", submitted.append)
         self.assertEqual(state.input_buffer, "a\nb\nc\n    d")
@@ -3326,3 +3330,43 @@ class TestCommandCatalog(unittest.TestCase):
         self.assertEqual(submitted, ["line one\nline two", "burst 1\nburst 2\nburst 3"])
         self.assertFalse(tui._in_bracketed_paste)
         self.assertEqual(tui._pending_escape, "")
+
+
+class TestTUISubpackageArchitecture(unittest.TestCase):
+    def test_pure_submodules_have_no_curses_dependency(self):
+        """Invariant: markdown and state submodules stay pure and free of curses imports."""
+        import ast
+        from pathlib import Path
+
+        tui_dir = Path(__file__).resolve().parent.parent / "core" / "tui"
+        for filename in ("markdown.py", "state.py"):
+            tree = ast.parse((tui_dir / filename).read_text(encoding="utf-8"))
+            imported_roots: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    imported_roots.update(alias.name.split(".")[0] for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    imported_roots.add(node.module.split(".")[0])
+            self.assertNotIn("curses", imported_roots, f"{filename} must not import curses")
+
+    def test_facade_reexports_match_submodule_objects(self):
+        """Invariant: core.tui facade re-exports identical symbols from its submodules."""
+        import core.tui as tui_pkg
+        from core.tui import input as tui_input
+        from core.tui import markdown as tui_markdown
+        from core.tui import runner as tui_runner
+        from core.tui import state as tui_state
+
+        self.assertIs(tui_pkg.TUILine, tui_markdown.TUILine)
+        self.assertIs(tui_pkg.parse_markdown_to_tui_lines, tui_markdown.parse_markdown_to_tui_lines)
+        self.assertIs(tui_pkg.render_markdown_table, tui_markdown.render_markdown_table)
+        self.assertIs(tui_pkg.parse_inline_segments, tui_markdown.parse_inline_segments)
+        self.assertIs(tui_pkg.TUIState, tui_state.TUIState)
+        self.assertIs(tui_pkg.ScreenLayout, tui_state.ScreenLayout)
+        self.assertIs(tui_pkg.decode_terminal_sequence, tui_input.decode_terminal_sequence)
+        self.assertIs(tui_pkg._read_pending, tui_input._read_pending)
+        self.assertIs(tui_pkg._split_escape_events, tui_input._split_escape_events)
+        self.assertIs(tui_pkg.CursesTUI, tui_runner.CursesTUI)
+
+        for name in tui_pkg.__all__:
+            self.assertTrue(hasattr(tui_pkg, name), f"Missing __all__ export: {name}")
