@@ -336,6 +336,247 @@ def _final_response_text(step_trace: Any) -> str:
     return content if isinstance(content, str) else ""
 
 
+@dataclass
+class _RunLoopState:
+    """Mutable step-loop state shared across helpers within ``run_steps``."""
+
+    start_step: int
+    max_steps: int | None
+    step_idx: int
+    continuation: TurnContinuationState
+    step_attempts: int = 0
+    turn_outcome: StepOutcome | None = None
+    max_cost_usd: float | None = None
+    cost_getter: Callable[[], float | None] | None = None
+
+    def has_remaining_steps(self) -> bool:
+        return self.max_steps is None or (self.step_idx - self.start_step) < self.max_steps
+
+    def advance_step(self) -> int:
+        completed_step = self.step_idx
+        self.step_attempts = 0
+        self.step_idx += 1
+        return completed_step
+
+    def finish_with(self, outcome: StepOutcome) -> StepOutcome:
+        self.turn_outcome = outcome
+        return outcome
+
+
+@dataclass(frozen=True)
+class _StepExecutionResult:
+    """Result of a single ``loop.step`` attempt inside ``_execute_step_with_retry``."""
+
+    status: str  # "ok", "retry", or "stop"
+    is_finished: bool = False
+    step_trace: Any = None
+    outcome: StepOutcome | None = None
+
+
+def _finish_stream_step(on_stream: StreamCallback | None) -> bool:
+    finish_fn = getattr(on_stream, "finish_step", None) if on_stream is not None else None
+    if callable(finish_fn):
+        return bool(finish_fn())
+    return False
+
+
+def _check_cost_limit(state: _RunLoopState, tracer: Tracer) -> StepOutcome | None:
+    if state.max_cost_usd is None or state.cost_getter is None:
+        return None
+    spent = state.cost_getter()
+    if spent is not None and spent >= state.max_cost_usd:
+        detail = f"Cost limit reached (${spent:.4f} >= ${state.max_cost_usd:.4f})."
+        tracer.log(f"\n🛑 {detail}")
+        return StepOutcome(False, COST_LIMIT, state.step_idx, detail=detail)
+    return None
+
+
+def _check_pre_turn_guards(
+    env: Any, hooks: Any, start_step: int, tracer: Tracer
+) -> StepOutcome | None:
+    if env is not None and not getattr(env, "is_running", True):
+        detail = "Container or execution environment is no longer running."
+        tracer.log(f"\n🛑 Stopping loop ({ENVIRONMENT_ERROR}): {detail}")
+        return StepOutcome(False, ENVIRONMENT_ERROR, start_step, detail=detail)
+
+    if isinstance(hooks, HookRegistry):
+        pre_turn = hooks.run(PRE_TURN, HookContext(event=PRE_TURN, env=env, step_index=start_step))
+        if pre_turn.blocked:
+            detail = pre_turn.combined_message or "Turn blocked by pre_turn hook."
+            tracer.log(f"\n🛑 {detail}")
+            return StepOutcome(
+                False, pre_turn.stop_reason or HOOK_BLOCKED, start_step, detail=detail
+            )
+    return None
+
+
+def _check_step_budget(
+    model: Model,
+    state: _RunLoopState,
+    tracer: Tracer,
+    deadline: float | None,
+) -> StepOutcome | None:
+    effective_deadline = (deadline + rate_limit_wait(model)) if deadline else None
+    if effective_deadline and time.time() > effective_deadline:
+        tracer.log("\n⚠️ Task reached maximum allowed timeout.")
+        return StepOutcome(False, TIMEOUT, state.step_idx)
+
+    cost_outcome = _check_cost_limit(state, tracer)
+    if cost_outcome is not None:
+        return cost_outcome
+
+    if effective_deadline and isinstance(model, DeadlineAwareModel):
+        model.set_deadline(effective_deadline)
+    return None
+
+
+def _execute_step_with_retry(
+    loop: AgentLoop,
+    state: _RunLoopState,
+    tracer: Tracer,
+    *,
+    max_retries: int,
+    retry_delay: float,
+    propagate_interrupts: bool,
+    on_stream: StreamCallback | None,
+) -> _StepExecutionResult:
+    """Runs one ``loop.step`` call and classifies cancellation, terminal errors, and retries."""
+    try:
+        is_finished, step_trace = loop.step(step_index=state.step_idx)
+    except KeyboardInterrupt:
+        _finish_stream_step(on_stream)
+        if propagate_interrupts:
+            raise
+        tracer.log("\n⚠️ Interrupted by user (Ctrl+C).")
+        return _StepExecutionResult("stop", outcome=StepOutcome(False, INTERRUPTED, state.step_idx))
+    except ModelCancelledError:
+        _finish_stream_step(on_stream)
+        if propagate_interrupts:
+            raise
+        tracer.log("\n⚠️ Cancelled by user (Esc).")
+        return _StepExecutionResult("stop", outcome=StepOutcome(False, INTERRUPTED, state.step_idx))
+    except TimeoutError as exc:
+        _finish_stream_step(on_stream)
+        tracer.log(f"\n⚠️ Task reached maximum allowed timeout: {exc}")
+        return _StepExecutionResult("stop", outcome=StepOutcome(False, TIMEOUT, state.step_idx))
+    except RateLimitError as exc:
+        _finish_stream_step(on_stream)
+        tracer.log(
+            f"\n🛑 Step {state.step_idx} rate limited (HTTP 429): {exc}\n"
+            "Progress has been saved. You can resume this benchmark with --resume once rate limits reset."
+        )
+        return _StepExecutionResult(
+            "stop", outcome=StepOutcome(False, RATE_LIMITED, state.step_idx)
+        )
+    except NonRetryableModelError as exc:
+        _finish_stream_step(on_stream)
+        tracer.log(f"\n❌ Step {state.step_idx} failed with non-retryable model error: {exc}")
+        return _StepExecutionResult("stop", outcome=StepOutcome(False, ERROR, state.step_idx))
+    except Exception as exc:
+        _finish_stream_step(on_stream)
+        if _retry_step(
+            exc, state.step_idx, state.step_attempts + 1, max_retries, retry_delay, tracer
+        ):
+            state.step_attempts += 1
+            return _StepExecutionResult("retry")
+        return _StepExecutionResult("stop", outcome=StepOutcome(False, ERROR, state.step_idx))
+
+    return _StepExecutionResult("ok", is_finished=is_finished, step_trace=step_trace)
+
+
+def _record_completed_step(
+    loop: AgentLoop,
+    state: _RunLoopState,
+    tracer: Tracer,
+    step_trace: Any,
+    on_stream: StreamCallback | None,
+) -> tuple[int, StepOutcome | None]:
+    streamed_text = _finish_stream_step(on_stream)
+    if streamed_text and hasattr(tracer, "_suppress_next_text"):
+        tracer._suppress_next_text = True
+    tracer.record_step(step_trace)
+    completed_step = state.advance_step()
+
+    stop_reason = getattr(step_trace, "stop_reason", None)
+    if isinstance(stop_reason, str) and stop_reason:
+        raw_detail = getattr(step_trace, "stop_detail", None)
+        detail = raw_detail if isinstance(raw_detail, str) and raw_detail else stop_reason
+        tracer.log(f"\n🛑 Stopping loop ({stop_reason}): {detail}")
+        return completed_step, StepOutcome(False, stop_reason, state.step_idx, detail=detail)
+
+    post_outcome = getattr(loop, "last_post_step_outcome", None)
+    if isinstance(post_outcome, HookOutcome) and post_outcome.messages:
+        tracer.log(f"\n↪️ {post_outcome.combined_message}")
+    return completed_step, None
+
+
+def _handle_no_tool_calls(
+    loop: AgentLoop,
+    state: _RunLoopState,
+    tracer: Tracer,
+    *,
+    is_finished: bool,
+    step_trace: Any,
+    completed_step: int,
+    on_finish: Callable[[str], None] | None,
+) -> StepOutcome | None:
+    """Evaluates continuation/nudge policy and cost limits after a completed step."""
+    decision = state.continuation.evaluate(
+        is_finished=is_finished,
+        step_trace=step_trace,
+        completed_step=completed_step,
+        has_remaining_steps=state.has_remaining_steps(),
+    )
+    if decision.action == "finished":
+        if on_finish:
+            on_finish(_final_response_text(step_trace))
+        return StepOutcome(True, COMPLETED, state.step_idx)
+    if decision.action == "stop_runaway":
+        tracer.log(f"\n🛑 {decision.message}")
+        return StepOutcome(False, RUNAWAY_GENERATION, state.step_idx, detail=decision.message)
+    if decision.action == "stop_empty":
+        tracer.log(f"\n⚠️ {decision.message}")
+        if on_finish:
+            on_finish(_final_response_text(step_trace))
+        return StepOutcome(True, COMPLETED, state.step_idx)
+
+    cost_outcome = _check_cost_limit(state, tracer)
+    if cost_outcome is not None:
+        return cost_outcome
+    if decision.action == "max_steps":
+        return StepOutcome(False, MAX_STEPS_EXCEEDED, state.step_idx)
+
+    if decision.action == "nudge_runaway":
+        tracer.log(f"\n⚠️ {decision.message}")
+        loop.memory.add_user(decision.nudge_prompt)
+    elif decision.action == "nudge_empty":
+        tracer.log(f"\n↪️ {decision.message}")
+        loop.memory.add_user(decision.nudge_prompt)
+    return None
+
+
+def _cleanup_run_steps(
+    loop: AgentLoop,
+    hooks: Any,
+    env: Any,
+    state: _RunLoopState,
+    on_stream: StreamCallback | None,
+    prev_on_stream: Any,
+) -> None:
+    if on_stream is not None:
+        loop.on_stream = prev_on_stream
+    if isinstance(hooks, HookRegistry):
+        outcome = state.turn_outcome
+        post_step_idx = outcome.next_step if outcome is not None else state.step_idx
+        post_meta = (
+            {"reason": outcome.reason, "finished": outcome.finished} if outcome is not None else {}
+        )
+        hooks.run(
+            POST_TURN,
+            HookContext(event=POST_TURN, env=env, step_index=post_step_idx, metadata=post_meta),
+        )
+
+
 def run_steps(
     model: Model,
     loop: AgentLoop,
@@ -364,189 +605,72 @@ def run_steps(
     treated as a pause rather than completion and nudged to continue or call
     ``finish`` (up to ``max_empty_nudges`` consecutive times).
     """
-    step_idx = start_step
-    step_attempts = 0
-    continuation = TurnContinuationState(
-        require_finish_tool=require_finish_tool,
-        max_empty_nudges=max_empty_nudges,
-        max_runaway_aborts=max_runaway_aborts,
-        finish_nudge=finish_nudge,
-    )
     hooks = getattr(loop, "hooks", None) if isinstance(loop, AgentLoop) else None
     env = (
         getattr(getattr(loop, "tools", None), "env", None) if isinstance(loop, AgentLoop) else None
     )
+    guard_outcome = _check_pre_turn_guards(env, hooks, start_step, tracer)
+    if guard_outcome is not None:
+        return guard_outcome
 
-    if env is not None and not getattr(env, "is_running", True):
-        detail = "Container or execution environment is no longer running."
-        tracer.log(f"\n🛑 Stopping loop ({ENVIRONMENT_ERROR}): {detail}")
-        return StepOutcome(False, ENVIRONMENT_ERROR, step_idx, detail=detail)
-
-    if isinstance(hooks, HookRegistry):
-        pre_turn = hooks.run(PRE_TURN, HookContext(event=PRE_TURN, env=env, step_index=step_idx))
-        if pre_turn.blocked:
-            detail = pre_turn.combined_message or "Turn blocked by pre_turn hook."
-            tracer.log(f"\n🛑 {detail}")
-            return StepOutcome(False, pre_turn.stop_reason or HOOK_BLOCKED, step_idx, detail=detail)
-
+    state = _RunLoopState(
+        start_step=start_step,
+        max_steps=max_steps,
+        step_idx=start_step,
+        continuation=TurnContinuationState(
+            require_finish_tool=require_finish_tool,
+            max_empty_nudges=max_empty_nudges,
+            max_runaway_aborts=max_runaway_aborts,
+            finish_nudge=finish_nudge,
+        ),
+        max_cost_usd=max_cost_usd,
+        cost_getter=cost_getter,
+    )
     prev_on_stream = getattr(loop, "on_stream", None) if on_stream is not None else None
     if on_stream is not None:
         loop.on_stream = on_stream
 
-    def _finish_stream_step() -> bool:
-        finish_fn = getattr(on_stream, "finish_step", None) if on_stream is not None else None
-        if callable(finish_fn):
-            return bool(finish_fn())
-        return False
-
-    def _check_cost_limit() -> StepOutcome | None:
-        if max_cost_usd is None or cost_getter is None:
-            return None
-        spent = cost_getter()
-        if spent is not None and spent >= max_cost_usd:
-            detail = f"Cost limit reached (${spent:.4f} >= ${max_cost_usd:.4f})."
-            tracer.log(f"\n🛑 {detail}")
-            return StepOutcome(False, COST_LIMIT, step_idx, detail=detail)
-        return None
-
-    turn_outcome: StepOutcome | None = None
     try:
-        while max_steps is None or (step_idx - start_step) < max_steps:
-            effective_deadline = (deadline + rate_limit_wait(model)) if deadline else None
-            if effective_deadline and time.time() > effective_deadline:
-                tracer.log("\n⚠️ Task reached maximum allowed timeout.")
-                turn_outcome = StepOutcome(False, TIMEOUT, step_idx)
-                return turn_outcome
+        while state.has_remaining_steps():
+            budget_outcome = _check_step_budget(model, state, tracer, deadline)
+            if budget_outcome is not None:
+                return state.finish_with(budget_outcome)
 
-            cost_outcome = _check_cost_limit()
-            if cost_outcome is not None:
-                turn_outcome = cost_outcome
-                return turn_outcome
+            attempt = _execute_step_with_retry(
+                loop,
+                state,
+                tracer,
+                max_retries=max_retries,
+                retry_delay=retry_delay,
+                propagate_interrupts=propagate_interrupts,
+                on_stream=on_stream,
+            )
+            if attempt.outcome is not None:
+                return state.finish_with(attempt.outcome)
+            if attempt.status == "retry":
+                continue
 
-            if effective_deadline and isinstance(model, DeadlineAwareModel):
-                model.set_deadline(effective_deadline)
+            completed_step, stop_outcome = _record_completed_step(
+                loop, state, tracer, attempt.step_trace, on_stream
+            )
+            if stop_outcome is not None:
+                return state.finish_with(stop_outcome)
 
-            try:
-                is_finished, step_trace = loop.step(step_index=step_idx)
-            except KeyboardInterrupt:
-                _finish_stream_step()
-                if propagate_interrupts:
-                    raise
-                tracer.log("\n⚠️ Interrupted by user (Ctrl+C).")
-                turn_outcome = StepOutcome(False, INTERRUPTED, step_idx)
-                return turn_outcome
-            except ModelCancelledError:
-                _finish_stream_step()
-                if propagate_interrupts:
-                    raise
-                tracer.log("\n⚠️ Cancelled by user (Esc).")
-                turn_outcome = StepOutcome(False, INTERRUPTED, step_idx)
-                return turn_outcome
-            except TimeoutError as exc:
-                _finish_stream_step()
-                tracer.log(f"\n⚠️ Task reached maximum allowed timeout: {exc}")
-                turn_outcome = StepOutcome(False, TIMEOUT, step_idx)
-                return turn_outcome
-            except RateLimitError as exc:
-                _finish_stream_step()
-                tracer.log(
-                    f"\n🛑 Step {step_idx} rate limited (HTTP 429): {exc}\n"
-                    "Progress has been saved. You can resume this benchmark with --resume once rate limits reset."
-                )
-                turn_outcome = StepOutcome(False, RATE_LIMITED, step_idx)
-                return turn_outcome
-            except NonRetryableModelError as exc:
-                _finish_stream_step()
-                tracer.log(f"\n❌ Step {step_idx} failed with non-retryable model error: {exc}")
-                turn_outcome = StepOutcome(False, ERROR, step_idx)
-                return turn_outcome
-            except Exception as exc:
-                _finish_stream_step()
-                if _retry_step(exc, step_idx, step_attempts + 1, max_retries, retry_delay, tracer):
-                    step_attempts += 1
-                    continue
-                turn_outcome = StepOutcome(False, ERROR, step_idx)
-                return turn_outcome
-
-            streamed_text = _finish_stream_step()
-            if streamed_text and hasattr(tracer, "_suppress_next_text"):
-                tracer._suppress_next_text = True
-            tracer.record_step(step_trace)
-            step_attempts = 0
-            completed_step = step_idx
-            step_idx += 1
-
-            stop_reason = getattr(step_trace, "stop_reason", None)
-            if isinstance(stop_reason, str) and stop_reason:
-                raw_detail = getattr(step_trace, "stop_detail", None)
-                detail = raw_detail if isinstance(raw_detail, str) and raw_detail else stop_reason
-                tracer.log(f"\n🛑 Stopping loop ({stop_reason}): {detail}")
-                turn_outcome = StepOutcome(False, stop_reason, step_idx, detail=detail)
-                return turn_outcome
-
-            post_outcome = getattr(loop, "last_post_step_outcome", None)
-            if isinstance(post_outcome, HookOutcome) and post_outcome.messages:
-                tracer.log(f"\n↪️ {post_outcome.combined_message}")
-
-            has_remaining = max_steps is None or (step_idx - start_step) < max_steps
-            decision = continuation.evaluate(
-                is_finished=is_finished,
-                step_trace=step_trace,
+            decision_outcome = _handle_no_tool_calls(
+                loop,
+                state,
+                tracer,
+                is_finished=attempt.is_finished,
+                step_trace=attempt.step_trace,
                 completed_step=completed_step,
-                has_remaining_steps=has_remaining,
+                on_finish=on_finish,
             )
-            if decision.action == "finished":
-                if on_finish:
-                    on_finish(_final_response_text(step_trace))
-                turn_outcome = StepOutcome(True, COMPLETED, step_idx)
-                return turn_outcome
+            if decision_outcome is not None:
+                return state.finish_with(decision_outcome)
 
-            if decision.action == "stop_runaway":
-                tracer.log(f"\n🛑 {decision.message}")
-                turn_outcome = StepOutcome(
-                    False, RUNAWAY_GENERATION, step_idx, detail=decision.message
-                )
-                return turn_outcome
-
-            if decision.action == "stop_empty":
-                tracer.log(f"\n⚠️ {decision.message}")
-                if on_finish:
-                    on_finish(_final_response_text(step_trace))
-                turn_outcome = StepOutcome(True, COMPLETED, step_idx)
-                return turn_outcome
-
-            cost_outcome = _check_cost_limit()
-            if cost_outcome is not None:
-                turn_outcome = cost_outcome
-                return turn_outcome
-
-            if decision.action == "max_steps":
-                turn_outcome = StepOutcome(False, MAX_STEPS_EXCEEDED, step_idx)
-                return turn_outcome
-
-            if decision.action == "nudge_runaway":
-                tracer.log(f"\n⚠️ {decision.message}")
-                loop.memory.add_user(decision.nudge_prompt)
-            elif decision.action == "nudge_empty":
-                tracer.log(f"\n↪️ {decision.message}")
-                loop.memory.add_user(decision.nudge_prompt)
-
-        turn_outcome = StepOutcome(False, MAX_STEPS_EXCEEDED, step_idx)
-        return turn_outcome
+        return state.finish_with(StepOutcome(False, MAX_STEPS_EXCEEDED, state.step_idx))
     finally:
-        if on_stream is not None:
-            loop.on_stream = prev_on_stream
-        if isinstance(hooks, HookRegistry):
-            post_step_idx = turn_outcome.next_step if turn_outcome is not None else step_idx
-            post_meta = (
-                {"reason": turn_outcome.reason, "finished": turn_outcome.finished}
-                if turn_outcome is not None
-                else {}
-            )
-            hooks.run(
-                POST_TURN,
-                HookContext(event=POST_TURN, env=env, step_index=post_step_idx, metadata=post_meta),
-            )
+        _cleanup_run_steps(loop, hooks, env, state, on_stream, prev_on_stream)
 
 
 def _retry_step(

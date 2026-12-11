@@ -468,6 +468,222 @@ class _ToolBridgeServer:
                 pass
 
 
+class _StdioProcessSession:
+    """Manages stdio pipes, JSON-RPC dispatching, and reader threads for one child process."""
+
+    def __init__(self, proc: subprocess.Popen[str], dispatcher: _ToolBridgeDispatcher):
+        self.proc = proc
+        self.dispatcher = dispatcher
+        self._stdin_lock = threading.Lock()
+        self._stdin_closed = False
+        self.stderr_lines: list[str] = []
+        self.stderr_thread = threading.Thread(
+            target=self._stderr_reader,
+            args=(proc.stderr,),
+            name="code-mode-stderr",
+            daemon=True,
+        )
+        self.rpc_thread = threading.Thread(
+            target=self._rpc_loop,
+            args=(proc.stdout,),
+            name="code-mode-stdio-rpc",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        self.stderr_thread.start()
+        self.rpc_thread.start()
+
+    def close_stdin(self) -> None:
+        with self._stdin_lock:
+            self._stdin_closed = True
+            if self.proc.stdin is not None:
+                try:
+                    self.proc.stdin.close()
+                except OSError:
+                    pass
+
+    def write_rpc(self, payload: dict[str, Any]) -> bool:
+        encoded = json.dumps(payload, separators=(",", ":")) + "\n"
+        with self._stdin_lock:
+            if self._stdin_closed or self.proc.stdin is None:
+                return False
+            try:
+                self.proc.stdin.write(encoded)
+                self.proc.stdin.flush()
+                return True
+            except (OSError, ValueError):
+                return False
+
+    def _stderr_reader(self, pipe: Any) -> None:
+        try:
+            for line in pipe:
+                self.stderr_lines.append(line)
+        except (OSError, ValueError):
+            pass
+
+    def _handle_rpc_line(self, raw_line: str) -> None:
+        stripped = raw_line.strip()
+        if not stripped:
+            return
+        try:
+            msg = json.loads(stripped)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(msg, dict) or "id" not in msg:
+            return
+
+        req_id = msg["id"]
+        method = str(msg.get("method") or "")
+        raw_params = msg.get("params")
+        params: dict[str, Any] = dict(raw_params) if isinstance(raw_params, Mapping) else {}
+        if not self.dispatcher.authorize(params.get("token")):
+            self.write_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32001, "message": "Unauthorized"},
+                }
+            )
+            return
+
+        status, resp_payload = self.dispatcher.dispatch_action(method, params)
+        if status >= 400:
+            self.write_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32000 - status,
+                        "message": str(resp_payload.get("error") or "Bridge error"),
+                    },
+                }
+            )
+            return
+        self.write_rpc({"jsonrpc": "2.0", "id": req_id, "result": resp_payload})
+
+    def _rpc_loop(self, pipe: Any) -> None:
+        try:
+            for raw_line in pipe:
+                self._handle_rpc_line(raw_line)
+        except (OSError, ValueError):
+            pass
+
+    def join_threads(self) -> None:
+        self.stderr_thread.join(timeout=DEFAULT_CODE_MODE_TEARDOWN_TIMEOUT)
+        self.rpc_thread.join(timeout=DEFAULT_CODE_MODE_TEARDOWN_TIMEOUT)
+
+    def close(self) -> None:
+        self.close_stdin()
+        for stream in (self.proc.stdout, self.proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+
+def _spawn_code_mode_process(
+    prepared: PreparedSandboxCommand,
+    dispatcher: _ToolBridgeDispatcher,
+    *,
+    code: str,
+    helpers: Sequence[CodeModeHelper],
+) -> _StdioProcessSession:
+    """Starts the sandboxed Code Mode subprocess, reader threads, and initial exec RPC."""
+    proc = subprocess.Popen(
+        prepared.cmd,
+        cwd=prepared.cwd,
+        env=prepared.env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        start_new_session=(os.name == "posix" and prepared.backend != "docker"),
+    )
+    session = _StdioProcessSession(proc, dispatcher)
+    session.start()
+    init_payload = {
+        "jsonrpc": "2.0",
+        "method": "code_mode/exec",
+        "params": {
+            "token": dispatcher._token,
+            "code": code,
+            "helpers": [{"name": h.name, "code": h.code} for h in helpers],
+        },
+    }
+    session.write_rpc(init_payload)
+    return session
+
+
+def _terminate_timed_out_process(
+    session: _StdioProcessSession, prepared: PreparedSandboxCommand
+) -> None:
+    if prepared.backend == "docker":
+        prepared.cleanup_container_exec()
+    elif os.name == "posix":
+        try:
+            os.killpg(session.proc.pid, signal.SIGKILL)
+        except OSError:
+            session.proc.kill()
+    else:
+        session.proc.kill()
+
+    session.close_stdin()
+    try:
+        session.proc.wait(timeout=DEFAULT_CODE_MODE_TEARDOWN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            session.proc.kill()
+        except OSError:
+            pass
+        try:
+            session.proc.wait(timeout=DEFAULT_CODE_MODE_TEARDOWN_TIMEOUT)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+
+def _collect_process_output(
+    session: _StdioProcessSession,
+    prepared: PreparedSandboxCommand,
+    *,
+    timeout: float,
+) -> tuple[int, bool, str]:
+    """Waits for subprocess completion or timeout, tears down pipes/threads, and returns output."""
+    try:
+        returncode = session.proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_timed_out_process(session, prepared)
+        session.join_threads()
+        return 124, True, "".join(session.stderr_lines)
+
+    session.close_stdin()
+    session.join_threads()
+    return returncode, False, "".join(session.stderr_lines)
+
+
+def _normalize_code_mode_result(
+    returncode: int,
+    raw_output: str,
+    *,
+    timed_out: bool,
+    timeout: float,
+) -> tuple[int, str]:
+    """Formats the final ``(exit_code, output)`` tuple for completed or timed-out Code Mode runs."""
+    if timed_out:
+        partial = raw_output.rstrip()
+        msg = f"[code_mode timed out after {timeout} seconds]"
+        return 124, f"{partial}\n{msg}".strip()
+
+    output = raw_output.strip()
+    if returncode == 0 and not output:
+        output = "(code_mode completed with no output; use print(...) to return results)"
+    return returncode, output
+
+
 def _execute_stdio_code_mode(
     prepared: PreparedSandboxCommand,
     dispatcher: _ToolBridgeDispatcher,
@@ -477,170 +693,18 @@ def _execute_stdio_code_mode(
     timeout: float,
 ) -> tuple[int, str]:
     """Runs a Code Mode child over newline-delimited JSON-RPC ``stdio``."""
-    proc: subprocess.Popen[str] | None = None
-    stdin_lock = threading.Lock()
-    stdin_closed = False
-    stderr_lines: list[str] = []
-
-    def _close_stdin() -> None:
-        nonlocal stdin_closed
-        with stdin_lock:
-            stdin_closed = True
-            if proc is not None and proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
-
-    def _write_rpc(payload: dict[str, Any]) -> bool:
-        encoded = json.dumps(payload, separators=(",", ":")) + "\n"
-        with stdin_lock:
-            if stdin_closed or proc is None or proc.stdin is None:
-                return False
-            try:
-                proc.stdin.write(encoded)
-                proc.stdin.flush()
-                return True
-            except (OSError, ValueError):
-                return False
-
-    def _stderr_reader(pipe: Any) -> None:
-        try:
-            for line in pipe:
-                stderr_lines.append(line)
-        except (OSError, ValueError):
-            pass
-
-    def _rpc_loop(pipe: Any) -> None:
-        try:
-            for raw_line in pipe:
-                stripped = raw_line.strip()
-                if not stripped:
-                    continue
-                try:
-                    msg = json.loads(stripped)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(msg, dict) or "id" not in msg:
-                    continue
-                req_id = msg["id"]
-                method = str(msg.get("method") or "")
-                raw_params = msg.get("params")
-                params: dict[str, Any] = dict(raw_params) if isinstance(raw_params, Mapping) else {}
-                token = params.get("token")
-                if not dispatcher.authorize(token):
-                    _write_rpc(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": {"code": -32001, "message": "Unauthorized"},
-                        }
-                    )
-                    continue
-                status, resp_payload = dispatcher.dispatch_action(method, params)
-                if status >= 400:
-                    _write_rpc(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": {
-                                "code": -32000 - status,
-                                "message": str(resp_payload.get("error") or "Bridge error"),
-                            },
-                        }
-                    )
-                else:
-                    _write_rpc({"jsonrpc": "2.0", "id": req_id, "result": resp_payload})
-        except (OSError, ValueError):
-            pass
-
+    session: _StdioProcessSession | None = None
     try:
-        proc = subprocess.Popen(
-            prepared.cmd,
-            cwd=prepared.cwd,
-            env=prepared.env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            start_new_session=(os.name == "posix" and prepared.backend != "docker"),
+        session = _spawn_code_mode_process(prepared, dispatcher, code=code, helpers=helpers)
+        returncode, timed_out, raw_output = _collect_process_output(
+            session, prepared, timeout=timeout
         )
-
-        stderr_thread = threading.Thread(
-            target=_stderr_reader,
-            args=(proc.stderr,),
-            name="code-mode-stderr",
-            daemon=True,
+        return _normalize_code_mode_result(
+            returncode, raw_output, timed_out=timed_out, timeout=timeout
         )
-        rpc_thread = threading.Thread(
-            target=_rpc_loop,
-            args=(proc.stdout,),
-            name="code-mode-stdio-rpc",
-            daemon=True,
-        )
-        stderr_thread.start()
-        rpc_thread.start()
-
-        init_payload = {
-            "jsonrpc": "2.0",
-            "method": "code_mode/exec",
-            "params": {
-                "token": dispatcher._token,
-                "code": code,
-                "helpers": [{"name": h.name, "code": h.code} for h in helpers],
-            },
-        }
-        _write_rpc(init_payload)
-
-        try:
-            returncode = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            if prepared.backend == "docker":
-                prepared.cleanup_container_exec()
-            elif os.name == "posix":
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    proc.kill()
-            else:
-                proc.kill()
-            _close_stdin()
-            try:
-                proc.wait(timeout=DEFAULT_CODE_MODE_TEARDOWN_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=DEFAULT_CODE_MODE_TEARDOWN_TIMEOUT)
-                except (subprocess.TimeoutExpired, OSError):
-                    pass
-            stderr_thread.join(timeout=DEFAULT_CODE_MODE_TEARDOWN_TIMEOUT)
-            rpc_thread.join(timeout=DEFAULT_CODE_MODE_TEARDOWN_TIMEOUT)
-            partial = "".join(stderr_lines).rstrip()
-            msg = f"[code_mode timed out after {timeout} seconds]"
-            return 124, f"{partial}\n{msg}".strip()
-
-        _close_stdin()
-        stderr_thread.join(timeout=DEFAULT_CODE_MODE_TEARDOWN_TIMEOUT)
-        rpc_thread.join(timeout=DEFAULT_CODE_MODE_TEARDOWN_TIMEOUT)
-        output = "".join(stderr_lines).strip()
-        if returncode == 0 and not output:
-            output = "(code_mode completed with no output; use print(...) to return results)"
-        return returncode, output
     finally:
-        _close_stdin()
-        if proc is not None:
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
+        if session is not None:
+            session.close()
         prepared.cleanup()
 
 
@@ -829,10 +893,9 @@ class CodeModeTool:
                 errors="replace",
                 timeout=effective_timeout,
             )
-            output = proc.stdout.strip()
-            if proc.returncode == 0 and not output:
-                output = "(code_mode completed with no output; use print(...) to return results)"
-            return proc.returncode, output
+            return _normalize_code_mode_result(
+                proc.returncode, proc.stdout, timed_out=False, timeout=effective_timeout
+            )
         except subprocess.TimeoutExpired as exc:
             out_raw = exc.stdout
             partial = (
@@ -840,8 +903,9 @@ class CodeModeTool:
                 if isinstance(out_raw, bytes)
                 else (out_raw or "")
             )
-            msg = f"[code_mode timed out after {effective_timeout} seconds]"
-            return 124, f"{partial.rstrip()}\n{msg}".strip()
+            return _normalize_code_mode_result(
+                124, partial, timed_out=True, timeout=effective_timeout
+            )
 
 
 class CodeModeToolProvider:

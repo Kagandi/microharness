@@ -1067,7 +1067,7 @@ class CodexModelProvider:
 
 
 def create_plugin(ctx: PluginContext) -> PluginContribution:
-    """Entry point invoked by core/plugins.py."""
+    """Entry point invoked by core/plugins/loader.py."""
     settings = _resolve_plugin_settings(ctx)
     return PluginContribution(
         model_providers=[CodexModelProvider(settings, default_global_dir=ctx.global_dir)],

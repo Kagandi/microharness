@@ -1102,7 +1102,9 @@ class TestTuiImageTaggingAndPasting(unittest.TestCase):
         tui = CursesTUI(state)
         clip_part = build_image_part_from_base64(_SAMPLE_PNG_B64, "image/png")
 
-        with patch("core.tui.read_clipboard_image", return_value=(clip_part, "clipboard (25 B)")):
+        with patch(
+            "core.tui.runner.read_clipboard_image", return_value=(clip_part, "clipboard (25 B)")
+        ):
             self.assertTrue(tui.handle_key("\x16", lambda _t: None))
 
         self.assertEqual(state.pending_images, [(clip_part, "clipboard (25 B)")])
@@ -1110,8 +1112,8 @@ class TestTuiImageTaggingAndPasting(unittest.TestCase):
 
         # When no image is on clipboard, Ctrl+V falls back to inserting clipboard text
         with (
-            patch("core.tui.read_clipboard_image", return_value=None),
-            patch("core.tui.read_clipboard_text", return_value="hello"),
+            patch("core.tui.runner.read_clipboard_image", return_value=None),
+            patch("core.tui.runner.read_clipboard_text", return_value="hello"),
         ):
             self.assertTrue(tui.handle_key(22, lambda _t: None))
         self.assertEqual(state.input_buffer, "hello")
