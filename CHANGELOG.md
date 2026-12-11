@@ -9,6 +9,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Added
 - **Task-boundary compact-handoff model/effort escalation (`core/escalation.py`, `core/defaults.json`, `core/config.py`, `core/presets.py`, `core/types.py`, `core/tracer.py`, `core/harness.py`, `benchmarks/runner.py`, `benchmarks/experiments.py`, `main.py`, `docs/`, `tests/test_escalation.py`):** Added cache-preserving task-boundary escalation (`escalate_model`, `escalate_reasoning_effort`, `escalate_on`, `escalate_clean_workspace`, `escalate_max_handoff_diff_chars`, `escalate_max_handoff_output_chars`) via CLI (`--escalate-model`, `--escalate-reasoning-effort`, `--escalate-on`, `--escalate-clean-workspace`), config, and preset frontmatter, seeding Attempt 2 in a fresh `Memory` with the original instruction, compact Attempt 1 outcome summary, and workspace `git diff`, while honoring `max_cost_usd` and aggregating steps, tokens, duration, and USD cost across attempts in `RunResult`, `trace.json` / `trace.md`, `BenchmarkReport`, and `experiments.csv` / `experiments_tasks.csv` (#93).
 
+### Changed
+- **Modularized `core/tui` subpackage (`core/tui/__init__.py`, `core/tui/markdown.py`, `core/tui/input.py`, `core/tui/state.py`, `core/tui/runner.py`, `tests/test_tui.py`, `tests/test_multimodal.py`, `docs/`):** Split `core/tui.py` into focused submodules separating pure markdown-to-TUI rendering (`markdown.py`), terminal escape/mouse/paste decoding (`input.py`), headless state management (`state.py`), and curses rendering/event-loop control (`runner.py`) with a key-dispatch table and flat modal/event-loop helpers, preserving `core.tui` facade re-exports (#119).
+
 ## [0.6.1] - 2026-12-11
 
 ### Added

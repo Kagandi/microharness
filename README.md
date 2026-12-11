@@ -614,7 +614,12 @@ microharness/
 │   ├── loop.py         # Native tool-calling loop (~40 lines)
 │   ├── evaluator.py    # Automated graders (CommandTestEvaluator, FileContentEvaluator)
 │   ├── tracer.py       # Telemetry collector, modern CLI renderer & trace exporter
-│   ├── tui.py          # Full-screen curses TUI (markdown rendering, autocomplete)
+│   ├── tui/            # Full-screen curses TUI subpackage (markdown, input, state, runner)
+│   │   ├── __init__.py # Public facade re-exports for core.tui
+│   │   ├── markdown.py # Markdown-to-TUILine rendering & CJK-aware table layout
+│   │   ├── input.py    # Terminal escape, mouse, paste & raw-key decoding
+│   │   ├── state.py    # Headless TUIState, ScreenLayout & autocomplete menus
+│   │   └── runner.py   # CursesTUI drawing, modal prompts, key dispatch & event loop
 │   ├── tui_session.py  # TUI turn driver: step rendering & cooperative cancellation
 │   └── harness.py      # Harness orchestrator wiring the chassis together
 └── tests/

@@ -1,6 +1,6 @@
 # Interactive CLI & TUI
 
-`microharness` ships a full-screen curses TUI (`core/tui.py`, `core/tui_session.py`) and a line-oriented interactive fallback (`core/session.py`), both backed by a single shared command router (`core/interactive.py`) so slash commands behave identically across frontends.
+`microharness` ships a full-screen curses TUI (`core/tui/`, `core/tui_session.py`) and a line-oriented interactive fallback (`core/session.py`), both backed by a single shared command router (`core/interactive.py`) so slash commands behave identically across frontends.
 
 ---
 
