@@ -128,6 +128,7 @@ def serve_acp(
                 stream=context.stream,
                 require_finish_tool=task_requires_finish_tool(context),
                 finish_verification_gate=context.finish_verification_gate,
+                finish_gate_require_unfiltered=context.finish_gate_require_unfiltered,
                 max_cost_usd=context.max_cost_usd,
                 escalate_model=context.escalate_model,
                 escalate_reasoning_effort=context.escalate_reasoning_effort,

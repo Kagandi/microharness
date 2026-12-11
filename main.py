@@ -372,6 +372,12 @@ def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
         help="Require passing verification check after file edits before `finish` (--finish-gate / --no-finish-gate; default from config)",
     )
     parser.add_argument(
+        "--finish-gate-require-unfiltered",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Require an unfiltered verification run (rejecting subset filters like pytest -k or go test -run) to clear `finish_verification_gate` (--finish-gate-require-unfiltered / --no-finish-gate-require-unfiltered; default from config)",
+    )
+    parser.add_argument(
         "--escalate-model",
         default=None,
         help="Model identifier or alias for task-boundary Attempt 2 escalation on failure",
@@ -943,6 +949,7 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         preset=preset,
         stream=getattr(args, "stream", None),
         finish_verification_gate=getattr(args, "finish_gate", None),
+        finish_gate_require_unfiltered=getattr(args, "finish_gate_require_unfiltered", None),
         max_cost_usd=max_cost_usd,
         max_completion_tokens=max_completion_tokens,
         escalate_model=escalate_model,
@@ -1165,6 +1172,7 @@ def main(argv: list[str] | None = None) -> None:
         stream=context.stream,
         require_finish_tool=_task_requires_finish_tool(context),
         finish_verification_gate=context.finish_verification_gate,
+        finish_gate_require_unfiltered=context.finish_gate_require_unfiltered,
         max_cost_usd=context.max_cost_usd,
         escalate_model=context.escalate_model,
         escalate_reasoning_effort=context.escalate_reasoning_effort,

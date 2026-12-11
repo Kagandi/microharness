@@ -532,6 +532,11 @@ _SCALAR_SETTING_SPECS: tuple[_SettingSpec, ...] = (
     ),
     _SettingSpec("include_default_hooks", _coerce_bool, default=True),
     _SettingSpec("finish_verification_gate", _coerce_bool, default_key="finish_verification_gate"),
+    _SettingSpec(
+        "finish_gate_require_unfiltered",
+        _coerce_bool,
+        default_key="finish_gate_require_unfiltered",
+    ),
     _SettingSpec("include_tool_docs", _coerce_bool, default_key="include_tool_docs"),
     _SettingSpec("include_inspection_tools", _coerce_bool, default_key="include_inspection_tools"),
     _SettingSpec("checkpoints", _coerce_bool, default=True),
@@ -764,6 +769,7 @@ class HarnessConfig:
     disabled_hooks: Sequence[str] | None = None
     include_default_hooks: bool | None = None
     finish_verification_gate: bool | None = None
+    finish_gate_require_unfiltered: bool | None = None
     include_tool_docs: bool | None = None
     include_inspection_tools: bool | None = None
     permission_mode: str | None = None
@@ -834,6 +840,7 @@ class ResolvedConfig:
     disabled_hooks: tuple[str, ...] = ()
     include_default_hooks: bool = True
     finish_verification_gate: bool = False
+    finish_gate_require_unfiltered: bool = False
     include_tool_docs: bool = True
     include_inspection_tools: bool = False
     permission_mode: str = "auto"

@@ -240,6 +240,7 @@ class Harness:
         disabled_hooks: Sequence[str] | None = None,
         include_default_hooks: bool | None = None,
         finish_verification_gate: bool | None = None,
+        finish_gate_require_unfiltered: bool | None = None,
         include_tool_docs: bool | None = None,
         include_inspection_tools: bool | None = None,
         permission_mode: str | None = None,
@@ -300,6 +301,7 @@ class Harness:
             disabled_hooks=disabled_hooks,
             include_default_hooks=include_default_hooks,
             finish_verification_gate=finish_verification_gate,
+            finish_gate_require_unfiltered=finish_gate_require_unfiltered,
             include_tool_docs=include_tool_docs,
             include_inspection_tools=include_inspection_tools,
             permission_mode=permission_mode,
@@ -408,6 +410,7 @@ class Harness:
         disabled_hooks: Sequence[str] | None,
         include_default_hooks: bool | None,
         finish_verification_gate: bool | None,
+        finish_gate_require_unfiltered: bool | None,
         include_tool_docs: bool | None,
         include_inspection_tools: bool | None,
         permission_mode: str | None,
@@ -491,6 +494,7 @@ class Harness:
             disabled_hooks=disabled_hooks,
             include_default_hooks=include_default_hooks,
             finish_verification_gate=finish_verification_gate,
+            finish_gate_require_unfiltered=finish_gate_require_unfiltered,
             include_tool_docs=include_tool_docs,
             include_inspection_tools=include_inspection_tools,
             permission_mode=permission_mode,
@@ -577,6 +581,7 @@ class Harness:
         self.docker_pids_limit = cfg.docker_pids_limit
         self.stream: bool = cfg.stream
         self.finish_verification_gate: bool = cfg.finish_verification_gate
+        self.finish_gate_require_unfiltered: bool = cfg.finish_gate_require_unfiltered
         if escalate_model is not None and not isinstance(escalate_model, (str, Mapping)):
             self._explicit_escalate_model: Model | None = escalate_model
             self.escalate_model: Model | str | dict[str, Any] | None = escalate_model
@@ -619,6 +624,7 @@ class Harness:
                 disabled_hooks=cfg.disabled_hooks,
                 trust_project_hooks=self.trust_project_tools,
                 finish_verification_gate=cfg.finish_verification_gate,
+                finish_gate_require_unfiltered=cfg.finish_gate_require_unfiltered,
             )
 
         self.custom_tools = tools if tools is not None else custom_tools

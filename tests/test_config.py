@@ -862,6 +862,7 @@ class TestDeclarativeSettingSpecs(unittest.TestCase):
                 "context_tokens": 64000,
                 "step_retry_delay": 1.5,
                 "finish_verification_gate": False,
+                "finish_gate_require_unfiltered": False,
                 "max_completion_tokens": 1024,
             },
             preset_config={
@@ -869,6 +870,7 @@ class TestDeclarativeSettingSpecs(unittest.TestCase):
                 "max_tokens": 128000,
                 "step_retry_delay": "2.5",
                 "finish_verification_gate": True,
+                "finish_gate_require_unfiltered": True,
                 "max_completion_tokens": "2048",
             },
             project_config={
@@ -882,14 +884,21 @@ class TestDeclarativeSettingSpecs(unittest.TestCase):
         self.assertEqual(cfg.max_context_tokens, 128000)
         self.assertEqual(cfg.step_retry_delay, 3.25)
         self.assertEqual(cfg.finish_verification_gate, True)
+        self.assertEqual(cfg.finish_gate_require_unfiltered, True)
         self.assertEqual(cfg.docker_memory, "4g")
         self.assertIsNone(cfg.max_completion_tokens)
 
-        explicit_runs = HarnessConfig(runs_dir="/explicit/runs", max_context_tokens=4096).resolve(
-            layers
-        )
+        explicit_runs = HarnessConfig(
+            runs_dir="/explicit/runs",
+            max_context_tokens=4096,
+            finish_gate_require_unfiltered=False,
+        ).resolve(layers)
         self.assertEqual(explicit_runs.runs_dir, Path("/explicit/runs"))
         self.assertEqual(explicit_runs.max_context_tokens, 4096)
+        self.assertEqual(explicit_runs.finish_gate_require_unfiltered, False)
+        self.assertEqual(
+            HarnessConfig().resolve(ConfigLayers.of({}, {})).finish_gate_require_unfiltered, False
+        )
 
         plugin_opts = {"mcp_mode": "direct"}
         resolved_opts = HarnessConfig(plugin_options=plugin_opts).resolve(ConfigLayers.of({}, {}))
