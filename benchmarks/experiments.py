@@ -1533,10 +1533,10 @@ def _render_svg_line_panel(
     )
 
     by_model: dict[str, list[tuple[int, float, str]]] = {}
-    for idx, (model_key, val, label_txt, color) in enumerate(points):
+    for idx, (model_key, val, _label_txt, color) in enumerate(points):
         by_model.setdefault(model_key, []).append((idx, val, color))
 
-    for model_key, group in by_model.items():
+    for _model_key, group in by_model.items():
         if len(group) >= 2:
             color = group[0][2]
             poly = " ".join(f"{_x_at(i):.1f},{_y_at(v):.1f}" for i, v, _ in group)

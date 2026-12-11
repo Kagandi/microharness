@@ -3,14 +3,10 @@ from __future__ import annotations
 import json
 import platform
 import subprocess
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-try:
-    import tomllib
-except ModuleNotFoundError:
-    import tomli as tomllib  # type: ignore
+import tomllib
 
 from benchmarks.runner import matches_task_filter, split_task_filters
 from core.environment import ContainerEnvironment, Environment
@@ -36,18 +32,6 @@ DEEPSWE_MINI_TASKS: list[str] = [
 ]
 
 ARM64_UNSUPPORTED_DEEPSWE_TASKS: frozenset[str] = frozenset({"narwhals-rolling-window-suite"})
-
-
-@dataclass
-class HarborTaskDef:
-    task_id: str
-    display_title: str
-    language: str
-    repository_url: str
-    base_commit: str
-    docker_image: str
-    instruction: str
-    task_dir: Path
 
 
 class HarborEvaluator:

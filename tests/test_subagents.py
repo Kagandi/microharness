@@ -706,7 +706,7 @@ class TestSubagentToolExecution(unittest.TestCase):
                 parent_registry=self.registry,
                 subagents=subagents,
                 model_getter=lambda m=model: m,  # type: ignore[misc]
-                run_dir_getter=lambda: self.runs / f"ro_{agent_name}",
+                run_dir_getter=lambda name=agent_name: self.runs / f"ro_{name}",  # type: ignore[misc]
             )
             code, out = tool.execute(agent=agent_name, task="Attempt mutations")
             self.assertEqual(code, 0)

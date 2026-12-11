@@ -69,7 +69,6 @@ ENVIRONMENT_ERROR = "environment_error"
 HOOK_BLOCKED = "hook_blocked"
 RUNAWAY_GENERATION = "runaway_generation"
 
-PERMISSION_MODES: frozenset[str] = frozenset({"auto", "ask", "read-only"})
 _PERMISSION_MODE_ALIASES: dict[str, str] = {
     "auto": "auto",
     "ask": "ask",

@@ -1363,16 +1363,6 @@ def _read_pending(window: Any, timeout_ms: int | None = None) -> list[str]:
                 pass
 
 
-def _drain_escape_sequence(window: Any, timeout_ms: int | None = None) -> str:
-    """Reads the remainder of an escape sequence without blocking.
-
-    Returns the sequence text including its leading ESC. A bare Escape leaves
-    nothing behind, which is how a lone keypress is told apart from CSI-u and
-    modifyOtherKeys sequences that decode to ordinary characters.
-    """
-    return "\x1b" + "".join(_read_pending(window, timeout_ms=timeout_ms))
-
-
 def _split_escape_events(seq: str) -> list[str]:
     """Splits a drained escape buffer into individual sequences and trailing characters.
 

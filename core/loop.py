@@ -233,7 +233,7 @@ class AgentLoop:
 
         tool_image_parts: list[ContentPart] = []
         tool_image_sources: list[str] = []
-        for call, result in zip(tool_calls, dispatched):
+        for call, result in zip(tool_calls, dispatched, strict=True):
             if result.exit_code == 0 and self.tools.modifies_files(call.name):
                 target_path = call.arguments.get("path")
                 if target_path:
