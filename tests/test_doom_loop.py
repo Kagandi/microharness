@@ -644,6 +644,58 @@ class TestDoomLoopHook(unittest.TestCase):
         self.assertEqual(res.total_steps, 0)
         self.assertEqual(model.step_idx, 0)
 
+    def test_repeated_succeeding_noop_tool_calls_trigger_nudge_then_doom_loop(self):
+        """Invariant: Repeated identical succeeding non-modifier calls (e.g. bash('true')) nudge once then halt as doom_loop."""
+        noop_script = [
+            (
+                "",
+                [ToolCall(id=f"t{i}", name="bash", arguments={"command": "true"})],
+            )
+            for i in range(1, 10)
+        ] + [("Done", [])]
+        model = MockModel(noop_script)
+        harness = Harness(
+            model=model,
+            workspace_dir=self.workspace,
+            runs_dir=self.runs_dir,
+            sandbox=False,
+            verbose=False,
+        )
+        res = harness.run(Task(id="noop_loop", instruction="Check status", max_steps=15))
+        self.assertEqual(res.finish_reason, "doom_loop")
+        self.assertFalse(res.passed)
+        # 5th identical call nudges; 6th blocks and terminates immediately
+        self.assertEqual(res.total_steps, 6)
+        self.assertEqual(model.step_idx, 6)
+
+        # Negative case 1: identical command whose output changes each step must NOT trigger doom_loop
+        counter_file = self.workspace / "counter.txt"
+        counter_file.write_text("0\n", encoding="utf-8")
+        changing_cmd = (
+            "python3 -c \"from pathlib import Path; p=Path('counter.txt'); "
+            'n=int(p.read_text())+1; p.write_text(str(n)); print(n)"'
+        )
+        changing_script = [
+            (f"Poll {i}", [ToolCall(id=f"c{i}", name="bash", arguments={"command": changing_cmd})])
+            for i in range(1, 8)
+        ] + [("Done", [])]
+        harness_ok = Harness(
+            model=MockModel(changing_script),
+            workspace_dir=self.workspace,
+            runs_dir=self.runs_dir,
+            sandbox=False,
+            verbose=False,
+        )
+        res_ok = harness_ok.run(Task(id="changing_output", instruction="Poll", max_steps=15))
+        self.assertEqual(res_ok.finish_reason, "completed")
+        self.assertTrue(res_ok.passed)
+
+        # Negative case 2: repeat_threshold validation rejects booleans and negatives
+        for bad in (-1, True, False):
+            with self.subTest(bad_repeat=bad):
+                with self.assertRaises(ValueError):
+                    make_doom_loop_hook(repeat_threshold=bad)  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()

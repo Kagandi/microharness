@@ -611,7 +611,7 @@ for line in sys.stdin:
                     "id": 4,
                     "method": "session/new",
                     "params": {
-                        "cwd": str(self.ws),
+                        "cwd": str(self.ws.resolve()),
                         "mcpServers": [
                             {"name": "tiny", "command": sys.executable, "args": [str(mcp_script)]}
                         ],
@@ -646,7 +646,7 @@ for line in sys.stdin:
                     "id": 1,
                     "method": "session/new",
                     "params": {
-                        "cwd": str(self.ws),
+                        "cwd": str(self.ws.resolve()),
                         "mcpServers": [
                             {"name": "tiny", "command": sys.executable, "args": [str(mcp_script)]}
                         ],
@@ -676,7 +676,7 @@ for line in sys.stdin:
                     "id": 1,
                     "method": "session/new",
                     "params": {
-                        "cwd": str(self.ws),
+                        "cwd": str(self.ws.resolve()),
                         "mcpServers": [
                             {"type": "http", "name": "remote", "url": "https://example.com/mcp"}
                         ],
@@ -1325,6 +1325,7 @@ for line in sys.stdin:
             )
 
             rpc_calls: list[str] = []
+            terminal_creates: list[dict[str, Any]] = []
             written: dict[str, str] = {}
             updates: list[dict[str, Any]] = []
             while True:
@@ -1345,6 +1346,7 @@ for line in sys.stdin:
                     written[msg["params"]["path"]] = msg["params"]["content"]
                     client.send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
                 elif method == "terminal/create":
+                    terminal_creates.append(dict(msg["params"]))
                     client.send(
                         {"jsonrpc": "2.0", "id": msg["id"], "result": {"terminalId": "term-1"}}
                     )
@@ -1375,6 +1377,17 @@ for line in sys.stdin:
                 ],
             )
             self.assertEqual(written, {str((self.ws / "out.py").resolve()): "x = 1\n"})
+            self.assertEqual(
+                terminal_creates,
+                [
+                    {
+                        "sessionId": sid,
+                        "command": "/bin/bash",
+                        "args": ["-c", "echo hi"],
+                        "cwd": str(self.ws.resolve()),
+                    }
+                ],
+            )
 
             by_call = {
                 u["toolCallId"]: u
@@ -4494,6 +4507,293 @@ class TestAcpSessionFixes(TestAcpServerIntegration):
             self.assertEqual(msgs2, "Recovered after cancel.")
         finally:
             client.close()
+
+    def test_terminal_create_falls_back_to_sh_and_caches_shell(self):
+        """Invariant: When /bin/bash is missing (-32002), terminal/create falls back to /bin/sh and caches it."""
+        model = MockModel(
+            [
+                ("", [ToolCall(id="b1", name="bash", arguments={"command": "echo first"})]),
+                ("", [ToolCall(id="b2", name="bash", arguments={"command": "echo second"})]),
+                ("Done.", []),
+            ]
+        )
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: model),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": 1, "clientCapabilities": {"terminal": True}},
+                }
+            )
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+            client.recv()
+            client.recv()
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Run"}]},
+                }
+            )
+            creates: list[tuple[str, list[str]]] = []
+            while True:
+                msg = client.recv()
+                if msg.get("id") == 3 and "method" not in msg:
+                    resp = msg
+                    break
+                method = msg.get("method")
+                if method == "session/update":
+                    continue
+                if method == "terminal/create":
+                    cmd = msg["params"]["command"]
+                    args = list(msg["params"]["args"])
+                    creates.append((cmd, args))
+                    if cmd == "/bin/bash":
+                        client.send(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "error": {"code": -32002, "message": "Resource not found"},
+                            }
+                        )
+                    else:
+                        client.send(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": {"terminalId": f"t-{len(creates)}"},
+                            }
+                        )
+                elif method == "terminal/wait_for_exit":
+                    client.send({"jsonrpc": "2.0", "id": msg["id"], "result": {"exitCode": 0}})
+                elif method == "terminal/output":
+                    client.send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {"output": "ok\n", "truncated": False},
+                        }
+                    )
+                elif method == "terminal/release":
+                    client.send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+
+            self.assertEqual(resp["result"]["stopReason"], "end_turn")
+            self.assertEqual(
+                creates,
+                [
+                    ("/bin/bash", ["-c", "echo first"]),
+                    ("/bin/sh", ["-c", "echo first"]),
+                    ("/bin/sh", ["-c", "echo second"]),
+                ],
+            )
+        finally:
+            client.close()
+
+    def test_session_load_preserves_session_id_across_multiple_restarts(self):
+        """Invariant: Multiple ACP server restarts with session/load resume from the latest loaded turn."""
+        # Turn 1 on server 1
+        c1 = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: MockModel([("Reply one.", [])])),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            c1.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            c1.recv()
+            c1.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = c1.recv()["result"]["sessionId"]
+            c1.recv()
+            c1.recv()
+            c1.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Turn 1"}]},
+                }
+            )
+            r1, _ = c1.recv_until_id(3)
+            self.assertEqual(r1["result"]["stopReason"], "end_turn")
+            c1.send(
+                {"jsonrpc": "2.0", "id": 4, "method": "session/close", "params": {"sessionId": sid}}
+            )
+            c1.recv_until_id(4)
+        finally:
+            c1.close()
+
+        # Turn 2 on server 2 via session/load
+        c2 = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: MockModel([("Reply two.", [])])),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            c2.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            c2.recv()
+            c2.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/load",
+                    "params": {"sessionId": sid, "cwd": str(self.ws)},
+                }
+            )
+            c2.recv_until_id(2)
+            c2.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Turn 2"}]},
+                }
+            )
+            r2, _ = c2.recv_until_id(3)
+            self.assertEqual(r2["result"]["stopReason"], "end_turn")
+            c2.send(
+                {"jsonrpc": "2.0", "id": 4, "method": "session/close", "params": {"sessionId": sid}}
+            )
+            c2.recv_until_id(4)
+        finally:
+            c2.close()
+
+        # Server 3 reloads and must replay both Turn 1 and Turn 2
+        c3 = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: MockModel([("Reply three.", [])])),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            c3.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            c3.recv()
+            c3.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/load",
+                    "params": {"sessionId": sid, "cwd": str(self.ws)},
+                }
+            )
+            _, load_updates = c3.recv_until_id(2)
+            replayed_user = [
+                n["params"]["update"]["content"]["text"]
+                for n in load_updates
+                if n["params"]["update"].get("sessionUpdate") == "user_message_chunk"
+            ]
+            replayed_agent = [
+                n["params"]["update"]["content"]["text"]
+                for n in load_updates
+                if n["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+            ]
+            self.assertEqual(replayed_user, ["Turn 1", "Turn 2"])
+            self.assertEqual(replayed_agent, ["Reply one.", "Reply two."])
+        finally:
+            c3.close()
+
+    def test_session_affinity_and_reselecting_active_passthrough_model(self):
+        """Invariant: ACP seeds model session affinity from sessionId and allows re-selecting the active model."""
+        from core.acp.rpc import DEFAULT_ACP_MAX_STEPS_PER_TURN
+        from core.model import HttpChatModel
+
+        self.assertEqual(DEFAULT_ACP_MAX_STEPS_PER_TURN, 500)
+        http_model = HttpChatModel(
+            base_url="https://ai-gateway.vercel.sh/v1",
+            model="meta/muse-ember-1.1",
+            api_key="test-key",
+            provider="vercel",
+        )
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(lambda: http_model),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            client.recv()
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            new_resp = client.recv()
+            sid = new_resp["result"]["sessionId"]
+            client.recv()
+            client.recv()
+            self.assertEqual(http_model._session_id, sid)
+
+            # Re-selecting the active pass-through model succeeds cleanly
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": sid,
+                        "configId": "model",
+                        "value": "meta/muse-ember-1.1",
+                    },
+                }
+            )
+            ok_resp, _ = client.recv_until_id(3)
+            self.assertIn("configOptions", ok_resp["result"])
+
+            # Negative case: truly unknown model still fails with -32602
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": sid,
+                        "configId": "model",
+                        "value": "nonexistent/unknown-model",
+                    },
+                }
+            )
+            err_resp, _ = client.recv_until_id(4)
+            self.assertEqual(err_resp["error"]["code"], -32602)
+        finally:
+            client.close()
+
+    def test_load_task_id_sanitizes_paths_and_extracts_session_token(self):
+        """Invariant: _load_task_id prevents path traversal and extracts sess_<id> from full run IDs."""
+        self.assertEqual(
+            AcpServer._load_task_id("acp_sess_357cdfff1e80_20261211_152017_46cf54"),
+            "acp_load_sess_357cdfff1e80",
+        )
+        self.assertEqual(
+            AcpServer._load_task_id("acp_load_sess_357cdfff1e80_20261211_155142_ff4ae0"),
+            "acp_load_sess_357cdfff1e80",
+        )
+        self.assertEqual(AcpServer._load_task_id("../../etc/passwd"), "acp_load_etc_passwd")
+        self.assertNotIn("/", AcpServer._load_task_id("../a/b"))
+        self.assertNotIn("..", AcpServer._load_task_id("../a/b"))
 
 
 if __name__ == "__main__":

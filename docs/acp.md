@@ -79,7 +79,7 @@ If you prefer running directly from the repository without `uv tool install`, al
 | :--- | :--- | :--- |
 | `initialize` | Client → Agent | Negotiates `protocolVersion` (`1`), returns `agentInfo` (`microharness`, package version) and `agentCapabilities` (`loadSession`, `sessionCapabilities.close`, `sessionCapabilities.fork`, `sessionCapabilities.list`, `promptCapabilities.image`, `promptCapabilities.embeddedContext`, `mcpCapabilities.http/sse`). |
 | `session/new` | Client → Agent | Validates an absolute workspace `cwd`, sanitizes client-supplied `mcpServers`, initializes an isolated `Harness` + `AgentLoop` session returning `{sessionId, models, modes, configOptions}`, and emits initial `available_commands_update` and `usage_update` notifications. |
-| `session/load` | Client → Agent | Resumes a persisted session from `runs_dir` (`trace.json` / `trajectory.jsonl` via `load_session`, scanning up to `acp_session_scan_limit` runs), replays text (including `finish` tool summaries), image, and tool call history (preserving recorded tool `exitCode` status and resolved `locations`) via `session/update`, emits `available_commands_update` + `usage_update`, and returns `{models, modes, configOptions}`. |
+| `session/load` | Client → Agent | Resumes a persisted session from `runs_dir` (retaining `sessionId` in the loaded run's `task_id` and `x-session-id` affinity, tail-reading oversized `trajectory.jsonl` / trace headers via `load_session`, scanning up to `acp_session_scan_limit` runs), replays text (including `finish` tool summaries), image, and tool call history (preserving recorded tool `exitCode` status and resolved `locations`) via `session/update`, emits `available_commands_update` + `usage_update`, and returns `{models, modes, configOptions}`. |
 | `session/list` | Client → Agent | Lists active and persisted sessions (supporting optional `cwd` workspace filtering and `cursor` pagination) with `sessionId`, `cwd`, `title`, and ISO-8601 `updatedAt`. |
 | `session/fork` | Client → Agent | Forks an idle active session (optionally sliced at a recorded `checkpointId` and inheriting active model/mode/effort/cache settings) or a persisted session from `runs_dir` into an isolated new `sessionId`, returning `{sessionId, models, modes, configOptions}` and emitting `available_commands_update`, `usage_update`, and `session_info_update`. |
 | `session/set_config_option` | Client → Agent | Dynamically switches session `model`, `thought_level` (adapted to the active model's `reasoning_format`: full `off`..`max` for `openrouter`/`gateway`, `off`..`high` for `standard`/`explicit_none`, omitted for `none`), `mode` (`auto`, `ask`, `read-only`), or `cache_ttl` (adapted to `cache_strategy`: `5m`/`1h`/`off` for `anthropic_block`, `5m`/`off` for `gateway_auto`/`openai_breakpoint`/`implicit`, omitted for `none`) and emits `config_option_update` (plus `usage_update` on model switches; legacy `session/set_model` and `session/set_mode` are also supported). |
@@ -111,7 +111,7 @@ When running with `--permission-mode ask`, `GuardedEnvironment.confirm_action` i
 
 When the client advertises `clientCapabilities.fs.readTextFile`, `clientCapabilities.fs.writeTextFile`, or `clientCapabilities.terminal` (and neither `--sandbox` nor `--docker` is active):
 
-- `AcpClientEnvironment` delegates workspace file reads/writes (`fs/read_text_file`, `fs/write_text_file`) and shell execution (`terminal/create`, `terminal/wait_for_exit`, `terminal/output`, `terminal/kill`, `terminal/release`) to the client.
+- `AcpClientEnvironment` delegates workspace file reads/writes (`fs/read_text_file`, `fs/write_text_file`) and shell execution (`terminal/create` with `command: "/bin/bash", args: ["-c", ...]` and `/bin/sh` fallback on `-32002` resource-not-found, `terminal/wait_for_exit`, `terminal/output`, `terminal/kill`, `terminal/release`) to the client.
 - `Environment.resolve_read_path` / `resolve_path` path-traversal checks and `GuardedEnvironment` (`read-only` / `ask`) checks still execute **before** any client callback is issued, and reads outside the workspace (such as spilled logs or `~/.microharness/skills/`) stay local.
 
 ### Client-Supplied `mcpServers` Trust Boundary
@@ -132,7 +132,7 @@ Operational ACP defaults live in [`core/defaults.json`](https://github.com/Kagan
 | :--- | :--- | :--- |
 | `acp_protocol_version` | `1` | Negotiated ACP protocol version |
 | `acp_request_timeout` | `300.0` | Timeout (seconds) for server-to-client requests |
-| `acp_max_steps_per_turn` | `30` | Default step budget per `session/prompt` turn |
+| `acp_max_steps_per_turn` | `500` | Default step budget per `session/prompt` turn (unified with `tui_max_steps_per_turn`) |
 | `acp_max_sessions` | `32` | Maximum concurrent active sessions per ACP process |
 | `acp_max_message_bytes` | `10485760` | Maximum incoming JSON-RPC frame size (`10 MiB`) |
 | `acp_cancel_join_timeout` | `5.0` | Grace timeout (seconds) when joining worker threads on close/EOF |

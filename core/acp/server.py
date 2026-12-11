@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import sys
 import threading
 import uuid
@@ -145,6 +146,9 @@ class AcpServer:
         task_id: str,
     ) -> AcpSession:
         harness = self._build_harness(cwd, mcp_servers)
+        set_session_id = getattr(getattr(harness, "model", None), "set_session_id", None)
+        if callable(set_session_id):
+            set_session_id(session_id)
         require_finish = bool(getattr(harness, "require_finish_tool", False))
         guard_incomplete = bool(getattr(harness, "guard_incomplete_turns", False))
         env, _, memory, tracer, loop, run_dir = harness._setup_run(
@@ -343,11 +347,12 @@ class AcpServer:
         )
         self._ensure_session_capacity()
 
+        load_task_id = self._load_task_id(session_id)
         session = self._create_session_runtime(
             session_id=session_id,
             cwd=target_cwd,
             mcp_servers=mcp_servers,
-            task_id=f"acp_load_{uuid.uuid4().hex[:8]}",
+            task_id=load_task_id,
         )
         session.memory.restore_messages(
             messages, refresh_system_prompt=session.memory.system_prompt
@@ -363,6 +368,21 @@ class AcpServer:
 
         session.replay_history(messages, tool_exit_codes=tool_exit_codes)
         return session.build_session_state()
+
+    @staticmethod
+    def _load_task_id(session_id: str) -> str:
+        """Builds a safe run ``task_id`` retaining ``session_id`` so subsequent reloads find the newest turn."""
+        clean = session_id.strip()
+        if match := re.search(r"(sess_[A-Za-z0-9]+)", clean):
+            return f"acp_load_{match.group(1)}"
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", clean).strip("._-")
+        if not safe:
+            return "acp_load_session"
+        if safe.startswith("acp_load_"):
+            return safe
+        if safe.startswith("acp_"):
+            return f"acp_load_{safe[4:]}"
+        return f"acp_load_{safe}"
 
     @staticmethod
     def _forked_title(base_title: str | None) -> str | None:

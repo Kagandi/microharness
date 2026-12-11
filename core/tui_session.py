@@ -33,7 +33,7 @@ from core.types import (
 _DEFAULTS = load_defaults()
 DEFAULT_STREAM: bool = bool(_DEFAULTS["stream"])
 STREAM_REDRAW_INTERVAL: float = float(_DEFAULTS["stream_redraw_interval"])
-MAX_STEPS_PER_TURN = 30
+MAX_STEPS_PER_TURN: int = int(_DEFAULTS["tui_max_steps_per_turn"])
 THOUGHT_PREVIEW_CHARS = 80
 ERROR_PREVIEW_CHARS = 60
 

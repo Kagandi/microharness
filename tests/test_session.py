@@ -1091,6 +1091,100 @@ class TestLoadSessionMessagesFallbacks(unittest.TestCase):
         self.assertEqual(meta["finish_reason"], "unknown")
         self.assertEqual(meta["run_id"], "empty")
 
+    def test_oversized_trace_uses_header_and_tail_jsonl_without_loading_full_trace(self):
+        """Invariant: huge trace.json/trajectory.jsonl sessions load via trace header + tail JSONL without full JSON parse."""
+        from unittest.mock import patch
+
+        import core.session as session_mod
+
+        run = self.tmp / "huge_run"
+        run.mkdir()
+        trace_payload = {
+            "task": {"id": "huge_task", "instruction": "", "max_steps": 500},
+            "workspace": "/repo/huge",
+            "started_at": "2026-12-11T15:00:00Z",
+            "finished_at": "2026-12-11T16:00:00Z",
+            "finish_reason": "max_steps_exceeded",
+            "total_steps": 3,
+            "telemetry": {"total_prompt_tokens": 999},
+            "patch_diff": "diff --git a/x b/x\n" + ("+line\n" * 40),
+            "eval_result": {"passed": None, "score": None, "feedback": None},
+            "messages": [{"role": "user", "content": "should_not_be_parsed_from_trace"}],
+            "steps": [{"padding": "x" * 2048}],
+        }
+        (run / "trace.json").write_text(json.dumps(trace_payload, indent=2), encoding="utf-8")
+
+        jsonl_lines = [
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "prompt_messages": [{"role": "user", "content": "first prompt"}],
+                    "model_response": {"content": "step1", "tool_calls": []},
+                    "tool_results": [],
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 2,
+                    "prompt_messages": [
+                        {"role": "user", "content": "first prompt"},
+                        {"role": "assistant", "content": "step1"},
+                        {"role": "user", "content": "follow up"},
+                    ],
+                    "model_response": {
+                        "content": "final answer",
+                        "tool_calls": [
+                            {"id": "c_fail", "name": "bash", "arguments": {"command": "false"}}
+                        ],
+                    },
+                    "tool_results": [{"call_id": "c_fail", "output": "boom", "exit_code": 2}],
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 3,
+                    "prompt_messages": [],
+                    "model_response": {"content": "broken"},
+                    "serialization_error": True,
+                }
+            ),
+            "{truncated_corrupt_tail",
+        ]
+        (run / "trajectory.jsonl").write_text("\n".join(jsonl_lines) + "\n", encoding="utf-8")
+
+        with (
+            patch.object(session_mod, "_TRACE_FULL_READ_MAX_BYTES", 512),
+            patch.object(session_mod, "_TRACE_HEADER_MAX_BYTES", 128),
+            patch.object(session_mod, "_JSONL_TAIL_CHUNK_BYTES", 64),
+            patch.object(
+                session_mod,
+                "_read_json",
+                side_effect=AssertionError("must not read full trace.json"),
+            ),
+            patch.object(
+                session_mod,
+                "_read_jsonl_steps",
+                side_effect=AssertionError("must not read full trajectory.jsonl"),
+            ),
+        ):
+            messages, meta = load_session_messages(run)
+            listed = find_recent_sessions(self.tmp, workspace="/repo/huge", limit=5)
+
+        self.assertEqual(meta["workspace"], "/repo/huge")
+        self.assertEqual(meta["finish_reason"], "max_steps_exceeded")
+        self.assertEqual(meta["total_steps"], 3)
+        self.assertEqual(meta["tool_exit_codes"], {"c_fail": 2})
+        self.assertEqual(
+            [m["content"] for m in messages[:4]],
+            ["first prompt", "step1", "follow up", "final answer"],
+        )
+        self.assertEqual(messages[4]["role"], "tool")
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["task_id"], "huge_task")
+        self.assertEqual(listed[0]["preview"], "first prompt")
+        self.assertEqual(listed[0]["total_steps"], 3)
+        self.assertTrue(listed[0]["matches_workspace"])
+
 
 class TestGuardIncompleteTurns(unittest.TestCase):
     def test_guard_incomplete_turns_nudges_narration_length_and_empty_but_allows_answers(self):
