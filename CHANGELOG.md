@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-11
+
 ### Fixed
 - **Escalation handoff failure visibility & Attempt 2 repair framing (`core/escalation.py`, `benchmarks/harbor.py`, `core/defaults.json`, `docs/configuration.md`, `tests/test_escalation.py`, `tests/test_harbor.py`):**
   - Added `truncate_preserving_matching_lines` in `core/escalation.py` and `format_harbor_output_preview` (`harbor_output_preview_chars = 4000`) in `benchmarks/harbor.py` so oversized Harbor/test outputs drop pre-grade noise and pin every unique failing test header (`[verifier] ✗`, `FAILED `, `--- FAIL:`, `FAIL\t`) up top instead of slicing out middle test failures.
