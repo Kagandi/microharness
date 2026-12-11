@@ -55,6 +55,12 @@ microharness/
 │   ├── commands.py             # Custom slash commands & slash-input resolution
 │   ├── discovery.py            # Hierarchical resource discovery & @file-tagging
 │   ├── interactive.py          # Command router shared by the CLI session & the TUI
+│   ├── acp/                    # Zero-dependency Agent Client Protocol (ACP) stdio server
+│   │   ├── __init__.py         # Backwards-compatible facade re-exports (`core.acp`)
+│   │   ├── rpc.py              # JSON-RPC 2.0 transport, protocol constants & payload sanitizers
+│   │   ├── env.py              # Client-bridged AcpClientEnvironment & tool hook helpers
+│   │   ├── session.py          # Per-session ACP runtime, config options & history replay
+│   │   └── server.py           # Multi-session AcpServer & declarative RPC routing
 │   ├── session.py              # Step driver, session index, resumption & trace reconstruction
 │   ├── loop.py                 # Native tool-calling loop (~40 lines)
 │   ├── evaluator.py            # Automated graders (CommandTestEvaluator, FileContentEvaluator)
