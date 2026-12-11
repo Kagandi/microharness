@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import shlex
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from core.defaults import load_defaults
-from core.types import EvalResult, StepTrace, render_content_text
-from core.usage import RunAttribution, TokenUsage, sum_reported_costs
+from core.types import EvalResult, RunResult, StepTrace, Task, render_content_text
+from core.usage import RunAttribution, TokenUsage, sum_reported_costs, summarize_run_cost
+
+if TYPE_CHECKING:
+    from core.checkpoints import CheckpointManager
+    from core.environment import Environment
+    from core.evaluator import Evaluator
+    from core.memory import Memory
+    from core.tracer import Tracer
 
 _DEFAULTS = load_defaults()
 DEFAULT_MAX_HANDOFF_DIFF_CHARS: int = int(_DEFAULTS["escalate_max_handoff_diff_chars"])
@@ -286,4 +295,366 @@ def combine_attempt_attributions(
         total_cost_usd=sum_reported_costs([first.total_cost_usd, second.total_cost_usd]),
         parent_cost_usd=sum_reported_costs([first.parent_cost_usd, second.parent_cost_usd]),
         subagent_cost_usd=sum_reported_costs([first.subagent_cost_usd, second.subagent_cost_usd]),
+    )
+
+
+@dataclass(frozen=True)
+class AttemptMetrics:
+    """Captured per-attempt execution outcome, telemetry, and workspace artifacts."""
+
+    finish_reason: str
+    steps: Sequence[StepTrace]
+    duration_s: float
+    eval_result: EvalResult | None
+    patch_diff: str | None
+    attribution: RunAttribution
+    subagent_steps: int
+    rate_limit_wait_s: float
+    cache_stats: dict[str, Any]
+    start_cost: float | None
+
+
+def evaluate_run(
+    evaluator: Evaluator | None,
+    env: Environment,
+    steps: Sequence[StepTrace],
+    *,
+    verbose: bool = True,
+) -> EvalResult | None:
+    """Grades a finished run when an evaluator is configured."""
+    if evaluator is None:
+        return None
+    if verbose:
+        print(f"\n{'=' * 20} Running Evaluation {'=' * 20}")
+    result = evaluator.evaluate(env, list(steps))
+    if verbose:
+        emoji = "✅" if result.passed else "❌"
+        print(f"{emoji} Evaluation Passed: {result.passed} (Score: {result.score})")
+        print(f"Feedback: {result.feedback.strip()}")
+    return result
+
+
+def write_run_patch(
+    patch_diff: str | None,
+    run_dir: Path,
+    *,
+    verbose: bool = True,
+) -> str | None:
+    """Persists the workspace diff next to the trace, returning its path."""
+    if not patch_diff:
+        return None
+    patch_file = run_dir / "patch.diff"
+    patch_file.write_text(patch_diff, encoding="utf-8")
+    if verbose:
+        print(f"📦 Git patch saved to: {patch_file}")
+    return str(patch_file)
+
+
+def snapshot_subagent_usage(
+    subagent_tool: Any,
+) -> tuple[int, TokenUsage | None, float | None]:
+    """Reads cumulative step, token, and cost telemetry from an active SubagentTool."""
+    if subagent_tool is None or not hasattr(subagent_tool, "total_usage"):
+        return 0, None, None
+    steps = int(getattr(subagent_tool, "total_steps", 0) or 0)
+    usage = getattr(subagent_tool, "total_usage", None)
+    cost = (
+        float(getattr(subagent_tool, "total_cost_usd", 0.0) or 0.0)
+        if getattr(subagent_tool, "has_reported_cost", False)
+        else None
+    )
+    return steps, usage, cost
+
+
+def make_attempt_cost_getter(
+    steps_getter: Callable[[], Sequence[StepTrace]],
+    cache_stats_getter: Callable[[], dict[str, Any]],
+    subagent_tool: Any,
+    step_offset: int,
+    attempt_start_cost: float | None,
+) -> Callable[[], float | None]:
+    """Builds a live attempt-scoped USD spend callback combining parent and subagent costs."""
+
+    def _cost() -> float | None:
+        _, _, sub_cost = snapshot_subagent_usage(subagent_tool)
+        return summarize_run_cost(
+            (step.usage for step in steps_getter()[step_offset:]),
+            cache_stats_getter(),
+            start_cost_usd=attempt_start_cost,
+            subagent_cost_usd=sub_cost,
+        )
+
+    return _cost
+
+
+def bind_subagent_budget(
+    subagent_tool: Any,
+    attempt_cost_fn: Callable[[], float | None],
+    budget_usd: float | None,
+) -> None:
+    """Binds a remaining USD cost callback onto ``subagent_tool`` (or clears it)."""
+    if subagent_tool is None or not hasattr(subagent_tool, "remaining_cost_getter"):
+        return
+    if budget_usd is None:
+        subagent_tool.remaining_cost_getter = None
+        return
+
+    def _remaining_subagent_cost() -> float | None:
+        spent = attempt_cost_fn()
+        if spent is None:
+            return budget_usd
+        return max(0.0, budget_usd - spent)
+
+    subagent_tool.remaining_cost_getter = _remaining_subagent_cost
+
+
+def reset_subagent_for_escalation(subagent_tool: Any, memory: Memory) -> None:
+    """Resets subagent counters and rebinds memory callbacks for Attempt 2."""
+    if subagent_tool is None or not hasattr(subagent_tool, "total_usage"):
+        return
+    subagent_tool.total_usage = TokenUsage()
+    subagent_tool.total_steps = 0
+    subagent_tool.total_cost_usd = 0.0
+    subagent_tool.has_reported_cost = False
+    subagent_tool.max_context_tokens_getter = lambda: memory.max_context_tokens
+    subagent_tool.trigger_ratio = memory.trigger_ratio
+    subagent_tool.on_file_modified = memory.record_modified_file
+
+
+def check_escalation_guards(
+    reason: str | None,
+    *,
+    attempt1_cost_usd: float | None,
+    max_cost_usd: float | None,
+    deadline: float | None,
+    now: float,
+    log_fn: Callable[[str], None],
+) -> tuple[str | None, float | None]:
+    """Enforces cost-limit and deadline guards before launching an escalated Attempt 2."""
+    remaining_cost_budget: float | None = max_cost_usd
+    if reason is not None and max_cost_usd is not None:
+        if attempt1_cost_usd is not None and attempt1_cost_usd >= max_cost_usd:
+            log_fn(
+                f"\n⚠️ Escalation skipped ({reason}): "
+                f"max_cost_usd=${max_cost_usd:.4f} already reached "
+                f"(${attempt1_cost_usd:.4f} spent in Attempt 1)."
+            )
+            return None, remaining_cost_budget
+        if attempt1_cost_usd is not None:
+            remaining_cost_budget = round(max(0.0, max_cost_usd - attempt1_cost_usd), 10)
+
+    if reason is not None and deadline is not None and now >= deadline:
+        log_fn(f"\n⚠️ Escalation skipped ({reason}): task timeout already reached.")
+        return None, remaining_cost_budget
+
+    return reason, remaining_cost_budget
+
+
+def reset_workspace_for_escalation(
+    env: Environment,
+    task: Task,
+    *,
+    use_sandbox: bool,
+    initial_git_head: str | None,
+    checkpoint_mgr: CheckpointManager | None,
+) -> None:
+    """Restores the workspace to its pre-Attempt-1 state when ``escalate_clean_workspace`` is on."""
+    if use_sandbox and initial_git_head:
+        code, obj_type = env.execute_bash(f"git cat-file -t {shlex.quote(initial_git_head)}")
+        if code == 0 and obj_type.strip() == "commit":
+            env.execute_bash(
+                f"git reset --hard {shlex.quote(initial_git_head)} && git clean -fd -e .logs"
+            )
+            if task.initial_files:
+                env.populate_files(task.initial_files)
+            return
+
+    if checkpoint_mgr is not None and checkpoint_mgr.has_checkpoints:
+        checkpoint_mgr.undo()
+    if task.initial_files:
+        env.populate_files(task.initial_files)
+
+
+def merge_escalated_attempts(
+    *,
+    first: AttemptMetrics,
+    second: AttemptMetrics,
+    escalated_from: str,
+    escalated_to: str,
+    base_effort: str | None,
+    esc_effort: str | None,
+) -> tuple[RunAttribution, int, float, list[dict[str, Any]]]:
+    """Combines Attempt 1 and Attempt 2 attributions and builds per-attempt trace metadata."""
+    first_passed = (
+        first.eval_result.passed if first.eval_result else (first.finish_reason == "completed")
+    )
+    second_passed = (
+        second.eval_result.passed if second.eval_result else (second.finish_reason == "completed")
+    )
+    combined_attr = combine_attempt_attributions(first.attribution, second.attribution)
+    total_sub_steps = first.subagent_steps + second.subagent_steps
+    total_rl_wait = first.rate_limit_wait_s + second.rate_limit_wait_s
+    attempts_meta = [
+        AttemptSummary(
+            attempt=1,
+            model=escalated_from,
+            reasoning_effort=base_effort,
+            finish_reason=first.finish_reason,
+            passed=first_passed,
+            steps=len(first.steps),
+            duration_s=first.duration_s,
+            attribution=first.attribution,
+            subagent_steps=first.subagent_steps,
+            rate_limit_wait_s=first.rate_limit_wait_s,
+        ).to_trace_dict(),
+        AttemptSummary(
+            attempt=2,
+            model=escalated_to,
+            reasoning_effort=esc_effort,
+            finish_reason=second.finish_reason,
+            passed=second_passed,
+            steps=len(second.steps),
+            duration_s=second.duration_s,
+            attribution=second.attribution,
+            subagent_steps=second.subagent_steps,
+            rate_limit_wait_s=second.rate_limit_wait_s,
+        ).to_trace_dict(),
+    ]
+    return combined_attr, total_sub_steps, total_rl_wait, attempts_meta
+
+
+def build_run_telemetry(
+    *,
+    cache_stats: Mapping[str, Any],
+    attribution: RunAttribution,
+    total_steps: int,
+    subagent_steps: int,
+    compactions: int,
+    start_cost: float | None,
+    escalated: bool = False,
+    escalation_reason: str | None = None,
+    escalated_from: str | None = None,
+    escalated_to: str | None = None,
+    attempts_meta: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Builds the ``trace.json`` telemetry payload preserving parent/subagent/escalation breakdowns."""
+    telemetry: dict[str, Any] = dict(cache_stats)
+    telemetry["total_prompt_tokens"] = attribution.total_usage.prompt_tokens
+    telemetry["total_completion_tokens"] = attribution.total_usage.completion_tokens
+    telemetry["total_cached_tokens"] = attribution.total_usage.cached_tokens
+    telemetry["cache_hit_rate_pct"] = attribution.total_usage.cache_hit_rate_pct
+    telemetry["compactions"] = compactions
+    if attribution.total_cost_usd is not None:
+        telemetry["total_cost_usd"] = attribution.total_cost_usd
+    elif start_cost is not None or escalated:
+        telemetry.pop("total_cost_usd", None)
+
+    parent_meta: dict[str, Any] = {
+        "steps": total_steps,
+        **attribution.parent_usage.as_dict(),
+    }
+    if attribution.parent_cost_usd is not None:
+        parent_meta["total_cost_usd"] = attribution.parent_cost_usd
+    subagent_meta: dict[str, Any] = {
+        "steps": subagent_steps,
+        **attribution.subagent_usage.as_dict(),
+    }
+    if attribution.subagent_cost_usd is not None:
+        subagent_meta["total_cost_usd"] = attribution.subagent_cost_usd
+    telemetry["parent"] = parent_meta
+    telemetry["subagents"] = subagent_meta
+
+    if escalated:
+        telemetry["escalated"] = True
+        telemetry["escalation_reason"] = escalation_reason
+        telemetry["escalated_from"] = escalated_from
+        telemetry["escalated_to"] = escalated_to
+        if attempts_meta is not None:
+            telemetry["attempts"] = [dict(item) for item in attempts_meta]
+    return telemetry
+
+
+def finalize_run_result(
+    *,
+    task: Task,
+    env: Environment,
+    tracer: Tracer,
+    run_dir: Path,
+    duration_s: float,
+    finish_reason: str,
+    eval_result: EvalResult | None,
+    patch_diff: str | None,
+    attribution: RunAttribution,
+    cache_stats: Mapping[str, Any],
+    start_cost: float | None,
+    subagent_steps: int,
+    rate_limit_wait_s: float,
+    effective_max_cost: float | None = None,
+    escalated: bool = False,
+    escalation_reason: str | None = None,
+    escalated_from: str | None = None,
+    escalated_to: str | None = None,
+    attempts_meta: Sequence[Mapping[str, Any]] | None = None,
+    verbose: bool = True,
+) -> RunResult:
+    """Writes patch/trace artifacts and constructs the final ``RunResult``."""
+    total_steps = len(tracer.steps)
+    patch_path = write_run_patch(patch_diff, run_dir, verbose=verbose)
+
+    if effective_max_cost is not None and attribution.total_cost_usd is None:
+        tracer.log(
+            f"\n⚠️ max_cost_usd=${effective_max_cost:.4f} was configured, "
+            "but no provider cost telemetry was reported; spend limit was not triggered."
+        )
+
+    trace_telemetry = build_run_telemetry(
+        cache_stats=cache_stats,
+        attribution=attribution,
+        total_steps=total_steps,
+        subagent_steps=subagent_steps,
+        compactions=sum(1 for step in tracer.steps if step.compaction_applied),
+        start_cost=start_cost,
+        escalated=escalated,
+        escalation_reason=escalation_reason,
+        escalated_from=escalated_from,
+        escalated_to=escalated_to,
+        attempts_meta=attempts_meta,
+    )
+    json_trace_path, _ = tracer.finalize(
+        finish_reason=finish_reason,
+        eval_result=eval_result,
+        patch_diff=patch_diff,
+        telemetry=trace_telemetry,
+    )
+
+    passed = eval_result.passed if eval_result else (finish_reason == "completed")
+    score = eval_result.score if eval_result else (1.0 if passed else 0.0)
+
+    return RunResult(
+        task_id=task.id,
+        passed=passed,
+        score=score,
+        total_steps=total_steps,
+        duration_s=duration_s,
+        finish_reason=finish_reason,
+        trace_path=str(json_trace_path),
+        workspace_path=str(env.workspace_dir),
+        eval_result=eval_result,
+        patch_path=patch_path,
+        prompt_tokens=attribution.total_usage.prompt_tokens,
+        completion_tokens=attribution.total_usage.completion_tokens,
+        cached_tokens=attribution.total_usage.cached_tokens,
+        cache_hit_rate_pct=attribution.total_usage.cache_hit_rate_pct,
+        rate_limit_wait_s=rate_limit_wait_s,
+        total_cost_usd=attribution.total_cost_usd,
+        subagent_steps=subagent_steps,
+        subagent_prompt_tokens=attribution.subagent_usage.prompt_tokens,
+        subagent_completion_tokens=attribution.subagent_usage.completion_tokens,
+        subagent_cached_tokens=attribution.subagent_usage.cached_tokens,
+        parent_cost_usd=attribution.parent_cost_usd,
+        subagent_cost_usd=attribution.subagent_cost_usd,
+        escalated=escalated,
+        escalation_reason=escalation_reason if escalated else None,
+        escalated_from=escalated_from,
+        escalated_to=escalated_to,
     )
