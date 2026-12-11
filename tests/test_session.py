@@ -474,6 +474,162 @@ class TestRunSteps(unittest.TestCase):
             self.assertTrue(ok_free.finished)
             self.assertEqual(ok_free.reason, "completed")
 
+    def test_propagate_interrupts_runs_cleanup_and_reraises_cancel_and_keyboard_interrupt(self):
+        """Invariant: propagate_interrupts=True restores stream, finishes stream step, and runs POST_TURN before re-raising."""
+        from core.environment import Environment
+        from core.hooks import POST_TURN, HookRegistry
+        from core.loop import AgentLoop
+        from core.memory import Memory
+        from core.protocols import ModelCancelledError
+        from core.session import INTERRUPTED
+        from core.tools import ToolRegistry
+
+        post_events: list[tuple[int, dict]] = []
+
+        class _PostHook:
+            name = "post"
+            event = POST_TURN
+
+            def matches(self, ctx) -> bool:
+                return True
+
+            def run(self, ctx):
+                post_events.append((ctx.step_index, dict(ctx.metadata)))
+                return None
+
+        class _StreamSpy:
+            def __init__(self) -> None:
+                self.finished_calls = 0
+
+            def __call__(self, event) -> None:
+                return None
+
+            def finish_step(self) -> bool:
+                self.finished_calls += 1
+                return False
+
+        for exc_cls, expected_reason in (
+            (ModelCancelledError, INTERRUPTED),
+            (KeyboardInterrupt, INTERRUPTED),
+        ):
+            post_events.clear()
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                env = Environment(workspace_dir=Path(tmp_dir))
+                hooks = HookRegistry([_PostHook()])
+                loop = AgentLoop(
+                    model=MockModel([]),
+                    memory=Memory(system_prompt="sys", user_prompt="go"),
+                    tools=ToolRegistry(env=env, hooks=hooks),
+                    hooks=hooks,
+                )
+                prev_stream = object()
+                loop.on_stream = prev_stream  # type: ignore[assignment]
+                stream_spy = _StreamSpy()
+
+                def _raising_step(*, step_index: int):
+                    raise exc_cls("stop")
+
+                loop.step = _raising_step  # type: ignore[method-assign]
+
+                with self.assertRaises(exc_cls):
+                    run_steps(
+                        MockModel([]),
+                        loop,
+                        FakeTracer(),
+                        start_step=2,
+                        max_steps=5,
+                        propagate_interrupts=True,
+                        on_stream=stream_spy,
+                    )
+                self.assertEqual(stream_spy.finished_calls, 1)
+                self.assertIs(loop.on_stream, prev_stream)
+                self.assertEqual(post_events, [(2, {})])
+
+                # Negative case: propagate_interrupts=False returns INTERRUPTED cleanly
+                post_events.clear()
+                outcome = run_steps(
+                    MockModel([]),
+                    loop,
+                    FakeTracer(),
+                    start_step=2,
+                    max_steps=5,
+                    propagate_interrupts=False,
+                    on_stream=stream_spy,
+                )
+                self.assertFalse(outcome.finished)
+                self.assertEqual(outcome.reason, expected_reason)
+                self.assertEqual(outcome.next_step, 2)
+                self.assertEqual(post_events, [(2, {"reason": INTERRUPTED, "finished": False})])
+
+    def test_step_retry_counter_resets_after_each_successful_step(self):
+        """Invariant: transient step failures reset their retry counter once a step succeeds."""
+        loop = MagicMock()
+        loop.step.side_effect = [
+            RuntimeError("flaky 1"),
+            (False, _trace("step 1")),
+            RuntimeError("flaky 2"),
+            (True, _trace("step 2")),
+        ]
+        tracer = FakeTracer()
+
+        with patch("time.sleep") as sleep:
+            outcome = run_steps(
+                MockModel([]),
+                loop,
+                tracer,
+                start_step=1,
+                max_steps=5,
+                max_retries=1,
+                retry_delay=1.5,
+            )
+
+        self.assertTrue(outcome.finished)
+        self.assertEqual(outcome.reason, "completed")
+        self.assertEqual(outcome.next_step, 3)
+        self.assertEqual(len(tracer.steps), 2)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1.5, 1.5])
+
+    def test_stopped_environment_aborts_before_step_without_post_turn_hook(self):
+        """Invariant: an already-stopped environment fails pre-turn with ENVIRONMENT_ERROR."""
+        from core.hooks import POST_TURN, HookRegistry
+        from core.loop import AgentLoop
+        from core.memory import Memory
+        from core.session import ENVIRONMENT_ERROR
+        from core.tools import ToolRegistry
+
+        post_calls = 0
+
+        class _PostHook:
+            name = "post"
+            event = POST_TURN
+
+            def matches(self, ctx) -> bool:
+                return True
+
+            def run(self, ctx):
+                nonlocal post_calls
+                post_calls += 1
+                return None
+
+        class _StoppedEnv:
+            is_running = False
+
+        hooks = HookRegistry([_PostHook()])
+        loop = AgentLoop(
+            model=MockModel([]),
+            memory=Memory(system_prompt="sys", user_prompt="go"),
+            tools=ToolRegistry(env=_StoppedEnv(), hooks=hooks),  # type: ignore[arg-type]
+            hooks=hooks,
+        )
+        tracer = FakeTracer()
+
+        outcome = run_steps(MockModel([]), loop, tracer, start_step=3, max_steps=5)
+        self.assertFalse(outcome.finished)
+        self.assertEqual(outcome.reason, ENVIRONMENT_ERROR)
+        self.assertEqual(outcome.next_step, 3)
+        self.assertEqual(post_calls, 0)
+        self.assertTrue(any(ENVIRONMENT_ERROR in line for line in tracer.logs))
+
 
 class TestSessionResolution(unittest.TestCase):
     def setUp(self):
