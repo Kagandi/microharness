@@ -898,6 +898,118 @@ class TestCodeMode(unittest.TestCase):
         self.assertIn("timed out", res2["output"])
         self.assertEqual(dispatched_tools, ["code_mode", "read_file", "mcp_call", "code_mode"])
 
+    def test_normalize_code_mode_result_variants_and_spawn_failure_cleanup(self):
+        """Invariant: _normalize_code_mode_result formats empty/timeout/error outputs deterministically and spawn failures still run prepared.cleanup()."""
+        from core.code_mode import _normalize_code_mode_result
+
+        self.assertEqual(
+            _normalize_code_mode_result(0, "   \n", timed_out=False, timeout=5.0),
+            (0, "(code_mode completed with no output; use print(...) to return results)"),
+        )
+        self.assertEqual(
+            _normalize_code_mode_result(2, "   \n", timed_out=False, timeout=5.0),
+            (2, ""),
+        )
+        self.assertEqual(
+            _normalize_code_mode_result(0, "  hello\n", timed_out=False, timeout=5.0),
+            (0, "hello"),
+        )
+        self.assertEqual(
+            _normalize_code_mode_result(124, "partial line\n", timed_out=True, timeout=1.5),
+            (124, "partial line\n[code_mode timed out after 1.5 seconds]"),
+        )
+        self.assertEqual(
+            _normalize_code_mode_result(124, "", timed_out=True, timeout=1.5),
+            (124, "[code_mode timed out after 1.5 seconds]"),
+        )
+
+        reg = ToolRegistry(self.env)
+        provider = CodeModeToolProvider(lambda: reg, bridge="stdio")
+        provider.startup(self.env)
+        sandbox_tmp = self.temp_dir / "cm_cleanup_dir"
+        sandbox_tmp.mkdir()
+        prepared = PreparedSandboxCommand(
+            backend="host",
+            cmd=[sys.executable, "-c", "pass"],
+            env={},
+            cwd=str(self.env.workspace_dir),
+            _temp_dir=sandbox_tmp,
+        )
+        try:
+            with patch("core.code_mode.subprocess.Popen", side_effect=OSError("spawn failed")):
+                with self.assertRaises(OSError):
+                    _execute_stdio_code_mode(
+                        prepared,
+                        provider.get_dispatcher(),
+                        code="print(1)",
+                        helpers=(),
+                        timeout=1.0,
+                    )
+            self.assertFalse(sandbox_tmp.exists())
+        finally:
+            provider.teardown()
+
+    def test_stdio_bridge_ignores_malformed_json_and_notifications_before_valid_rpc(self):
+        """Invariant: malformed JSON lines, notifications, and unauthorized RPCs do not break subsequent valid JSON-RPC calls."""
+        import io
+
+        from core.code_mode import _StdioProcessSession
+
+        reg = ToolRegistry(self.env)
+        reg.register(ReadFileTool(self.env))
+        provider = CodeModeToolProvider(lambda: reg, bridge="stdio")
+        provider.startup(self.env)
+        try:
+            dispatcher = provider.get_dispatcher()
+
+            class _PipeProc:
+                def __init__(self, stdout_text: str):
+                    self.stdin = io.StringIO()
+                    self.stdout = io.StringIO(stdout_text)
+                    self.stderr = io.StringIO("")
+
+            rpc_input = (
+                "\n".join(
+                    [
+                        "{not-json",
+                        json.dumps({"jsonrpc": "2.0", "method": "noop"}),
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "method": "tools/list",
+                                "params": {"token": "wrong"},
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 2,
+                                "method": "tools/list",
+                                "params": {"token": dispatcher._token},
+                            }
+                        ),
+                    ]
+                )
+                + "\n"
+            )
+            fake_proc = _PipeProc(rpc_input)
+            session = _StdioProcessSession(fake_proc, dispatcher)  # type: ignore[arg-type]
+            session.start()
+            session.join_threads()
+
+            responses = [
+                json.loads(line) for line in fake_proc.stdin.getvalue().splitlines() if line.strip()
+            ]
+            self.assertEqual(len(responses), 2)
+            self.assertEqual(responses[0]["id"], 1)
+            self.assertEqual(responses[0]["error"]["code"], -32001)
+            self.assertEqual(responses[1]["id"], 2)
+            self.assertEqual([t["name"] for t in responses[1]["result"]["tools"]], ["read_file"])
+            session.close()
+        finally:
+            provider.teardown()
+
 
 if __name__ == "__main__":
     unittest.main()
