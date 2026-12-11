@@ -32,10 +32,6 @@ def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _hmac(key: bytes, data: str) -> bytes:
-    return hmac.new(key, data.encode("utf-8"), hashlib.sha256).digest()
-
-
 def _signing_key(secret_key: str, date_stamp: str, region: str, service: str) -> bytes:
     key = ("AWS4" + secret_key).encode("utf-8")
     for value in (date_stamp, region, service, "aws4_request"):

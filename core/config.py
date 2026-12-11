@@ -21,7 +21,6 @@ from typing import Any, Callable, Mapping
 from core.defaults import get_default, load_defaults
 from core.hooks import parse_hook_specs
 from core.tools import DEFAULT_MAX_TOOL_TOKENS
-from core.types import PERMISSION_MODES as PERMISSION_MODES
 from core.types import normalize_permission_mode as normalize_permission_mode
 
 DEFAULT_MAX_CONTEXT_TOKENS: int = int(get_default("max_context_tokens"))
