@@ -619,6 +619,29 @@ class Tracer:
                 f"- **Subagents**: {sub_steps} steps "
                 f"({sub_usage.prompt_tokens:,} in / {sub_usage.completion_tokens:,} out{sub_cost_tag})"
             )
+        if isinstance(self.telemetry, dict) and self.telemetry.get("escalated"):
+            esc_reason = self.telemetry.get("escalation_reason") or "unknown"
+            esc_from = self.telemetry.get("escalated_from") or "base"
+            esc_to = self.telemetry.get("escalated_to") or "escalated"
+            lines.append(
+                f"- **Escalated**: `True` (reason: `{esc_reason}`, `{esc_from}` -> `{esc_to}`)"
+            )
+            attempts = self.telemetry.get("attempts")
+            if isinstance(attempts, list):
+                for att in attempts:
+                    if not isinstance(att, dict):
+                        continue
+                    att_num = att.get("attempt", "?")
+                    att_reason = att.get("finish_reason", "")
+                    att_steps = att.get("steps", 0)
+                    att_prompt = int(att.get("prompt_tokens", 0) or 0)
+                    att_comp = int(att.get("completion_tokens", 0) or 0)
+                    att_cost = extract_reported_cost(att)
+                    att_cost_tag = f", ${att_cost:.4f}" if att_cost is not None else ""
+                    lines.append(
+                        f"  - **Attempt {att_num}**: `{att_reason}` ({att_steps} steps, "
+                        f"{att_prompt:,} in / {att_comp:,} out{att_cost_tag})"
+                    )
 
         if self.eval_result:
             verdict = "PASSED" if self.eval_result.passed else "FAILED"

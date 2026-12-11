@@ -29,6 +29,51 @@ DEFAULT_TRIGGER_RATIO: float = float(get_default("trigger_ratio"))
 DEFAULT_SUBAGENT_MAX_STEPS: int | None = get_default("subagent_max_steps")
 DEFAULT_MAX_COST_USD: float | None = get_default("max_cost_usd")
 DEFAULT_MAX_COMPLETION_TOKENS: int | None = get_default("max_completion_tokens")
+DEFAULT_ESCALATE_MODEL: str | dict[str, Any] | None = get_default("escalate_model")
+DEFAULT_ESCALATE_REASONING_EFFORT: str | None = get_default("escalate_reasoning_effort")
+DEFAULT_ESCALATE_ON: tuple[str, ...] = tuple(get_default("escalate_on"))
+DEFAULT_ESCALATE_CLEAN_WORKSPACE: bool = bool(get_default("escalate_clean_workspace"))
+DEFAULT_ESCALATE_MAX_HANDOFF_DIFF_CHARS: int = int(get_default("escalate_max_handoff_diff_chars"))
+DEFAULT_ESCALATE_MAX_HANDOFF_OUTPUT_CHARS: int = int(
+    get_default("escalate_max_handoff_output_chars")
+)
+
+ESCALATION_TRIGGERS: frozenset[str] = frozenset(
+    {
+        "doom_loop",
+        "max_steps_exceeded",
+        "runaway_generation",
+        "finish_gate_blocked",
+        "eval_failed",
+        "hook_blocked",
+        "timeout",
+        "cost_limit",
+        "error",
+        "environment_error",
+        "interrupted",
+        "rate_limited",
+    }
+)
+_ESCALATION_TRIGGER_ALIASES: dict[str, str] = {
+    "doom_loop": "doom_loop",
+    "max_steps": "max_steps_exceeded",
+    "max_steps_exceeded": "max_steps_exceeded",
+    "runaway": "runaway_generation",
+    "runaway_generation": "runaway_generation",
+    "finish_gate": "finish_gate_blocked",
+    "finish_gate_blocked": "finish_gate_blocked",
+    "eval_fail": "eval_failed",
+    "eval_failed": "eval_failed",
+    "hook_blocked": "hook_blocked",
+    "timeout": "timeout",
+    "cost_limit": "cost_limit",
+    "error": "error",
+    "environment_error": "environment_error",
+    "interrupted": "interrupted",
+    "user_cancelled": "interrupted",
+    "cancelled": "interrupted",
+    "rate_limited": "rate_limited",
+}
 
 GLOBAL_CONFIG_FILENAME = "config.json"
 PROJECT_CONFIG_RELPATH = ".microharness/config.json"
@@ -302,6 +347,91 @@ def _coerce_string_list(raw: Any, name: str) -> list[str]:
     return out
 
 
+def _parse_non_negative_int(
+    raw: Any,
+    name: str,
+    *,
+    default: int,
+    treat_empty_as_default: bool = False,
+) -> int:
+    """Validates a non-negative integer config value (rejecting booleans and floats)."""
+    if raw is None or (treat_empty_as_default and raw == ""):
+        return default
+    if isinstance(raw, bool) or isinstance(raw, float):
+        raise ValueError(f"Unsupported {name}: {raw!r}. Must be a non-negative integer.")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Unsupported {name}: {raw!r}. Must be a non-negative integer.") from exc
+    if value < 0:
+        raise ValueError(f"Unsupported {name}: {value}. Must be a non-negative integer.")
+    return value
+
+
+def normalize_escalate_model(raw: Any) -> str | dict[str, Any] | None:
+    """Normalizes an ``escalate_model`` config value to a model spec string, dict, or ``None``."""
+    if raw is None:
+        return None
+    if isinstance(raw, Mapping):
+        cleaned_map = dict(raw)
+        return cleaned_map or None
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned or cleaned.lower() in DISABLED_VALUES:
+            return None
+        return cleaned
+    raise ValueError(
+        f"Unsupported escalate_model: {raw!r}. Must be a model string, spec object, or null."
+    )
+
+
+def normalize_escalate_on(
+    raw: Any,
+    *,
+    default: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Normalizes ``escalate_on`` triggers to canonical failure/finish_reason names."""
+    if raw is None:
+        return tuple(default) if default is not None else DEFAULT_ESCALATE_ON
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            stripped = stripped[1:-1].strip()
+        if not stripped or stripped.lower() in DISABLED_VALUES:
+            return ()
+        items = [part.strip() for part in stripped.split(",") if part.strip()]
+    elif isinstance(raw, Iterable) and not isinstance(raw, (bytes, Mapping)):
+        items = []
+        for entry in raw:
+            if not isinstance(entry, str):
+                raise ValueError(
+                    f"Unsupported escalate_on entry: {entry!r}. Must be a string trigger name."
+                )
+            cleaned = entry.strip()
+            if cleaned:
+                items.append(cleaned)
+    else:
+        raise ValueError(
+            f"Unsupported escalate_on: {raw!r}. Must be a list of trigger names or comma-separated string."
+        )
+
+    if len(items) == 1 and items[0].lower() in DISABLED_VALUES:
+        return ()
+
+    normalized: list[str] = []
+    for item in items:
+        key = item.strip().lower().replace("-", "_").replace(" ", "_")
+        if key in DISABLED_VALUES:
+            continue
+        canonical = _ESCALATION_TRIGGER_ALIASES.get(key)
+        if canonical is None:
+            valid = ", ".join(sorted(ESCALATION_TRIGGERS))
+            raise ValueError(f"Unsupported escalate_on trigger: {item!r}. Valid options: {valid}.")
+        if canonical not in normalized:
+            normalized.append(canonical)
+    return tuple(normalized)
+
+
 @dataclass(frozen=True)
 class HarnessConfig:
     """Settings a caller may supply explicitly. ``None`` means "not specified"."""
@@ -343,6 +473,12 @@ class HarnessConfig:
     docker_cpus: float | None = None
     docker_pids_limit: int | None = None
     stream: bool | None = None
+    escalate_model: str | Mapping[str, Any] | None = None
+    escalate_reasoning_effort: str | None = None
+    escalate_on: Sequence[str] | str | None = None
+    escalate_clean_workspace: bool | None = None
+    escalate_max_handoff_diff_chars: int | None = None
+    escalate_max_handoff_output_chars: int | None = None
 
     def resolve(self, layers: ConfigLayers) -> "ResolvedConfig":
         """Applies the precedence cascade and normalizes validated settings."""
@@ -453,6 +589,54 @@ class HarnessConfig:
             treat_empty_as_default=True,
         )
 
+        raw_escalate_model = (
+            self.escalate_model
+            if self.escalate_model is not None
+            else layers.merged.get("escalate_model")
+        )
+        escalate_model = normalize_escalate_model(
+            raw_escalate_model if raw_escalate_model is not None else DEFAULT_ESCALATE_MODEL
+        )
+        raw_escalate_effort = (
+            self.escalate_reasoning_effort
+            if self.escalate_reasoning_effort is not None
+            else layers.merged.get("escalate_reasoning_effort")
+        )
+        escalate_reasoning_effort = normalize_reasoning_effort(
+            raw_escalate_effort
+            if raw_escalate_effort is not None
+            else DEFAULT_ESCALATE_REASONING_EFFORT
+        )
+        raw_escalate_on = (
+            self.escalate_on if self.escalate_on is not None else layers.merged.get("escalate_on")
+        )
+        escalate_on = normalize_escalate_on(
+            raw_escalate_on,
+            default=tuple(defaults["escalate_on"]),
+        )
+        escalate_clean_workspace = c.pick(
+            "escalate_clean_workspace",
+            self.escalate_clean_workspace,
+            _coerce_bool,
+            defaults["escalate_clean_workspace"],
+        )
+        escalate_max_handoff_diff_chars = _parse_non_negative_int(
+            self.escalate_max_handoff_diff_chars
+            if self.escalate_max_handoff_diff_chars is not None
+            else layers.merged.get("escalate_max_handoff_diff_chars"),
+            "escalate_max_handoff_diff_chars",
+            default=int(defaults["escalate_max_handoff_diff_chars"]),
+            treat_empty_as_default=True,
+        )
+        escalate_max_handoff_output_chars = _parse_non_negative_int(
+            self.escalate_max_handoff_output_chars
+            if self.escalate_max_handoff_output_chars is not None
+            else layers.merged.get("escalate_max_handoff_output_chars"),
+            "escalate_max_handoff_output_chars",
+            default=int(defaults["escalate_max_handoff_output_chars"]),
+            treat_empty_as_default=True,
+        )
+
         return ResolvedConfig(
             sandbox=c.pick("sandbox", self.sandbox, _coerce_bool, False),
             docker=c.pick("docker", self.docker, _coerce_bool, False),
@@ -544,6 +728,12 @@ class HarnessConfig:
                 _coerce_bool,
                 defaults["stream"],
             ),
+            escalate_model=escalate_model,
+            escalate_reasoning_effort=escalate_reasoning_effort,
+            escalate_on=escalate_on,
+            escalate_clean_workspace=escalate_clean_workspace,
+            escalate_max_handoff_diff_chars=escalate_max_handoff_diff_chars,
+            escalate_max_handoff_output_chars=escalate_max_handoff_output_chars,
         )
 
 
@@ -588,6 +778,12 @@ class ResolvedConfig:
     docker_cpus: float | None = None
     docker_pids_limit: int | None = None
     stream: bool = True
+    escalate_model: str | dict[str, Any] | None = None
+    escalate_reasoning_effort: str | None = None
+    escalate_on: tuple[str, ...] = DEFAULT_ESCALATE_ON
+    escalate_clean_workspace: bool = DEFAULT_ESCALATE_CLEAN_WORKSPACE
+    escalate_max_handoff_diff_chars: int = DEFAULT_ESCALATE_MAX_HANDOFF_DIFF_CHARS
+    escalate_max_handoff_output_chars: int = DEFAULT_ESCALATE_MAX_HANDOFF_OUTPUT_CHARS
 
 
 def resolve_plugin_configs(

@@ -75,6 +75,9 @@ uv run microharness --benchmark deepswe-mini --jobs 4 --repeat 3 --docker
 # Run a single task with custom budgets
 uv run microharness --benchmark deepswe-mini --task aiomonitor --max-steps 500 --timeout 7200 --docker
 
+# Escalate explicit Attempt 1 failures to a stronger model/effort with a clean compact handoff
+uv run microharness --benchmark deepswe-mini --model fast --escalate-model smart --escalate-reasoning-effort high --docker
+
 # Run via Datacurve Pier adapter (benchmarks/pier_agent.py)
 uvx --from datacurve-pier pier run -p datasets/deep-swe/tasks/aiomonitor-task-snapshots-diff \
   --agent-import-path benchmarks.pier_agent:MicroharnessAgent --env docker
@@ -88,7 +91,7 @@ Benchmark runs automatically upsert run-level summaries (`~/.microharness/experi
 
 - `harness_version`, `git_commit`, dirty state
 - Active `preset`, `subagents`, model configuration
-- Pass/fail scores, `repeat` / `attempt` / `pass@k` / `pass^k`, `max_cost_usd`, durations, token/cache telemetry, and provider-reported USD cost (`total_cost_usd`, plus parent/subagent breakdown columns `subagent_steps`, `subagent_*_tokens`, `parent_cost_usd`, and `subagent_cost_usd` in `experiments_tasks.csv`, including backfill recovery from saved `trace.json` telemetry)
+- Pass/fail scores, `repeat` / `attempt` / `pass@k` / `pass^k`, `max_cost_usd`, durations, token/cache telemetry, escalation metadata (`escalated_tasks`, `escalate_model`, `escalate_reasoning_effort` in `experiments.csv`, plus `escalated`, `escalation_reason`, `escalated_from`, `escalated_to` in `experiments_tasks.csv`), and provider-reported USD cost (`total_cost_usd`, plus parent/subagent breakdown columns `subagent_steps`, `subagent_*_tokens`, `parent_cost_usd`, and `subagent_cost_usd` in `experiments_tasks.csv`, including backfill recovery from saved `trace.json` telemetry)
 
 ```bash
 # Inspect recent benchmark runs

@@ -73,6 +73,11 @@ harness = Harness(
 | `max_steps`, `max_context_tokens`, `max_tool_tokens`, `bash_timeout`, `subagent_max_steps`, `max_cost_usd` | int / float / `null` | Budget and timeout defaults |
 | `disabled_hooks` | list / CSV | Hook names to disable (supports inline or YAML `- item` lists) |
 | `finish_verification_gate` | bool | Require a passing verification command after edits before `finish` (default `false`) |
+| `escalate_model` | string / `null` | Optional escalation model alias or `provider/model` spec for Attempt 2 on failure |
+| `escalate_reasoning_effort` (`escalate_effort`) | string / `null` | Optional reasoning effort override for Attempt 2 (`low`, `medium`, `high`, `xhigh`, `max`, numeric budget, or `off`) |
+| `escalate_on` | list / CSV | Failure triggers for Attempt 2 (`doom_loop`, `max_steps` / `max_steps_exceeded`, `runaway_generation`, `finish_gate_blocked`, `eval_failed`, etc.) |
+| `escalate_clean_workspace` | bool | Reset workspace to pre-task state before Attempt 2 instead of keeping partial edits (default `false`) |
+| `escalate_max_handoff_diff_chars`, `escalate_max_handoff_output_chars` | int | Truncation caps for Attempt 1 diff and error output in the Attempt 2 handoff prompt |
 | `isolated` | bool | Shorthand setting all four `inherit_*` / `include_*` flags below to `false` |
 | `include_builtin_subagents` | bool | Include built-in `explore`, `reviewer`, and `worker` subagents (default `true`, or `false` when `isolated: true`) |
 | `inherit_global` | bool | Inherit global `skills/`, `tools/`, `agents/`, `commands/`, `AGENTS.md`, and `hooks` |

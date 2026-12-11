@@ -24,7 +24,14 @@ from typing import Any, TextIO
 
 from core.auth import load_auth_plugins
 from core.auth_store import get_auth_record, get_auth_store_path
-from core.config import ConfigLayers, _parse_optional_positive_number, resolve_project_tool_trust
+from core.config import (
+    ConfigLayers,
+    _parse_optional_positive_number,
+    normalize_escalate_model,
+    normalize_escalate_on,
+    normalize_reasoning_effort,
+    resolve_project_tool_trust,
+)
 from core.defaults import get_default
 from core.evaluator import CommandTestEvaluator, Evaluator, FileContentEvaluator
 from core.harness import Harness, get_default_global_dir
@@ -351,6 +358,28 @@ def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Require passing verification check after file edits before `finish` (--finish-gate / --no-finish-gate; default from config)",
+    )
+    parser.add_argument(
+        "--escalate-model",
+        default=None,
+        help="Model identifier or alias for task-boundary Attempt 2 escalation on failure",
+    )
+    parser.add_argument(
+        "--escalate-reasoning-effort",
+        default=None,
+        help="Reasoning effort level for escalated Attempt 2 ('low', 'medium', 'high', 'xhigh', 'max', numeric budget, or 'off')",
+    )
+    parser.add_argument(
+        "--escalate-on",
+        action="append",
+        default=None,
+        help="Failure trigger(s) for task-boundary escalation (repeatable or comma-separated; e.g. 'doom_loop,max_steps,runaway_generation,finish_gate_blocked,eval_failed')",
+    )
+    parser.add_argument(
+        "--escalate-clean-workspace",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Reset workspace to pre-task state before Attempt 2 (--escalate-clean-workspace / --no-escalate-clean-workspace; default: false)",
     )
 
 
@@ -727,6 +756,10 @@ def _print_run_summary(result: RunResult) -> None:
         sub_comp = int(getattr(result, "subagent_completion_tokens", 0) or 0)
         sub_cost_str = f", ${sub_cost:.4f}" if sub_cost is not None else ""
         print(f"Subagents: {sub_steps} steps ({sub_prompt:,} in, {sub_comp:,} out{sub_cost_str})")
+    if getattr(result, "escalated", False):
+        print(
+            f"Escalated: {result.escalation_reason} ({result.escalated_from} -> {result.escalated_to})"
+        )
     print(f"Workspace: {result.workspace_path}")
     print(f"Trace: {Path(result.trace_path).parent / 'trace.md'}")
     if result.patch_path:
@@ -767,6 +800,10 @@ class CliContext:
     finish_verification_gate: bool | None = None
     max_cost_usd: float | None = None
     max_completion_tokens: int | None = None
+    escalate_model: str | dict[str, Any] | None = None
+    escalate_reasoning_effort: str | None = None
+    escalate_on: tuple[str, ...] | None = None
+    escalate_clean_workspace: bool | None = None
     model_providers: tuple[ModelProvider, ...] = ()
     auth_flows: tuple[AuthFlowProvider, ...] = ()
     plugin_provider_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -850,6 +887,18 @@ class CliContext:
             finish_verification_gate=self.finish_verification_gate,
             max_cost_usd=self.max_cost_usd,
             max_completion_tokens=self.max_completion_tokens,
+            escalate_model=(
+                self.escalate_model
+                if self.escalate_model is not None
+                else ("" if self.config.get("escalate_model") is not None else None)
+            ),
+            escalate_reasoning_effort=(
+                self.escalate_reasoning_effort
+                if self.escalate_reasoning_effort is not None
+                else ("off" if self.config.get("escalate_reasoning_effort") is not None else None)
+            ),
+            escalate_on=self.escalate_on,
+            escalate_clean_workspace=self.escalate_clean_workspace,
         )
         if self.model_spec is not None:
             harness.apply_model_context_tokens(self.model_spec)
@@ -936,7 +985,7 @@ def _benchmark_metadata(
     )
     agent_meta = collect_agent_metadata(context.target_dir or Path.cwd())
     task_filter = _normalize_optional_str(getattr(context.args, "task", None))
-    return {
+    meta: dict[str, Any] = {
         "timestamp_utc": datetime.now(timezone.utc)
         .isoformat(timespec="seconds")
         .replace("+00:00", "Z"),
@@ -967,6 +1016,14 @@ def _benchmark_metadata(
             preset=context.preset,
         ),
     }
+    if context.escalate_model is not None or context.escalate_reasoning_effort is not None:
+        meta["escalate_model"] = context.escalate_model
+        meta["escalate_reasoning_effort"] = context.escalate_reasoning_effort
+        if context.escalate_on is not None:
+            meta["escalate_on"] = list(context.escalate_on)
+        if context.escalate_clean_workspace is not None:
+            meta["escalate_clean_workspace"] = context.escalate_clean_workspace
+    return meta
 
 
 def _resolve_deepswe_dataset(target_dir: Path) -> Path | None:
@@ -1390,6 +1447,37 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         default=get_default("max_completion_tokens"),
         treat_empty_as_default=True,
     )
+    raw_esc_model = getattr(args, "escalate_model", None)
+    escalate_model = normalize_escalate_model(
+        raw_esc_model if raw_esc_model is not None else config.get("escalate_model")
+    )
+    raw_esc_effort = getattr(args, "escalate_reasoning_effort", None)
+    escalate_reasoning_effort = normalize_reasoning_effort(
+        raw_esc_effort if raw_esc_effort is not None else config.get("escalate_reasoning_effort")
+    )
+    raw_esc_on = getattr(args, "escalate_on", None)
+    if raw_esc_on is not None:
+        flat_esc_on: list[str] = []
+        for entry in raw_esc_on:
+            for part in str(entry).split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    flat_esc_on.append(cleaned)
+        escalate_on: tuple[str, ...] | None = normalize_escalate_on(flat_esc_on)
+    elif "escalate_on" in config and config["escalate_on"] is not None:
+        escalate_on = normalize_escalate_on(config["escalate_on"])
+    else:
+        escalate_on = None
+    raw_esc_clean = getattr(args, "escalate_clean_workspace", None)
+    escalate_clean_workspace: bool | None = (
+        bool(raw_esc_clean)
+        if raw_esc_clean is not None
+        else (
+            bool(config["escalate_clean_workspace"])
+            if config.get("escalate_clean_workspace") is not None
+            else None
+        )
+    )
 
     return CliContext(
         args=args,
@@ -1429,6 +1517,10 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         finish_verification_gate=getattr(args, "finish_gate", None),
         max_cost_usd=max_cost_usd,
         max_completion_tokens=max_completion_tokens,
+        escalate_model=escalate_model,
+        escalate_reasoning_effort=escalate_reasoning_effort,
+        escalate_on=escalate_on,
+        escalate_clean_workspace=escalate_clean_workspace,
         model_providers=model_providers,
         auth_flows=auth_flows,
         plugin_provider_profiles=plugin_provider_profiles,
@@ -2224,6 +2316,10 @@ def _run_acp_cli(
                 require_finish_tool=_task_requires_finish_tool(context),
                 finish_verification_gate=context.finish_verification_gate,
                 max_cost_usd=context.max_cost_usd,
+                escalate_model=context.escalate_model,
+                escalate_reasoning_effort=context.escalate_reasoning_effort,
+                escalate_on=context.escalate_on,
+                escalate_clean_workspace=context.escalate_clean_workspace,
                 verbose=False,
             )
             if context.model_spec is not None:
@@ -2381,6 +2477,10 @@ def main(argv: list[str] | None = None) -> None:
         require_finish_tool=_task_requires_finish_tool(context),
         finish_verification_gate=context.finish_verification_gate,
         max_cost_usd=context.max_cost_usd,
+        escalate_model=context.escalate_model,
+        escalate_reasoning_effort=context.escalate_reasoning_effort,
+        escalate_on=context.escalate_on,
+        escalate_clean_workspace=context.escalate_clean_workspace,
         verbose=True,
     )
     if context.model_spec is not None:
