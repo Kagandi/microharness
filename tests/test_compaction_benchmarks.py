@@ -136,6 +136,49 @@ class TestCompactionStressBenchmarks(unittest.TestCase):
         self.assertEqual(res_no_post.score, 0.5)
         self.assertIn("Expected at least 1 post-compaction step(s)", res_no_post.feedback)
 
+        # Positive case: a second compaction on the final step must not erase earlier
+        # post-compaction steps and cache telemetry accumulated after the first compaction.
+        multi_compaction_final_finish = [
+            StepTrace(
+                step_index=1,
+                prompt_messages=[],
+                model_response={"content": "Reading"},
+                tool_results=[],
+                compaction_applied=False,
+                usage={"prompt_tokens": 14000, "completion_tokens": 50, "cached_tokens": 0},
+            ),
+            StepTrace(
+                step_index=2,
+                prompt_messages=[],
+                model_response={"content": "Compaction 1"},
+                tool_results=[],
+                compaction_applied=True,
+                usage={"prompt_tokens": 5000, "completion_tokens": 40, "cached_tokens": 2800},
+            ),
+            StepTrace(
+                step_index=3,
+                prompt_messages=[],
+                model_response={"content": "Editing and verifying"},
+                tool_results=[],
+                compaction_applied=False,
+                usage={"prompt_tokens": 10000, "completion_tokens": 60, "cached_tokens": 9000},
+            ),
+            StepTrace(
+                step_index=4,
+                prompt_messages=[],
+                model_response={"content": "Compaction 2 right before finish"},
+                tool_results=[],
+                compaction_applied=True,
+                usage={"prompt_tokens": 6000, "completion_tokens": 20, "cached_tokens": 2800},
+            ),
+        ]
+        res_multi = fake_eval.evaluate(ok_env, multi_compaction_final_finish)
+        self.assertTrue(res_multi.passed, res_multi.feedback)
+        self.assertEqual(res_multi.score, 1.0)
+        self.assertIn("compactions=2", res_multi.feedback)
+        self.assertIn("post_compaction_steps=2", res_multi.feedback)
+        self.assertIn("post_compaction_cache_hit=73.8%", res_multi.feedback)
+
     def test_log_cascade_reference_solution_requires_compaction(self):
         task, evaluator = create_log_cascade_task()
         env = self._create_env(task.initial_files, name="ref_log")
