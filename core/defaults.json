@@ -66,6 +66,7 @@
   "http_retry_max_delay": 60.0,
   "doom_loop_threshold": 3,
   "doom_loop_thrash_threshold": 4,
+  "doom_loop_repeat_threshold": 5,
   "doom_loop_max_nudges": 1,
   "finish_verification_gate": false,
   "finish_gate_max_blocks": 1,
@@ -173,7 +174,8 @@
   "compaction_stress_max_steps": 25,
   "acp_protocol_version": 1,
   "acp_request_timeout": 300.0,
-  "acp_max_steps_per_turn": 30,
+  "acp_max_steps_per_turn": 500,
+  "tui_max_steps_per_turn": 500,
   "acp_max_sessions": 32,
   "acp_max_message_bytes": 10485760,
   "acp_cancel_join_timeout": 5.0,
@@ -181,5 +183,8 @@
   "acp_subagent_progress_max_lines": 100,
   "acp_usage_cost_currency": "USD",
   "acp_session_list_limit": 50,
-  "acp_session_scan_limit": 500
+  "acp_session_scan_limit": 500,
+  "session_trace_full_read_max_bytes": 16777216,
+  "session_trace_header_max_bytes": 65536,
+  "session_jsonl_tail_chunk_bytes": 262144
 }

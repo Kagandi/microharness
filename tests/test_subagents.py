@@ -513,7 +513,10 @@ class TestSubagentToolExecution(unittest.TestCase):
         self.assertIsNone(DEFAULT_SUBAGENT_MAX_STEPS)
         twenty_step_model = MockModel(
             [
-                (f"Step {i}", [ToolCall(id=f"b{i}", name="bash", arguments={"command": "echo ok"})])
+                (
+                    f"Step {i}",
+                    [ToolCall(id=f"b{i}", name="bash", arguments={"command": f"echo step-{i}"})],
+                )
                 for i in range(18)
             ]
             + [("Finished after 19 steps", [])]

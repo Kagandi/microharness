@@ -50,6 +50,7 @@ DOOM_LOOP_HOOK_NAME = "doom_loop_detection"
 FINISH_VERIFICATION_HOOK_NAME = "finish_verification_gate"
 DEFAULT_DOOM_LOOP_THRESHOLD: int = int(_DEFAULTS["doom_loop_threshold"])
 DEFAULT_DOOM_LOOP_THRASH_THRESHOLD: int = int(_DEFAULTS["doom_loop_thrash_threshold"])
+DEFAULT_DOOM_LOOP_REPEAT_THRESHOLD: int = int(_DEFAULTS["doom_loop_repeat_threshold"])
 DEFAULT_DOOM_LOOP_MAX_NUDGES: int = int(_DEFAULTS["doom_loop_max_nudges"])
 DEFAULT_FINISH_GATE_MAX_BLOCKS: int = int(_DEFAULTS["finish_gate_max_blocks"])
 DEFAULT_FINISH_GATE_VERIFY_TOOLS: tuple[str, ...] = tuple(_DEFAULTS["finish_gate_verify_tools"])
@@ -735,14 +736,22 @@ def _normalize_error_signature(
     return (tool_name, exit_code, digest)
 
 
+def _canonical_call_args(arguments: Any) -> str:
+    """Serializes tool call arguments deterministically for loop signature comparisons."""
+    if isinstance(arguments, dict):
+        return json.dumps(arguments, sort_keys=True, default=str)
+    return str(arguments)
+
+
 def make_doom_loop_hook(
     threshold: int = DEFAULT_DOOM_LOOP_THRESHOLD,
     max_nudges: int = DEFAULT_DOOM_LOOP_MAX_NUDGES,
     *,
     thrash_threshold: int = DEFAULT_DOOM_LOOP_THRASH_THRESHOLD,
+    repeat_threshold: int = DEFAULT_DOOM_LOOP_REPEAT_THRESHOLD,
     name: str = DOOM_LOOP_HOOK_NAME,
 ) -> Hook:
-    """Creates a stateful ``post_step`` hook detecting repeated failures, edit oscillation, and error thrashing."""
+    """Creates a stateful ``post_step`` hook detecting repeated failures, no-op loops, edit oscillation, and error thrashing."""
     if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold < 0:
         raise ValueError(f"Unsupported doom-loop threshold: {threshold!r}. Must be >= 0.")
     if isinstance(max_nudges, bool) or not isinstance(max_nudges, int) or max_nudges < 0:
@@ -755,9 +764,19 @@ def make_doom_loop_hook(
         raise ValueError(
             f"Unsupported doom-loop thrash_threshold: {thrash_threshold!r}. Must be >= 0."
         )
+    if (
+        isinstance(repeat_threshold, bool)
+        or not isinstance(repeat_threshold, int)
+        or repeat_threshold < 0
+    ):
+        raise ValueError(
+            f"Unsupported doom-loop repeat_threshold: {repeat_threshold!r}. Must be >= 0."
+        )
 
     def _run(ctx: HookContext) -> HookDecision | None:
-        if (threshold <= 0 and thrash_threshold <= 0) or not ctx.tool_calls:
+        if (
+            threshold <= 0 and thrash_threshold <= 0 and repeat_threshold <= 0
+        ) or not ctx.tool_calls:
             return None
 
         state = ctx.state.setdefault(
@@ -768,11 +787,14 @@ def make_doom_loop_hook(
                 "edit_history": {},
                 "error_sig": None,
                 "error_streak": 0,
+                "last_success_sig": None,
+                "success_streak": 0,
                 "nudges_sent": 0,
             },
         )
         results_by_id = {r.call_id: r for r in ctx.tool_results if r.call_id}
         failing_sigs: list[tuple[str, str, int]] = []
+        success_sigs: list[tuple[str, str, int, str]] = []
         step_error_sigs: list[tuple[str, int, str]] = []
         succeeded_non_modifiers: set[str] = set()
         any_file_modified = False
@@ -828,12 +850,15 @@ def make_doom_loop_hook(
                         )
             elif exit_code == 0 and not is_modifier:
                 succeeded_non_modifiers.add(call.name)
+                if repeat_threshold > 0:
+                    canon_args = _canonical_call_args(call.arguments)
+                    out_text = (result.output if result is not None else "") or ""
+                    out_digest = hashlib.sha256(
+                        out_text.encode("utf-8", errors="replace")
+                    ).hexdigest()[:16]
+                    success_sigs.append((call.name, canon_args, exit_code, out_digest))
             elif exit_code != 0:
-                canon_args = (
-                    json.dumps(call.arguments, sort_keys=True, default=str)
-                    if isinstance(call.arguments, dict)
-                    else str(call.arguments)
-                )
+                canon_args = _canonical_call_args(call.arguments)
                 failing_sigs.append((call.name, canon_args, exit_code))
                 if thrash_threshold > 0 and not is_modifier:
                     err_sig = _normalize_error_signature(
@@ -866,6 +891,17 @@ def make_doom_loop_hook(
                 state["error_sig"] = None
                 state["error_streak"] = 0
 
+        if any_file_modified or failing_sigs or not success_sigs or repeat_threshold <= 0:
+            state["last_success_sig"] = None
+            state["success_streak"] = 0
+        else:
+            s_sig = tuple(success_sigs)
+            if s_sig == state["last_success_sig"]:
+                state["success_streak"] += 1
+            else:
+                state["last_success_sig"] = s_sig
+                state["success_streak"] = 1
+
         reason = ""
         if threshold > 0 and state["failure_streak"] >= threshold:
             names = ", ".join(sorted({s[0] for s in state["last_failure_sig"] or ()}))
@@ -880,6 +916,12 @@ def make_doom_loop_hook(
             reason = (
                 f"Repeated identical error signature from ({names}) "
                 f"{state['error_streak']} times despite edits."
+            )
+        elif repeat_threshold > 0 and state["success_streak"] >= repeat_threshold:
+            names = ", ".join(sorted({s[0] for s in state["last_success_sig"] or ()}))
+            reason = (
+                f"Repeated identical no-op tool call ({names}) "
+                f"{state['success_streak']} consecutive times with identical output."
             )
 
         if not reason:
@@ -1216,12 +1258,14 @@ def build_hook_registry(
         if name == DOOM_LOOP_HOOK_NAME and "command" not in spec and "fn" not in spec:
             threshold = spec.get("threshold", DEFAULT_DOOM_LOOP_THRESHOLD)
             thrash_threshold = spec.get("thrash_threshold", DEFAULT_DOOM_LOOP_THRASH_THRESHOLD)
+            repeat_threshold = spec.get("repeat_threshold", DEFAULT_DOOM_LOOP_REPEAT_THRESHOLD)
             max_nudges = spec.get("max_nudges", DEFAULT_DOOM_LOOP_MAX_NUDGES)
             registry.register(
                 make_doom_loop_hook(
                     threshold=threshold,
                     max_nudges=max_nudges,
                     thrash_threshold=thrash_threshold,
+                    repeat_threshold=repeat_threshold,
                 )
             )
             return

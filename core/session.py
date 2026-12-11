@@ -61,6 +61,9 @@ NOT_FOUND = "Session not found: no resumable session available"
 
 # Enough history for numeric / substring session selectors to resolve.
 SEARCH_LIMIT: int = int(_DEFAULTS["session_search_limit"])
+_TRACE_FULL_READ_MAX_BYTES: int = int(_DEFAULTS["session_trace_full_read_max_bytes"])
+_TRACE_HEADER_MAX_BYTES: int = int(_DEFAULTS["session_trace_header_max_bytes"])
+_JSONL_TAIL_CHUNK_BYTES: int = int(_DEFAULTS["session_jsonl_tail_chunk_bytes"])
 
 
 DEFAULT_MAX_EMPTY_NUDGES: int = int(_DEFAULTS["max_empty_nudges"])
@@ -851,23 +854,153 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def _read_trace_header(
+    path: Path,
+    chunk_bytes: int = _TRACE_HEADER_MAX_BYTES,
+    max_scan_bytes: int = _TRACE_FULL_READ_MAX_BYTES,
+) -> dict[str, Any] | None:
+    """Reads top-level metadata from ``trace.json`` without loading ``messages`` or ``steps``."""
+    raw_chunks: list[bytes] = []
+    total_read = 0
+    text = ""
+    found_cut: int | None = None
+    try:
+        with path.open("rb") as f:
+            while total_read < max_scan_bytes:
+                chunk = f.read(min(chunk_bytes, max_scan_bytes - total_read))
+                if not chunk:
+                    break
+                raw_chunks.append(chunk)
+                total_read += len(chunk)
+                text = b"".join(raw_chunks).decode("utf-8", errors="ignore")
+                cuts = [
+                    idx
+                    for marker in ('\n  "messages":', '\n  "steps":')
+                    if (idx := text.find(marker)) != -1
+                ]
+                if cuts:
+                    found_cut = min(cuts)
+                    break
+    except Exception:
+        return None
+    if found_cut is None:
+        if not text:
+            return None
+        patch_cut = text.find('\n  "patch_diff":')
+        if patch_cut == -1:
+            return None
+        found_cut = patch_cut
+    prefix = text[:found_cut].rstrip().rstrip(",") + "\n}"
+    try:
+        data = json.loads(prefix)
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _read_jsonl_steps(path: Path) -> list[dict[str, Any]]:
-    """Reads an append-only trajectory into step records, skipping unreadable lines."""
+    """Streams an append-only trajectory into step records, skipping unreadable lines."""
     steps: list[dict[str, Any]] = []
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    record = json.loads(stripped)
+                except Exception:
+                    continue
+                if isinstance(record, dict):
+                    steps.append(record)
     except Exception:
         return steps
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            record = json.loads(line)
-        except Exception:
-            continue
-        if isinstance(record, dict):
-            steps.append(record)
     return steps
+
+
+def _read_first_jsonl_step(path: Path) -> dict[str, Any] | None:
+    """Reads the first valid step record from ``trajectory.jsonl`` without scanning the whole file."""
+    fallback: dict[str, Any] | None = None
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    record = json.loads(stripped)
+                except Exception:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                if fallback is None:
+                    fallback = record
+                if not record.get("serialization_error") and record.get("prompt_messages"):
+                    return record
+    except Exception:
+        return fallback
+    return fallback
+
+
+def _read_last_jsonl_step(
+    path: Path, chunk_size: int = _JSONL_TAIL_CHUNK_BYTES
+) -> dict[str, Any] | None:
+    """Tail-reads ``trajectory.jsonl`` from EOF to find the latest valid step with prompts."""
+    fallback: dict[str, Any] | None = None
+    try:
+        with path.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            pos = f.tell()
+            carry = b""
+            while pos > 0:
+                read_size = min(chunk_size, pos)
+                pos -= read_size
+                f.seek(pos)
+                buf = f.read(read_size) + carry
+                lines = buf.split(b"\n")
+                if pos > 0:
+                    carry = lines[0]
+                    candidate_lines = lines[1:]
+                else:
+                    carry = b""
+                    candidate_lines = lines
+                for raw_line in reversed(candidate_lines):
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        record = json.loads(stripped.decode("utf-8", errors="replace"))
+                    except Exception:
+                        continue
+                    if not isinstance(record, dict):
+                        continue
+                    if fallback is None:
+                        fallback = record
+                    if not record.get("serialization_error") and record.get("prompt_messages"):
+                        return record
+    except Exception:
+        return fallback
+    return fallback
+
+
+def _count_jsonl_steps(path: Path, chunk_size: int = _JSONL_TAIL_CHUNK_BYTES) -> int:
+    """Counts non-empty lines in ``trajectory.jsonl`` using bounded binary reads."""
+    count = 0
+    try:
+        with path.open("rb") as f:
+            carry = b""
+            while chunk := f.read(chunk_size):
+                buf = carry + chunk
+                lines = buf.split(b"\n")
+                carry = lines[-1]
+                for line in lines[:-1]:
+                    if line.strip():
+                        count += 1
+            if carry.strip():
+                count += 1
+    except Exception:
+        return count
+    return count
 
 
 def _first_user_text(messages: Any) -> str:
@@ -908,7 +1041,15 @@ def _describe_session(entry: Path, mtime: float, target_ws: str | None) -> dict[
     task_id = entry.name
 
     if trace_file.is_file():
-        data = _read_json(trace_file) or {}
+        try:
+            trace_size = trace_file.stat().st_size
+        except OSError:
+            trace_size = 0
+        data = (
+            _read_json(trace_file)
+            if trace_size <= _TRACE_FULL_READ_MAX_BYTES
+            else (_read_trace_header(trace_file) or {})
+        ) or {}
         total_steps = int(data.get("total_steps") or 0)
         workspace = data.get("workspace")
         finish_reason = data.get("finish_reason", "")
@@ -920,11 +1061,14 @@ def _describe_session(entry: Path, mtime: float, target_ws: str | None) -> dict[
         elif not preview and data.get("steps"):
             preview = _preview_from_step(data["steps"][-1])
 
-    if not preview and jsonl_file.is_file():
-        steps = _read_jsonl_steps(jsonl_file)
-        total_steps = max(total_steps, len(steps))
-        if steps:
-            preview = _preview_from_step(steps[-1])
+    if (not preview or total_steps == 0) and jsonl_file.is_file():
+        if total_steps == 0:
+            total_steps = _count_jsonl_steps(jsonl_file)
+        if not preview:
+            first_step = _read_first_jsonl_step(jsonl_file)
+            preview = _preview_from_step(first_step)
+            if not preview:
+                preview = _preview_from_step(_read_last_jsonl_step(jsonl_file))
 
     return {
         "run_id": entry.name,
@@ -1139,26 +1283,57 @@ def load_session_messages(run_dir: Path | str) -> tuple[list[dict[str, Any]], di
         "finish_reason": "unknown",
     }
 
-    data = _read_json(dir_path / "trace.json")
-    if data is not None:
-        metadata["total_steps"] = int(data.get("total_steps") or 0)
-        metadata["workspace"] = data.get("workspace")
-        metadata["finish_reason"] = data.get("finish_reason", "unknown")
-        metadata["task"] = data.get("task", {})
-        exit_codes = _extract_tool_exit_codes(data.get("steps"))
-        if exit_codes:
-            metadata["tool_exit_codes"] = exit_codes
-        if isinstance(data.get("messages"), list) and data["messages"]:
-            return data["messages"], metadata
-        if data.get("steps"):
-            return reconstruct_messages_from_steps(data["steps"]), metadata
+    trace_file = dir_path / "trace.json"
+    jsonl_file = dir_path / "trajectory.jsonl"
 
-    steps = _read_jsonl_steps(dir_path / "trajectory.jsonl")
-    if steps:
-        metadata["total_steps"] = len(steps)
-        exit_codes = _extract_tool_exit_codes(steps)
-        if exit_codes:
-            metadata["tool_exit_codes"] = exit_codes
-        return reconstruct_messages_from_steps(steps), metadata
+    if trace_file.is_file():
+        try:
+            trace_size = trace_file.stat().st_size
+        except OSError:
+            trace_size = 0
+        data: dict[str, Any] | None = None
+        if trace_size <= _TRACE_FULL_READ_MAX_BYTES or not jsonl_file.is_file():
+            data = _read_json(trace_file)
+        else:
+            data = _read_trace_header(trace_file)
+            if data is None:
+                data = _read_json(trace_file)
+
+        if data is not None:
+            metadata["total_steps"] = int(data.get("total_steps") or 0)
+            metadata["workspace"] = data.get("workspace")
+            metadata["finish_reason"] = data.get("finish_reason", "unknown")
+            metadata["task"] = data.get("task", {})
+            exit_codes = _extract_tool_exit_codes(data.get("steps"))
+            if exit_codes:
+                metadata["tool_exit_codes"] = exit_codes
+            if isinstance(data.get("messages"), list) and data["messages"]:
+                return data["messages"], metadata
+            if data.get("steps"):
+                return reconstruct_messages_from_steps(data["steps"]), metadata
+
+    if jsonl_file.is_file():
+        try:
+            jsonl_size = jsonl_file.stat().st_size
+        except OSError:
+            jsonl_size = 0
+        if jsonl_size <= _TRACE_FULL_READ_MAX_BYTES:
+            steps = _read_jsonl_steps(jsonl_file)
+            if steps:
+                if not metadata["total_steps"]:
+                    metadata["total_steps"] = len(steps)
+                exit_codes = _extract_tool_exit_codes(steps)
+                if exit_codes:
+                    metadata["tool_exit_codes"] = exit_codes
+                return reconstruct_messages_from_steps(steps), metadata
+        else:
+            last_step = _read_last_jsonl_step(jsonl_file)
+            if last_step is not None:
+                if not metadata["total_steps"]:
+                    metadata["total_steps"] = _count_jsonl_steps(jsonl_file)
+                exit_codes = _extract_tool_exit_codes([last_step])
+                if exit_codes:
+                    metadata["tool_exit_codes"] = exit_codes
+                return reconstruct_messages_from_steps([last_step]), metadata
 
     return [], metadata

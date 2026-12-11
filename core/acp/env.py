@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from core.acp.rpc import (
+    ACP_SESSION_NOT_FOUND,
     DEFAULT_ACP_CANCEL_JOIN_TIMEOUT,
     DEFAULT_ACP_TERMINAL_CLEANUP_TIMEOUT,
     JSONRPC_METHOD_NOT_FOUND,
@@ -53,6 +54,7 @@ class AcpClientEnvironment(Environment):
         self._cleanup_timeout = cleanup_timeout
         self._terminal_cleanup_timeout = terminal_cleanup_timeout
         self._on_terminal_created = on_terminal_created
+        self._terminal_shell = "/bin/bash"
         self._diff_local = threading.local()
         self.workspace_dir = inner.workspace_dir
         self.logs_dir = inner.logs_dir
@@ -231,17 +233,35 @@ class AcpClientEnvironment(Environment):
         except Exception:
             pass
 
-    def _create_client_terminal(self, command: str) -> str | None:
-        self._check_cancelled()
-        created = self._transport.send_request(
+    def _send_terminal_create(self, shell: str, command: str) -> Any:
+        return self._transport.send_request(
             "terminal/create",
             {
                 "sessionId": self._session_id,
-                "command": command,
+                "command": shell,
+                "args": ["-c", command],
                 "cwd": str(self.workspace_dir),
             },
             session_id=self._session_id,
         )
+
+    def _create_client_terminal(self, command: str) -> str | None:
+        self._check_cancelled()
+        shell = self._terminal_shell
+        try:
+            created = self._send_terminal_create(shell, command)
+        except JsonRpcError as exc:
+            err_lower = exc.message.lower()
+            if shell == "/bin/bash" and (
+                exc.code == ACP_SESSION_NOT_FOUND
+                or "not found" in err_lower
+                or "enoent" in err_lower
+                or "no such file" in err_lower
+            ):
+                created = self._send_terminal_create("/bin/sh", command)
+                self._terminal_shell = "/bin/sh"
+            else:
+                raise
         if not isinstance(created, Mapping) or not isinstance(created.get("terminalId"), str):
             return None
         terminal_id = created["terminalId"]

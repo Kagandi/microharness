@@ -640,6 +640,11 @@ class HttpChatModel(UsageTelemetry):
         self._streaming_rejected: bool = False
         self._stream_usage_rejected: bool = False
 
+    def set_session_id(self, session_id: str) -> None:
+        """Overrides the session affinity identifier sent via ``session_affinity_header``."""
+        if isinstance(session_id, str) and session_id.strip():
+            self._session_id = session_id.strip()
+
     def _models_endpoint(self) -> str | None:
         """Returns the sibling `/models` URL when `endpoint` ends with `/chat/completions`."""
         suffix = "/chat/completions"

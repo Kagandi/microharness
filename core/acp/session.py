@@ -1536,10 +1536,22 @@ class AcpSession:
         }
 
     def _apply_model_config_option(self, value: str) -> None:
+        clean_value = value.strip()
+        active_raw = (self.harness.active_model_name() or "").strip()
+        current_catalog_id = self._resolve_model_catalog()[0]
+        if clean_value and clean_value in {
+            v for v in (active_raw, (self.active_model_spec or "").strip(), current_catalog_id) if v
+        }:
+            self.active_model_spec = clean_value
+            return
+
         has_cost, cur_cost = self._current_model_cost()
         ok, msg, _ = self.harness.switch_model(value)
         if not ok:
             raise JsonRpcError(JSONRPC_INVALID_PARAMS, msg)
+        set_session_id = getattr(getattr(self.harness, "model", None), "set_session_id", None)
+        if callable(set_session_id):
+            set_session_id(self.session_id)
         self.active_model_spec = value
         if has_cost:
             self._prior_models_cost_usd += cur_cost
