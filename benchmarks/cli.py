@@ -613,6 +613,7 @@ def run_experiments_cli(argv: Sequence[str]) -> int:
         _print_experiments_table(rows, tracker.runs_csv_path)
         return 0
     if args.experiments_command == "export":
+        need_tasks = (not args.no_tasks) or bool(args.write_svg)
         try:
             runs, task_rows = resolve_export_data(
                 tracker.runs_csv_path,
@@ -621,7 +622,7 @@ def run_experiments_cli(argv: Sequence[str]) -> int:
                 run_names=args.runs,
                 min_tasks=args.min_tasks,
                 limit=args.limit,
-                include_tasks=not args.no_tasks,
+                include_tasks=need_tasks,
             )
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -641,7 +642,11 @@ def run_experiments_cli(argv: Sequence[str]) -> int:
             print(f"Updated {args.write} with {len(runs)} benchmark run(s).")
         if args.write_svg:
             try:
-                svg_content = format_experiments_svg(runs, title=args.svg_title)
+                svg_content = format_experiments_svg(
+                    runs,
+                    task_rows,
+                    title=args.svg_title,
+                )
                 svg_target = Path(args.write_svg)
                 svg_target.parent.mkdir(parents=True, exist_ok=True)
                 svg_target.write_text(svg_content, encoding="utf-8")

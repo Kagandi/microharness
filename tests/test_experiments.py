@@ -1350,6 +1350,76 @@ class TestExperimentTracking(unittest.TestCase):
                         run_names=[bad_spec],
                     )
 
+        # Multi-run / repeat expansion: same-(model, x_label) runs and repeat>1 attempts render as a box + per-run dots under one X-slot.
+        stacked_runs = [
+            {
+                "run_id": "ember-v050",
+                "suite_name": "DeepSWE-mini",
+                "harness_version": "0.5.0",
+                "model": "meta/muse-ember-1.1",
+                "preset": "",
+                "total_tasks": "15",
+                "passed_tasks": "11",
+                "pass_rate": "73.33",
+                "repeat": "1",
+                "total_steps": "1100",
+                "prompt_tokens": "139180000",
+                "completion_tokens": "2520000",
+                "cache_hit_rate_pct": "80.4",
+            },
+            {
+                "run_id": "ember-v060-solo",
+                "suite_name": "DeepSWE-mini",
+                "harness_version": "0.6.0",
+                "model": "meta/muse-ember-1.1",
+                "preset": "skilled-solo",
+                "total_tasks": "15",
+                "passed_tasks": "12",
+                "pass_rate": "80.00",
+                "repeat": "1",
+                "total_steps": "1126",
+                "prompt_tokens": "120810000",
+                "completion_tokens": "863100",
+                "cache_hit_rate_pct": "85.6",
+            },
+            {
+                "run_id": "ember-v060-rep3",
+                "suite_name": "DeepSWE-mini",
+                "harness_version": "0.6.0",
+                "model": "meta/muse-ember-1.1",
+                "preset": "skilled-solo",
+                "total_tasks": "45",
+                "passed_tasks": "33",
+                "pass_rate": "73.33",
+                "repeat": "3",
+                "total_steps": "3438",
+                "prompt_tokens": "348830000",
+                "completion_tokens": "2620000",
+                "cache_hit_rate_pct": "83.8",
+            },
+        ]
+        rep_task_rows = [
+            {
+                "run_id": "ember-v060-rep3",
+                "task_id": f"t{tid}",
+                "attempt": str(att),
+                "passed": "true" if passed else "false",
+                "total_steps": "75",
+                "prompt_tokens": "7800000",
+                "cached_tokens": "6500000",
+                "completion_tokens": "58000",
+            }
+            for att, pass_count in ((1, 12), (2, 10), (3, 11))
+            for tid in range(15)
+            for passed in (tid < pass_count,)
+        ]
+        stacked_svg = format_experiments_svg(stacked_runs, rep_task_rows)
+        self.assertEqual(ET.fromstring(stacked_svg).tag, "{http://www.w3.org/2000/svg}svg")
+        self.assertEqual(stacked_svg.count(">v0.6.0 (sk-solo)<"), 1)
+        self.assertIn("75.0% (n=4)", stacked_svg)
+        self.assertIn("[67–80%]", stacked_svg)
+        self.assertIn('fill-opacity="0.16"', stacked_svg)
+
     def test_escalation_ablation_columns_cohort_and_detailed_export(self):
         """Invariant: escalation handoff settings persist to CSV, cohort merges recompute escalated_tasks and repeat metrics, and --detailed export renders ablation metrics."""
         global_dir = self.tmp_dir / "global"
