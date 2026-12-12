@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+- **Exclude `eval_failed` from default `escalate_on` (`core/defaults.json`, `docs/configuration.md`, `docs/presets.md`, `docs/benchmarks.md`, `tests/test_escalation.py`):** Removed `eval_failed` from the default `escalate_on` trigger list so task-boundary escalation defaults to agent-side failure modes (`doom_loop`, `max_steps_exceeded`, `runaway_generation`, `finish_gate_blocked`) without leaking held-out benchmark verifier output unless explicitly opted in (`--escalate-on eval_failed`), and separated non-blind `eval_failed` DeepSWE-mini results from the blind 1-shot benchmark table and progression SVG.
+
 ### Added
 - **Escalation handoff CLI flags & detailed ablation export (`main.py`, `core/config.py`, `core/presets.py`, `core/cli/`, `benchmarks/cli.py`, `benchmarks/experiments.py`, `docs/`, `tests/`):**
   - Added `--escalate-max-handoff-diff-chars` and `--escalate-max-handoff-output-chars` CLI flags (sharing `parse_non_negative_int` validation with preset frontmatter and config resolution) and persisted `escalate_clean_workspace`, `escalate_max_handoff_diff_chars`, and `escalate_max_handoff_output_chars` into benchmark metadata and `experiments.csv` (`RUN_COLUMNS`).
@@ -140,6 +143,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 - **Multi-PR release automation (`.github/workflows/release.yml`, `.github/workflows/publish.yml`, `.github/scripts/release.py`):** Added a `Prepare Release` workflow (`workflow_dispatch`) that promotes `## [Unreleased]
+
+### Changed
+- **Exclude `eval_failed` from default `escalate_on` (`core/defaults.json`, `docs/configuration.md`, `docs/presets.md`, `docs/benchmarks.md`, `tests/test_escalation.py`):** Removed `eval_failed` from the default `escalate_on` trigger list so task-boundary escalation defaults to agent-side failure modes (`doom_loop`, `max_steps_exceeded`, `runaway_generation`, `finish_gate_blocked`) without leaking held-out benchmark verifier output unless explicitly opted in (`--escalate-on eval_failed`), and separated non-blind `eval_failed` DeepSWE-mini results from the blind 1-shot benchmark table and progression SVG.
 
 ### Added
 - **Escalation handoff CLI flags & detailed ablation export (`main.py`, `core/config.py`, `core/presets.py`, `core/cli/`, `benchmarks/cli.py`, `benchmarks/experiments.py`, `docs/`, `tests/`):**

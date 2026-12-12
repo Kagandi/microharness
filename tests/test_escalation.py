@@ -33,6 +33,7 @@ from core.escalation import (
     evaluate_run,
     extract_attempt_failure_output,
     merge_escalated_attempts,
+    select_escalation_reason,
     truncate_handoff_text,
     write_run_patch,
 )
@@ -148,7 +149,6 @@ class TestTaskBoundaryEscalation(unittest.TestCase):
                 "max_steps_exceeded",
                 "runaway_generation",
                 "finish_gate_blocked",
-                "eval_failed",
             ],
         )
         self.assertFalse(defaults["escalate_clean_workspace"])
@@ -165,7 +165,6 @@ class TestTaskBoundaryEscalation(unittest.TestCase):
                 "max_steps_exceeded",
                 "runaway_generation",
                 "finish_gate_blocked",
-                "eval_failed",
             ),
         )
         self.assertFalse(resolved_default.escalate_clean_workspace)
@@ -424,7 +423,18 @@ class TestTaskBoundaryEscalation(unittest.TestCase):
 
     def test_no_escalation_on_non_matching_or_excluded_triggers(self) -> None:
         """Negative cases: cost_limit, environment_error, interrupted, and non-matching triggers never escalate."""
-        # 1. Non-matching trigger: escalate_on=["eval_failed"] while Attempt 1 hits doom_loop.
+        # 3. Default escalate_on excludes eval_failed (must be explicitly opted in).
+        default_eval_fail = select_escalation_reason(
+            passed=False,
+            finish_reason="completed",
+            escalate_on=load_defaults()["escalate_on"],
+            has_target=True,
+            eval_result=EvalResult(passed=False, score=0.5, feedback="assert failed"),
+            hook_state=None,
+        )
+        self.assertIsNone(default_eval_fail)
+
+        # 4. Non-matching trigger: escalate_on=["eval_failed"] while Attempt 1 hits doom_loop.
         doom_script = [
             (
                 f"Repeat {i}",
@@ -865,6 +875,7 @@ class TestTaskBoundaryEscalation(unittest.TestCase):
         h_keep = Harness(
             model=base_keep,
             escalate_model=esc_keep,
+            escalate_on=["eval_failed"],
             escalate_clean_workspace=False,
             evaluator=FileContentEvaluator("app.py", must_contain=["partial_fixed"]),
             workspace_dir=repo_keep,
@@ -926,6 +937,7 @@ class TestTaskBoundaryEscalation(unittest.TestCase):
         h_clean = Harness(
             model=base_clean,
             escalate_model=esc_clean,
+            escalate_on=["eval_failed"],
             escalate_clean_workspace=True,
             evaluator=FileContentEvaluator("app.py", must_contain=["clean_fixed"]),
             workspace_dir=repo_clean,
@@ -1012,6 +1024,7 @@ class TestTaskBoundaryEscalation(unittest.TestCase):
         h_exhausted = Harness(
             model=base_exhausted,
             escalate_model=esc_blocked,
+            escalate_on=["eval_failed"],
             max_cost_usd=0.10,
             evaluator=FileContentEvaluator("a.txt", must_contain=["GOOD"]),
             workspace_dir=self.workspace,
@@ -1058,6 +1071,7 @@ class TestTaskBoundaryEscalation(unittest.TestCase):
         h_budgeted = Harness(
             model=base_partial,
             escalate_model=esc_budgeted,
+            escalate_on=["eval_failed"],
             max_cost_usd=0.07,  # Attempt 1 spends 0.04, Attempt 2 gets 0.03 remaining -> stops after 1 step (0.03 >= 0.03)
             evaluator=FileContentEvaluator("a.txt", must_contain=["GOOD"]),
             workspace_dir=self.workspace,
@@ -1124,6 +1138,7 @@ class TestTaskBoundaryEscalation(unittest.TestCase):
                 model=m1,
                 escalate_model=m2,
                 escalate_reasoning_effort="high",
+                escalate_on=["eval_failed"],
                 reasoning_effort="low",
                 evaluator=_evaluator,
                 global_dir=self.global_dir,
@@ -1320,6 +1335,7 @@ class TestTaskBoundaryEscalation(unittest.TestCase):
             model=base,
             escalate_model="smart",
             escalate_reasoning_effort="high",
+            escalate_on=["eval_failed"],
             model_providers=[_FakeProvider()],  # type: ignore[list-item]
             evaluator=FileContentEvaluator("ok.txt", must_contain=["SPEC_OK"]),
             workspace_dir=self.workspace,
