@@ -75,7 +75,7 @@ uv run microharness --benchmark deepswe-mini --jobs 4 --repeat 3 --docker
 # Run a single task with custom budgets
 uv run microharness --benchmark deepswe-mini --task aiomonitor --max-steps 500 --timeout 7200 --docker
 
-# Escalate explicit Attempt 1 failures to a stronger model/effort with a clean compact handoff
+# Escalate agent-side Attempt 1 failures (doom_loop, max_steps_exceeded, runaway_generation, finish_gate_blocked)
 uv run microharness --benchmark deepswe-mini --model fast --escalate-model smart --escalate-reasoning-effort high --docker
 
 # Run via Datacurve Pier adapter (benchmarks/pier_agent.py)
@@ -91,7 +91,7 @@ Benchmark runs automatically upsert run-level summaries (`~/.microharness/experi
 
 - `harness_version`, `git_commit`, dirty state
 - Active `preset`, `subagents`, model configuration
-- Pass/fail scores, `repeat` / `attempt` / `pass@k` / `pass^k`, `max_cost_usd`, durations, token/cache telemetry, escalation metadata (`escalated_tasks`, `escalate_model`, `escalate_reasoning_effort` in `experiments.csv`, plus `escalated`, `escalation_reason`, `escalated_from`, `escalated_to` in `experiments_tasks.csv`), and provider-reported USD cost (`total_cost_usd`, plus parent/subagent breakdown columns `subagent_steps`, `subagent_*_tokens`, `parent_cost_usd`, and `subagent_cost_usd` in `experiments_tasks.csv`, including backfill recovery from saved `trace.json` telemetry)
+- Pass/fail scores, `repeat` / `attempt` / `pass@k` / `pass^k`, `max_cost_usd`, durations, token/cache telemetry, escalation metadata (`escalated_tasks`, `escalate_model`, `escalate_reasoning_effort`, `escalate_clean_workspace`, `escalate_max_handoff_diff_chars`, `escalate_max_handoff_output_chars` in `experiments.csv`, plus `escalated`, `escalation_reason`, `escalated_from`, `escalated_to` in `experiments_tasks.csv`), and provider-reported USD cost (`total_cost_usd`, plus parent/subagent breakdown columns `subagent_steps`, `subagent_*_tokens`, `parent_cost_usd`, and `subagent_cost_usd` in `experiments_tasks.csv`, including backfill recovery from saved `trace.json` telemetry)
 
 ```bash
 # Inspect recent benchmark runs
@@ -101,8 +101,9 @@ uv run microharness experiments list --limit 20
 # (skips interactive/ACP sessions: interactive_session_*, tui_session_*, acp_sess_*, acp_load_*, acp_fork_*)
 uv run microharness experiments backfill
 
-# Export sanitized Markdown tables for specific runs
+# Export sanitized Markdown tables for specific runs (add --detailed for Steps/Task, Prompt/Output tokens, Cost/Pass, and per-task escalation tags)
 uv run microharness experiments export --suite DeepSWE-mini --min-tasks 15
+uv run microharness experiments export --suite DeepSWE-mini --min-tasks 15 --detailed
 ```
 
 ---
@@ -122,28 +123,27 @@ Recorded runs from `~/.microharness/experiments.csv` under Docker sandboxing (`-
 | `muse-ember-1.1-deepswe-mini` | `0.5.0` | `meta/muse-ember-1.1` (`high`) | — | **11/15 (73.33%)** | — | `0.9967` | `1100` | 3.23h (11645s) | `80.4%` | `$0.0000` |
 | `muse-ember-1.1-skilled-solo-deepswe-mini` | `0.6.0` | `meta/muse-ember-1.1` (`high`) | `skilled-solo` | **12/15 (80.00%)** | — | `0.9981` | `1126` | 1467.0s | `85.6%` | `$0.0000` |
 | `muse-ember-1.1-skilled-solo-repeat3` | `0.6.0` | `meta/muse-ember-1.1` (`high`) | `skilled-solo` | **33/45 (73.33%)** | `80.00%` / `60.00%` | `0.9967` | `3438` | 5.41h (19463s) | `83.8%` | `$0.0000` |
-| `muse-ember-1.1-skilled-solo-escalate-max` | `0.7.0` | `meta/muse-ember-1.1` (`high`) | `skilled-solo` | **15/15 (100.00%)** | — | `1.0000` | `1381` | 4.60h (16566s) | `89.6%` | `$0.0000` |
 
 ### Per-Task Breakdown
 
-| Task | `exp-hy4-skilled-v0123` | `exp-hy4-solo-v0123` | `deepseek-flash-suite` | `muse-ember-1.1-deepswe-mini` | `muse-ember-1.1-skilled-solo-deepswe-mini` | `muse-ember-1.1-skilled-solo-repeat3` | `muse-ember-1.1-skilled-solo-escalate-max` |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `aiomonitor-task-snapshots-diff` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS | PASS (1.00) |
-| `bandit-structured-nosec-directives` | PASS (1.00) | FAIL (0.99) | FAIL (1.00) | FAIL (1.00) | FAIL (0.99) | 0/3 PASS | PASS (1.00) |
-| `dasel-html-document-format` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS | PASS (1.00) |
-| `dynamodb-toolbox-lazy-recursive-schemas` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS | PASS (1.00) |
-| `expr-try-catch-errors` | PASS (1.00) | FAIL (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 2/3 PASS | PASS (1.00) |
-| `ipython-session-bundle-replay` | PASS (1.00) | FAIL (0.98) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS | PASS (1.00) |
-| `koota-composite-trait-aspects` | FAIL (0.99) | PASS (1.00) | FAIL (0.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS | PASS (1.00) |
-| `narwhals-rolling-window-suite` | — | — | FAIL (0.00) | — | — | — | — |
-| `ofetch-per-origin-circuit-breaker` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS | PASS (1.00) |
-| `prometheus-transactional-reload-status` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 2/3 PASS | PASS (1.00) |
-| `prometheus-typed-label-sorting` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS | PASS (1.00) |
-| `scc-bounded-memory-spilling` | PASS (1.00) | PASS (1.00) | PASS (1.00) | FAIL (0.99) | FAIL (0.99) | 0/3 PASS | PASS (1.00) |
-| `termenv-preserve-ansi-resets` | FAIL (0.97) | FAIL (0.99) | PASS (1.00) | FAIL (0.98) | FAIL (0.99) | 0/3 PASS | PASS (1.00) |
-| `textual-kitty-key-phases` | FAIL (0.97) | FAIL (0.91) | FAIL (0.94) | FAIL (0.99) | PASS (1.00) | 2/3 PASS | PASS (1.00) |
-| `valibot-recursive-schema-composition` | PASS (1.00) | PASS (1.00) | FAIL (0.96) | PASS (1.00) | PASS (1.00) | 3/3 PASS | PASS (1.00) |
-| `yaegi-go-embed-directives` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS | PASS (1.00) |
+| Task | `exp-hy4-skilled-v0123` | `exp-hy4-solo-v0123` | `deepseek-flash-suite` | `muse-ember-1.1-deepswe-mini` | `muse-ember-1.1-skilled-solo-deepswe-mini` | `muse-ember-1.1-skilled-solo-repeat3` |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `aiomonitor-task-snapshots-diff` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS |
+| `bandit-structured-nosec-directives` | PASS (1.00) | FAIL (0.99) | FAIL (1.00) | FAIL (1.00) | FAIL (0.99) | 0/3 PASS |
+| `dasel-html-document-format` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS |
+| `dynamodb-toolbox-lazy-recursive-schemas` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS |
+| `expr-try-catch-errors` | PASS (1.00) | FAIL (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 2/3 PASS |
+| `ipython-session-bundle-replay` | PASS (1.00) | FAIL (0.98) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS |
+| `koota-composite-trait-aspects` | FAIL (0.99) | PASS (1.00) | FAIL (0.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS |
+| `narwhals-rolling-window-suite` | — | — | FAIL (0.00) | — | — | — |
+| `ofetch-per-origin-circuit-breaker` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS |
+| `prometheus-transactional-reload-status` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 2/3 PASS |
+| `prometheus-typed-label-sorting` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS |
+| `scc-bounded-memory-spilling` | PASS (1.00) | PASS (1.00) | PASS (1.00) | FAIL (0.99) | FAIL (0.99) | 0/3 PASS |
+| `termenv-preserve-ansi-resets` | FAIL (0.97) | FAIL (0.99) | PASS (1.00) | FAIL (0.98) | FAIL (0.99) | 0/3 PASS |
+| `textual-kitty-key-phases` | FAIL (0.97) | FAIL (0.91) | FAIL (0.94) | FAIL (0.99) | PASS (1.00) | 2/3 PASS |
+| `valibot-recursive-schema-composition` | PASS (1.00) | PASS (1.00) | FAIL (0.96) | PASS (1.00) | PASS (1.00) | 3/3 PASS |
+| `yaegi-go-embed-directives` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS |
 <!-- BENCHMARK_RESULTS:END -->
 
 ### Cost & Token Economics
@@ -156,7 +156,13 @@ Published `DeepSWE-mini` runs prioritize affordable fast models over flagship pr
 - **`muse-ember-1.1-deepswe-mini`** (`meta/muse-ember-1.1`, bare default, Vercel AI Gateway `$0/$0`): **`$0.0000` actual** (`$4.4323` counterfactual at `meta/muse-ember` rates `$0.10/$0.004/$0.50`) across 15 tasks (`11/15`, `139.18M` prompt tokens, `80.4%` cached, `2.52M` completion tokens, `1,100` steps).
 - **`muse-ember-1.1-skilled-solo-deepswe-mini`** (`meta/muse-ember-1.1`, [`skilled-solo`](presets.md#reference-benchmark-presets-examplespresets) on `main` `f5d35e4`, `--jobs 2`, Vercel AI Gateway `$0/$0`): **`$0.0000` actual** (`$2.5899` counterfactual at `$0.10/$0.004/$0.50`, `-41.6%` vs. bare) across 15 tasks, lifting pass rate to **`12/15 (80.00%)`** with the highest mean score (`0.9981`), cutting completion tokens by **`65.8%`** (`2.52M -> 863.1k`, including `1.71M -> 63.2k` with `0` compactions on `yaegi-go-embed-directives`), and lifting cache hit rate from `80.4%` to **`85.6%`** (`120.81M` prompt tokens, `1,126` steps). *(Table duration `1467.0s` reflects the final `--resume` pass for the last 2 tasks; cumulative per-task execution time across all 15 tasks was `11,352s` under `--jobs 2`.)*
 - **`muse-ember-1.1-skilled-solo-repeat3`** (`meta/muse-ember-1.1`, [`skilled-solo`](presets.md#reference-benchmark-presets-examplespresets) on `main` `0251ff2`, `--jobs 2 --repeat 3`, Vercel AI Gateway `$0/$0`): **`$0.0000` actual** (`$2.7108` counterfactual per 15-task sweep, `-38.8%` vs. bare) across 45 trials (`15 tasks × 3`), averaging **`11.00/15 (73.33%)`** per sweep (**`33/45`**, **`pass@3: 80.00%`**, **`pass^3: 60.00%`**, `0.9967` mean score; individual sweeps `12/15`, `10/15`, `11/15`) at **`1,146.0` steps**, **`116.28M` prompt tokens**, **`83.8%` cache hit**, and **`874.3k` completion tokens** per sweep (`-65.4%` output tokens vs. `0.5.0` bare). Across repeats, `9/15` tasks passed `3/3`, `3/15` passed `2/3` (`expr-try-catch-errors`, `prometheus-transactional-reload-status`, `textual-kitty-key-phases`), and `3/15` failed `0/3` (`bandit-structured-nosec-directives`, `scc-bounded-memory-spilling`, `termenv-preserve-ansi-resets`).
-- **`muse-ember-1.1-skilled-solo-escalate-max`** (`meta/muse-ember-1.1`, [`skilled-solo`](presets.md#reference-benchmark-presets-examplespresets) `high` → `max` on `eval_failed` via `#93`/`#133`/`#136`, combined 15-task cohort from `5d5f735` / `221a00c` / `d98bc25` (`v0.7.0` + `#137`), `--docker --docker-network none --jobs 2–3`, Vercel AI Gateway `$0/$0`): **`$0.0000` actual** (`$2.6207` counterfactual at `$0.10/$0.004/$0.50`, only `+$0.0308` vs. non-escalated `skilled-solo` and `-40.9%` vs. `0.5.0` bare) reaching **`15/15 (100.00%)`** (`1.0000` mean score, `1,381` steps, `148.85M` prompt tokens, **`89.6%` cache hit**, `1.06M` completion tokens, `16,566s` cumulative task time). `11/15` tasks passed Attempt 1 (`high`) with zero escalation overhead, and all `4/4` `eval_failed` escalations (`termenv-preserve-ansi-resets`, `bandit-structured-nosec-directives`, `scc-bounded-memory-spilling`, `expr-try-catch-errors`) converted to `1.00` on Attempt 2 (`max`). *(Follow-up model/effort/handoff ablation studies tracked in [#138](https://github.com/Kagandi/microharness/issues/138).)*
+
+### Non-Blind Reference: Verifier-Assisted Attempt 2 (`--escalate-on eval_failed`)
+
+> **Note:** Escalating on `eval_failed` passes held-out Harbor verifier failure headers and tracebacks (`eval_result.feedback`) into Attempt 2. That models a **CI-feedback repair workflow**, not a blind 1-shot benchmark score, so `eval_failed` is excluded from default `escalate_on` and these runs are separated from the blind progression table above.
+
+- **`muse-ember-1.1-skilled-solo-escalate-max`** (`meta/muse-ember-1.1`, `skilled-solo` `high` → `max` with opt-in `eval_failed`, combined 15-task cohort from `v0.7.0`, `--docker --docker-network none --jobs 2–3`): **`15/15 (100.00%)`** (`1.0000` mean score, `1,381` steps, `148.85M` prompt tokens, `89.6%` cache hit, `1.06M` completion tokens, `$2.6207` counterfactual). `11/15` passed Attempt 1 (`high`), and all `4/4` `eval_failed` escalations (`termenv`, `bandit`, `scc`, `expr`) converted on Attempt 2 (`max`).
+- **Deconfound ablations ([#138](https://github.com/Kagandi/microharness/issues/138)):** On the 4 hard tasks, `high` → `high` (`eval_failed`) also converted **`4/4 (100.00%)`** while cutting Attempt 2 tokens by `-43.6%` prompt (`6.21M` vs `11.01M`) and `-50.3%` output (`90.0k` vs `181.1k`), whereas `max`-only without escalation passed only **`1/4 (25.00%)`** (`expr`; `46.19M` prompt / `386.2k` output). Across all 15 tasks, `low` → `max` (`eval_failed`) reached **`14/15 (93.33%)`** (`10/15` Attempt 1 pass, `4/5` escalated conversions, missing `bandit` at `0.9943`) in `932` steps and `57.00M` prompt / `617.5k` output tokens (`~$0.86` counterfactual).
 
 ### Methodology & Reading Benchmark Numbers
 

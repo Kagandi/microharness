@@ -145,8 +145,7 @@
     "doom_loop",
     "max_steps_exceeded",
     "runaway_generation",
-    "finish_gate_blocked",
-    "eval_failed"
+    "finish_gate_blocked"
   ],
   "escalate_clean_workspace": false,
   "escalate_max_handoff_diff_chars": 12000,

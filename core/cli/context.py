@@ -137,6 +137,8 @@ class CliContext:
     escalate_reasoning_effort: str | None = None
     escalate_on: tuple[str, ...] | None = None
     escalate_clean_workspace: bool | None = None
+    escalate_max_handoff_diff_chars: int | None = None
+    escalate_max_handoff_output_chars: int | None = None
     model_providers: tuple[ModelProvider, ...] = ()
     auth_flows: tuple[AuthFlowProvider, ...] = ()
     plugin_provider_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -233,6 +235,8 @@ class CliContext:
             ),
             escalate_on=self.escalate_on,
             escalate_clean_workspace=self.escalate_clean_workspace,
+            escalate_max_handoff_diff_chars=self.escalate_max_handoff_diff_chars,
+            escalate_max_handoff_output_chars=self.escalate_max_handoff_output_chars,
         )
         if self.model_spec is not None:
             harness.apply_model_context_tokens(self.model_spec)

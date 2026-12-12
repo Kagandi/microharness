@@ -1350,6 +1350,376 @@ class TestExperimentTracking(unittest.TestCase):
                         run_names=[bad_spec],
                     )
 
+        # Multi-run / repeat expansion: same-(model, x_label) runs and repeat>1 attempts render as a box + per-run dots under one X-slot.
+        stacked_runs = [
+            {
+                "run_id": "ember-v050",
+                "suite_name": "DeepSWE-mini",
+                "harness_version": "0.5.0",
+                "model": "meta/muse-ember-1.1",
+                "preset": "",
+                "total_tasks": "15",
+                "passed_tasks": "11",
+                "pass_rate": "73.33",
+                "repeat": "1",
+                "total_steps": "1100",
+                "prompt_tokens": "139180000",
+                "completion_tokens": "2520000",
+                "cache_hit_rate_pct": "80.4",
+            },
+            {
+                "run_id": "ember-v060-solo",
+                "suite_name": "DeepSWE-mini",
+                "harness_version": "0.6.0",
+                "model": "meta/muse-ember-1.1",
+                "preset": "skilled-solo",
+                "total_tasks": "15",
+                "passed_tasks": "12",
+                "pass_rate": "80.00",
+                "repeat": "1",
+                "total_steps": "1126",
+                "prompt_tokens": "120810000",
+                "completion_tokens": "863100",
+                "cache_hit_rate_pct": "85.6",
+            },
+            {
+                "run_id": "ember-v060-rep3",
+                "suite_name": "DeepSWE-mini",
+                "harness_version": "0.6.0",
+                "model": "meta/muse-ember-1.1",
+                "preset": "skilled-solo",
+                "total_tasks": "45",
+                "passed_tasks": "33",
+                "pass_rate": "73.33",
+                "repeat": "3",
+                "total_steps": "3438",
+                "prompt_tokens": "348830000",
+                "completion_tokens": "2620000",
+                "cache_hit_rate_pct": "83.8",
+            },
+        ]
+        rep_task_rows = [
+            {
+                "run_id": "ember-v060-rep3",
+                "task_id": f"t{tid}",
+                "attempt": str(att),
+                "passed": "true" if passed else "false",
+                "total_steps": "75",
+                "prompt_tokens": "7800000",
+                "cached_tokens": "6500000",
+                "completion_tokens": "58000",
+            }
+            for att, pass_count in ((1, 12), (2, 10), (3, 11))
+            for tid in range(15)
+            for passed in (tid < pass_count,)
+        ]
+        stacked_svg = format_experiments_svg(stacked_runs, rep_task_rows)
+        self.assertEqual(ET.fromstring(stacked_svg).tag, "{http://www.w3.org/2000/svg}svg")
+        self.assertEqual(stacked_svg.count(">v0.6.0 (sk-solo)<"), 1)
+        self.assertIn("75.0% (n=4)", stacked_svg)
+        self.assertIn("[67–80%]", stacked_svg)
+        self.assertIn('fill-opacity="0.16"', stacked_svg)
+
+    def test_escalation_ablation_columns_cohort_and_detailed_export(self):
+        """Invariant: escalation handoff settings persist to CSV, cohort merges recompute escalated_tasks and repeat metrics, and --detailed export renders ablation metrics."""
+        global_dir = self.tmp_dir / "global"
+        tracker = CsvExperimentTracker(global_dir)
+
+        b1 = BenchmarkReport(
+            suite_name="DeepSWE-mini",
+            total_tasks=2,
+            passed_tasks=2,
+            pass_rate=100.0,
+            mean_score=1.0,
+            total_duration_s=120.0,
+            total_prompt_tokens=2_000_000,
+            total_cached_tokens=1_800_000,
+            total_completion_tokens=20_000,
+            cache_hit_rate_pct=90.0,
+            total_cost_usd=0.20,
+            escalated_tasks=1,
+            tasks=[
+                TaskReport(
+                    task_id="t1",
+                    passed=True,
+                    score=1.0,
+                    total_steps=30,
+                    duration_s=50.0,
+                    finish_reason="completed",
+                    trace_path="",
+                    workspace_path="",
+                    prompt_tokens=800_000,
+                    cached_tokens=720_000,
+                    completion_tokens=8_000,
+                    cache_hit_rate_pct=90.0,
+                    total_cost_usd=0.08,
+                ),
+                TaskReport(
+                    task_id="t2",
+                    passed=True,
+                    score=1.0,
+                    total_steps=50,
+                    duration_s=70.0,
+                    finish_reason="completed",
+                    trace_path="",
+                    workspace_path="",
+                    prompt_tokens=1_200_000,
+                    cached_tokens=1_080_000,
+                    completion_tokens=12_000,
+                    cache_hit_rate_pct=90.0,
+                    total_cost_usd=0.12,
+                    escalated=True,
+                    escalation_reason="eval_failed",
+                    escalated_from="meta/muse-ember-1.1 (high)",
+                    escalated_to="meta/muse-ember-1.1 (max)",
+                ),
+            ],
+            config={
+                "harness_version": "0.7.0",
+                "model": "meta/muse-ember-1.1",
+                "reasoning_effort": "high",
+                "preset": "skilled-solo",
+                "escalate_model": None,
+                "escalate_reasoning_effort": "max",
+                "escalate_clean_workspace": False,
+                "escalate_max_handoff_diff_chars": 12000,
+                "escalate_max_handoff_output_chars": 4000,
+                "timestamp_utc": "2026-12-12T08:00:00Z",
+            },
+        )
+        b2 = BenchmarkReport(
+            suite_name="DeepSWE-mini",
+            total_tasks=1,
+            passed_tasks=1,
+            pass_rate=100.0,
+            mean_score=1.0,
+            total_duration_s=80.0,
+            total_prompt_tokens=1_500_000,
+            total_cached_tokens=1_200_000,
+            total_completion_tokens=15_000,
+            cache_hit_rate_pct=80.0,
+            total_cost_usd=0.10,
+            escalated_tasks=1,
+            tasks=[
+                TaskReport(
+                    task_id="t3",
+                    passed=True,
+                    score=1.0,
+                    total_steps=40,
+                    duration_s=80.0,
+                    finish_reason="completed",
+                    trace_path="",
+                    workspace_path="",
+                    prompt_tokens=1_500_000,
+                    cached_tokens=1_200_000,
+                    completion_tokens=15_000,
+                    cache_hit_rate_pct=80.0,
+                    total_cost_usd=0.10,
+                    escalated=True,
+                    escalation_reason="eval_failed",
+                    escalated_from="meta/muse-ember-1.1 (high)",
+                    escalated_to="meta/muse-ember-1.1 (max)",
+                ),
+            ],
+            config={
+                "harness_version": "0.7.0",
+                "model": "meta/muse-ember-1.1",
+                "reasoning_effort": "high",
+                "preset": "skilled-solo",
+                "escalate_model": None,
+                "escalate_reasoning_effort": "max",
+                "escalate_clean_workspace": True,
+                "escalate_max_handoff_diff_chars": 0,
+                "escalate_max_handoff_output_chars": 2000,
+                "timestamp_utc": "2026-12-12T09:00:00Z",
+            },
+        )
+        solo_zero_pass = BenchmarkReport(
+            suite_name="DeepSWE-mini",
+            total_tasks=3,
+            passed_tasks=0,
+            pass_rate=0.0,
+            mean_score=0.5,
+            total_duration_s=60.0,
+            total_prompt_tokens=600_000,
+            total_cached_tokens=300_000,
+            total_completion_tokens=6_000,
+            cache_hit_rate_pct=50.0,
+            total_cost_usd=0.06,
+            tasks=[
+                TaskReport(
+                    task_id=tid,
+                    passed=False,
+                    score=0.5,
+                    total_steps=10,
+                    duration_s=20.0,
+                    finish_reason="completed",
+                    trace_path="",
+                    workspace_path="",
+                    total_cost_usd=0.02,
+                )
+                for tid in ("t1", "t2", "t3")
+            ],
+            config={
+                "harness_version": "0.7.0",
+                "model": "meta/muse-ember-1.1",
+                "reasoning_effort": "low",
+                "timestamp_utc": "2026-12-12T07:00:00Z",
+            },
+        )
+        tracker.record_run(b1, output_dir=self.tmp_dir / "runs" / "esc-b1", run_id="esc-b1")
+        tracker.record_run(b2, output_dir=self.tmp_dir / "runs" / "esc-b2", run_id="esc-b2")
+        tracker.record_run(
+            solo_zero_pass, output_dir=self.tmp_dir / "runs" / "solo-0", run_id="solo-0"
+        )
+
+        stored_runs = {r["run_id"]: r for r in load_experiment_runs(tracker.runs_csv_path)}
+        self.assertEqual(stored_runs["esc-b1"]["escalate_clean_workspace"], "false")
+        self.assertEqual(stored_runs["esc-b1"]["escalate_max_handoff_diff_chars"], "12000")
+        self.assertEqual(stored_runs["esc-b1"]["escalate_max_handoff_output_chars"], "4000")
+        self.assertEqual(stored_runs["esc-b2"]["escalate_clean_workspace"], "true")
+        self.assertEqual(stored_runs["esc-b2"]["escalate_max_handoff_diff_chars"], "0")
+        self.assertEqual(stored_runs["esc-b2"]["escalate_max_handoff_output_chars"], "2000")
+
+        runs, tasks = resolve_export_data(
+            tracker.runs_csv_path,
+            tracker.tasks_csv_path,
+            suite="DeepSWE-mini",
+            run_names=["esc-cohort=esc-b1,esc-b2", "solo-0"],
+            min_tasks=3,
+        )
+        self.assertEqual(runs[0]["escalated_tasks"], "2")
+
+        compact_md = format_experiments_markdown(runs, tasks, detailed=False)
+        self.assertIn("| Escalation |", compact_md)
+        self.assertIn("`same` (`max`) 2/3 [clean]", compact_md)
+        self.assertNotIn("Steps/Task", compact_md)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            main.main(
+                [
+                    "experiments",
+                    "export",
+                    "--global-dir",
+                    str(global_dir),
+                    "--suite",
+                    "DeepSWE-mini",
+                    "--min-tasks",
+                    "3",
+                    "--run",
+                    "esc-cohort=esc-b1,esc-b2",
+                    "--run",
+                    "solo-0",
+                    "--detailed",
+                ]
+            )
+        detailed_md = buf.getvalue().strip()
+        expected_detailed = "\n".join(
+            [
+                "| Run | Version | Model | Preset | Escalation | Pass Rate | Mean Score | Steps | Steps/Task | Duration | Prompt / Output | Cache Hit | Cost | Cost / Pass |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+                "| `esc-cohort` | `0.7.0` | `meta/muse-ember-1.1` (`high`) | `skilled-solo` | `same` (`max`) 2/3 [clean] | **3/3 (100.00%)** | `1.0000` | `120` | `40.0` | 200.0s | `3.50M` / `35.0k` | `85.7%` | `$0.3000` | `$0.1000` |",
+                "| `solo-0` | `0.7.0` | `meta/muse-ember-1.1` (`low`) | — | — | **0/3 (0.00%)** | `0.5000` | `30` | `10.0` | 60.0s | `600.0k` / `6.0k` | `50.0%` | `$0.0600` | — |",
+                "",
+                "### Per-Task Breakdown",
+                "",
+                "| Task | `esc-cohort` | `solo-0` |",
+                "| :--- | :--- | :--- |",
+                "| `t1` | PASS (1.00) | FAIL (0.50) |",
+                "| `t2` | PASS (1.00) (esc: eval_failed) | FAIL (0.50) |",
+                "| `t3` | PASS (1.00) (esc: eval_failed) | FAIL (0.50) |",
+            ]
+        )
+        self.assertEqual(detailed_md, expected_detailed)
+
+        # Cohort merging preserves repeat attempts and recomputes pass@k / pass^k.
+        rep_b1 = BenchmarkReport(
+            suite_name="DeepSWE-mini",
+            total_tasks=2,
+            passed_tasks=1,
+            pass_rate=50.0,
+            mean_score=0.5,
+            total_duration_s=10.0,
+            repeat=2,
+            tasks=[
+                TaskReport(
+                    task_id="r1",
+                    attempt=1,
+                    passed=False,
+                    score=0.0,
+                    total_steps=5,
+                    duration_s=5.0,
+                    finish_reason="completed",
+                    trace_path="",
+                    workspace_path="",
+                ),
+                TaskReport(
+                    task_id="r1",
+                    attempt=2,
+                    passed=True,
+                    score=1.0,
+                    total_steps=5,
+                    duration_s=5.0,
+                    finish_reason="completed",
+                    trace_path="",
+                    workspace_path="",
+                    escalated=True,
+                    escalation_reason="eval_failed",
+                ),
+            ],
+            config={"model": "m", "timestamp_utc": "2026-12-12T10:00:00Z"},
+        )
+        rep_b2 = BenchmarkReport(
+            suite_name="DeepSWE-mini",
+            total_tasks=2,
+            passed_tasks=2,
+            pass_rate=100.0,
+            mean_score=1.0,
+            total_duration_s=10.0,
+            repeat=2,
+            tasks=[
+                TaskReport(
+                    task_id="r2",
+                    attempt=1,
+                    passed=True,
+                    score=1.0,
+                    total_steps=4,
+                    duration_s=5.0,
+                    finish_reason="completed",
+                    trace_path="",
+                    workspace_path="",
+                ),
+                TaskReport(
+                    task_id="r2",
+                    attempt=2,
+                    passed=True,
+                    score=1.0,
+                    total_steps=4,
+                    duration_s=5.0,
+                    finish_reason="completed",
+                    trace_path="",
+                    workspace_path="",
+                ),
+            ],
+            config={"model": "m", "timestamp_utc": "2026-12-12T10:05:00Z"},
+        )
+        tracker.record_run(rep_b1, output_dir=self.tmp_dir / "runs" / "rep-b1", run_id="rep-b1")
+        tracker.record_run(rep_b2, output_dir=self.tmp_dir / "runs" / "rep-b2", run_id="rep-b2")
+        rep_runs, rep_tasks = resolve_export_data(
+            tracker.runs_csv_path,
+            tracker.tasks_csv_path,
+            run_names=["rep-cohort=rep-b1,rep-b2"],
+        )
+        self.assertEqual(len(rep_tasks), 4)
+        self.assertEqual(rep_runs[0]["repeat"], "2")
+        self.assertEqual(rep_runs[0]["pass_at_k"], "100.00")
+        self.assertEqual(rep_runs[0]["pass_pow_k"], "50.00")
+        self.assertEqual(rep_runs[0]["escalated_tasks"], "1")
+        rep_md = format_experiments_markdown(rep_runs, rep_tasks, detailed=True)
+        self.assertIn("| `r1` | 1/2 PASS (1 esc) |", rep_md)
+        self.assertIn("| `r2` | 2/2 PASS |", rep_md)
+
 
 if __name__ == "__main__":
     unittest.main()

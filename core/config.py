@@ -340,7 +340,7 @@ def _coerce_string_list(raw: Any, name: str, *, scope: str | None = None) -> lis
     return out
 
 
-def _parse_non_negative_int(
+def parse_non_negative_int(
     raw: Any,
     name: str,
     *,
@@ -373,7 +373,7 @@ def _positive_float_parser(field_name: str) -> Callable[[Any], float]:
 
 def _non_negative_int_parser(field_name: str) -> Callable[[Any], int]:
     """Returns a strict non-negative integer parser bound to ``field_name``."""
-    return lambda raw: _parse_non_negative_int(raw, field_name, default=0)
+    return lambda raw: parse_non_negative_int(raw, field_name, default=0)
 
 
 def normalize_cache_ttl(ttl: str | None) -> str | None:

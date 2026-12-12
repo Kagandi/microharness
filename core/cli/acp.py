@@ -139,6 +139,8 @@ def serve_acp(
                 escalate_reasoning_effort=context.escalate_reasoning_effort,
                 escalate_on=context.escalate_on,
                 escalate_clean_workspace=context.escalate_clean_workspace,
+                escalate_max_handoff_diff_chars=context.escalate_max_handoff_diff_chars,
+                escalate_max_handoff_output_chars=context.escalate_max_handoff_output_chars,
                 verbose=False,
             )
             if context.model_spec is not None:

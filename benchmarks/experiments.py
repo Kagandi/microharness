@@ -105,6 +105,9 @@ RUN_COLUMNS: tuple[str, ...] = (
     "escalated_tasks",
     "escalate_model",
     "escalate_reasoning_effort",
+    "escalate_clean_workspace",
+    "escalate_max_handoff_diff_chars",
+    "escalate_max_handoff_output_chars",
     "report_path",
 )
 
@@ -469,6 +472,13 @@ class CsvExperimentTracker:
             ),
             "escalate_model": _format_scalar(cfg.get("escalate_model")),
             "escalate_reasoning_effort": _format_scalar(cfg.get("escalate_reasoning_effort")),
+            "escalate_clean_workspace": _format_scalar(cfg.get("escalate_clean_workspace")),
+            "escalate_max_handoff_diff_chars": _format_scalar(
+                cfg.get("escalate_max_handoff_diff_chars")
+            ),
+            "escalate_max_handoff_output_chars": _format_scalar(
+                cfg.get("escalate_max_handoff_output_chars")
+            ),
             "report_path": report_path,
         }
 
@@ -1088,23 +1098,63 @@ def _format_duration_compact(raw_duration: str) -> str:
     return f"{seconds:.1f}s"
 
 
-def _format_task_cell(task_row: Mapping[str, str] | None) -> str:
+def _format_tokens_compact(raw_tokens: str | int | None) -> str:
+    if raw_tokens in (None, ""):
+        return "—"
+    count = int(raw_tokens)
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.2f}M"
+    if count >= 1_000:
+        return f"{count / 1_000:.1f}k"
+    return str(count)
+
+
+def _format_escalation_cell(run: Mapping[str, str]) -> str:
+    esc_model = (run.get("escalate_model") or "").strip()
+    esc_effort = (run.get("escalate_reasoning_effort") or "").strip()
+    esc_tasks = int(run.get("escalated_tasks") or 0)
+    total_tasks = int(run.get("total_tasks") or 0)
+    if not esc_model and not esc_effort and esc_tasks <= 0:
+        return "—"
+    if esc_model and esc_effort:
+        target = f"`{esc_model}` (`{esc_effort}`)"
+    elif esc_model:
+        target = f"`{esc_model}`"
+    elif esc_effort:
+        target = f"`same` (`{esc_effort}`)"
+    else:
+        target = "escalated"
+    clean_tag = " [clean]" if run.get("escalate_clean_workspace") == "true" else ""
+    count_str = f" {esc_tasks}/{total_tasks}" if total_tasks > 0 else f" {esc_tasks}"
+    return f"{target}{count_str}{clean_tag}"
+
+
+def _format_task_cell(task_row: Mapping[str, str] | None, *, detailed: bool = False) -> str:
     if task_row is None:
         return "—"
     status = "PASS" if task_row.get("passed") == "true" else "FAIL"
     raw_score = task_row.get("score", "")
-    if raw_score:
-        return f"{status} ({float(raw_score):.2f})"
-    return status
+    base = f"{status} ({float(raw_score):.2f})" if raw_score else status
+    if detailed and task_row.get("escalated") == "true":
+        reason = (task_row.get("escalation_reason") or "").strip()
+        return f"{base} (esc: {reason})" if reason else f"{base} (esc)"
+    return base
 
 
-def _format_task_cell_group(task_rows: Sequence[Mapping[str, str]] | None) -> str:
+def _format_task_cell_group(
+    task_rows: Sequence[Mapping[str, str]] | None, *, detailed: bool = False
+) -> str:
     if not task_rows:
         return "—"
     if len(task_rows) == 1:
-        return _format_task_cell(task_rows[0])
+        return _format_task_cell(task_rows[0], detailed=detailed)
     passed_count = sum(1 for row in task_rows if row.get("passed") == "true")
-    return f"{passed_count}/{len(task_rows)} PASS"
+    base = f"{passed_count}/{len(task_rows)} PASS"
+    if detailed:
+        esc_count = sum(1 for row in task_rows if row.get("escalated") == "true")
+        if esc_count > 0:
+            return f"{base} ({esc_count} esc)"
+    return base
 
 
 def format_experiments_markdown(
@@ -1112,20 +1162,35 @@ def format_experiments_markdown(
     task_rows: Sequence[Mapping[str, str]] = (),
     *,
     include_tasks: bool = True,
+    detailed: bool = False,
 ) -> str:
     """Renders sanitized Markdown summary and optional per-task matrix for selected runs."""
     if not runs:
         return "_No matching experiment runs found._"
 
+    show_escalation = any(
+        bool(
+            (r.get("escalate_model") or "").strip()
+            or (r.get("escalate_reasoning_effort") or "").strip()
+            or int(r.get("escalated_tasks") or 0) > 0
+        )
+        for r in runs
+    )
+    esc_hdr = " Escalation |" if show_escalation else ""
+    esc_align = " :--- |" if show_escalation else ""
     show_repeat = any((r.get("pass_at_k") or r.get("pass_pow_k")) for r in runs)
     repeat_hdr = " pass@k / pass^k |" if show_repeat else ""
     repeat_align = " :--- |" if show_repeat else ""
+    steps_task_hdr = " Steps/Task |" if detailed else ""
+    steps_task_align = " :--- |" if detailed else ""
+    tokens_hdr = " Prompt / Output |" if detailed else ""
+    tokens_align = " :--- |" if detailed else ""
     show_cost = any(extract_reported_cost(r) is not None for r in runs)
-    cost_hdr = " Cost |" if show_cost else ""
-    cost_align = " :--- |" if show_cost else ""
+    cost_hdr = (" Cost | Cost / Pass |" if detailed else " Cost |") if show_cost else ""
+    cost_align = (" :--- | :--- |" if detailed else " :--- |") if show_cost else ""
     lines = [
-        f"| Run | Version | Model | Preset | Pass Rate |{repeat_hdr} Mean Score | Steps | Duration | Cache Hit |{cost_hdr}",
-        f"| :--- | :--- | :--- | :--- | :--- |{repeat_align} :--- | :--- | :--- | :--- |{cost_align}",
+        f"| Run | Version | Model | Preset |{esc_hdr} Pass Rate |{repeat_hdr} Mean Score | Steps |{steps_task_hdr} Duration |{tokens_hdr} Cache Hit |{cost_hdr}",
+        f"| :--- | :--- | :--- | :--- |{esc_align} :--- |{repeat_align} :--- | :--- |{steps_task_align} :--- |{tokens_align} :--- |{cost_align}",
     ]
     for r in runs:
         run_label = f"`{r.get('run_name') or r.get('run_id', '')}`"
@@ -1134,6 +1199,7 @@ def format_experiments_markdown(
         if r.get("reasoning_effort"):
             model = f"{model} (`{r['reasoning_effort']}`)"
         preset = f"`{r['preset']}`" if r.get("preset") else "—"
+        esc_cell = f" {_format_escalation_cell(r)} |" if show_escalation else ""
         passed = r.get("passed_tasks", "0")
         total = r.get("total_tasks", "0")
         pass_pct = r.get("pass_rate", "0.00")
@@ -1146,14 +1212,38 @@ def format_experiments_markdown(
             rep_cell = ""
         score = f"`{r['mean_score']}`" if r.get("mean_score") else "—"
         steps = f"`{r['total_steps']}`" if r.get("total_steps") else "—"
+        total_int = int(total or 0)
+        steps_int = int(r.get("total_steps") or 0)
+        steps_task_cell = (
+            f" {f'`{steps_int / total_int:.1f}`' if (total_int > 0 and r.get('total_steps')) else '—'} |"
+            if detailed
+            else ""
+        )
         duration = _format_duration_compact(r.get("duration_s", ""))
+        if detailed:
+            p_tok = _format_tokens_compact(r.get("prompt_tokens"))
+            c_tok = _format_tokens_compact(r.get("completion_tokens"))
+            tokens_cell = f" `{p_tok}` / `{c_tok}` |" if (p_tok != "—" or c_tok != "—") else " — |"
+        else:
+            tokens_cell = ""
         cache = f"`{r['cache_hit_rate_pct']}%`" if r.get("cache_hit_rate_pct") else "—"
         cost_val = extract_reported_cost(r)
-        cost_cell = (
-            f" {f'`${cost_val:.4f}`' if cost_val is not None else '—'} |" if show_cost else ""
-        )
+        if show_cost:
+            cost_str = f"`${cost_val:.4f}`" if cost_val is not None else "—"
+            if detailed:
+                passed_int = int(passed or 0)
+                cost_per_pass = (
+                    f"`${cost_val / passed_int:.4f}`"
+                    if (cost_val is not None and passed_int > 0)
+                    else "—"
+                )
+                cost_cell = f" {cost_str} | {cost_per_pass} |"
+            else:
+                cost_cell = f" {cost_str} |"
+        else:
+            cost_cell = ""
         lines.append(
-            f"| {run_label} | {ver} | {model} | {preset} | {pass_cell} |{rep_cell} {score} | {steps} | {duration} | {cache} |{cost_cell}"
+            f"| {run_label} | {ver} | {model} | {preset} |{esc_cell} {pass_cell} |{rep_cell} {score} | {steps} |{steps_task_cell} {duration} |{tokens_cell} {cache} |{cost_cell}"
         )
 
     run_ids = [r.get("run_id", "") for r in runs]
@@ -1172,7 +1262,7 @@ def format_experiments_markdown(
         for task_id in sorted(by_task):
             per_run = by_task[task_id]
             cells = [f"`{task_id}`"] + [
-                _format_task_cell_group(per_run.get(rid)) for rid in run_ids
+                _format_task_cell_group(per_run.get(rid), detailed=detailed) for rid in run_ids
             ]
             lines.append("| " + " | ".join(cells) + " |")
 
@@ -1235,12 +1325,14 @@ def merge_experiment_cohort(
     run_id_set = set(run_order)
     scoped_tasks = [t for t in component_tasks if t.get("run_id") in run_id_set]
 
-    dedup_tasks: dict[str, dict[str, str]] = {}
+    dedup_tasks: dict[tuple[str, str], dict[str, str]] = {}
     for t in scoped_tasks:
         tid = t.get("task_id", "")
         if not tid:
             continue
-        prev = dedup_tasks.get(tid)
+        attempt_key = (t.get("attempt") or "1").strip() or "1"
+        dedup_key = (tid, attempt_key)
+        prev = dedup_tasks.get(dedup_key)
         if prev is None or (
             (t.get("timestamp_utc", ""), run_order.get(t.get("run_id", ""), -1))
             >= (prev.get("timestamp_utc", ""), run_order.get(prev.get("run_id", ""), -1))
@@ -1248,12 +1340,13 @@ def merge_experiment_cohort(
             copy_row = dict(t)
             copy_row["run_id"] = cohort_id
             copy_row["run_name"] = label
-            dedup_tasks[tid] = copy_row
+            dedup_tasks[dedup_key] = copy_row
 
     merged_tasks = list(dedup_tasks.values())
     if merged_tasks:
         total_tasks = len(merged_tasks)
         passed_tasks = sum(1 for t in merged_tasks if t.get("passed") == "true")
+        escalated_tasks = sum(1 for t in merged_tasks if t.get("escalated") == "true")
         scores = [float(t["score"]) for t in merged_tasks if t.get("score")]
         mean_score = sum(scores) / len(scores) if scores else 0.0
         total_steps = sum(int(t.get("total_steps") or 0) for t in merged_tasks)
@@ -1266,6 +1359,7 @@ def merge_experiment_cohort(
     else:
         total_tasks = sum(int(r.get("total_tasks") or 0) for r in component_runs)
         passed_tasks = sum(int(r.get("passed_tasks") or 0) for r in component_runs)
+        escalated_tasks = sum(int(r.get("escalated_tasks") or 0) for r in component_runs)
         weighted = sum(
             float(r.get("mean_score") or 0.0) * int(r.get("total_tasks") or 0)
             for r in component_runs
@@ -1284,6 +1378,33 @@ def merge_experiment_cohort(
     total_cost = sum_reported_costs(costs)
 
     merged_run = dict(latest_run)
+    repeat_updates: dict[str, str] = {}
+    if merged_tasks:
+        by_task_attempts: dict[str, list[Mapping[str, str]]] = {}
+        max_attempt = 1
+        for t in merged_tasks:
+            tid = t.get("task_id", "")
+            if tid:
+                by_task_attempts.setdefault(tid, []).append(t)
+            att_num = int((t.get("attempt") or "1").strip() or 1)
+            if att_num > max_attempt:
+                max_attempt = att_num
+        if max_attempt > 1 and by_task_attempts:
+            any_pass = sum(
+                1
+                for grp in by_task_attempts.values()
+                if any(r.get("passed") == "true" for r in grp)
+            )
+            all_pass = sum(
+                1
+                for grp in by_task_attempts.values()
+                if len(grp) >= max_attempt and all(r.get("passed") == "true" for r in grp)
+            )
+            repeat_updates = {
+                "repeat": str(max_attempt),
+                "pass_at_k": f"{any_pass / len(by_task_attempts) * 100.0:.2f}",
+                "pass_pow_k": f"{all_pass / len(by_task_attempts) * 100.0:.2f}",
+            }
     merged_run.update(
         {
             "run_id": cohort_id,
@@ -1292,6 +1413,7 @@ def merge_experiment_cohort(
             "passed_tasks": str(passed_tasks),
             "pass_rate": f"{pass_rate:.2f}",
             "mean_score": f"{mean_score:.4f}",
+            **repeat_updates,
             "total_steps": str(total_steps),
             "duration_s": f"{duration_s:.2f}",
             "prompt_tokens": str(prompt_tokens),
@@ -1300,6 +1422,7 @@ def merge_experiment_cohort(
             "cache_hit_rate_pct": f"{cache_pct:.1f}",
             "rate_limit_wait_s": f"{rate_limit_wait_s:.2f}",
             "total_cost_usd": f"{total_cost:.6f}" if total_cost is not None else "",
+            "escalated_tasks": str(escalated_tasks),
         }
     )
     return merged_run, merged_tasks
@@ -1476,6 +1599,63 @@ def _short_x_label(run: Mapping[str, str], *, compact: bool = False) -> str:
     return f"{ver} ({tag})" if ver != "pre-.22" else ver
 
 
+def _expand_svg_run_samples(
+    run: Mapping[str, str],
+    run_tasks: Sequence[Mapping[str, str]],
+) -> list[dict[str, float | int]]:
+    """Splits a multi-repeat run into per-sweep metric samples when task attempt rows exist."""
+    repeat_val = max(1, int(run.get("repeat") or 1))
+    if repeat_val > 1 and run_tasks:
+        by_attempt: dict[int, list[Mapping[str, str]]] = {}
+        for t in run_tasks:
+            att = max(1, int((t.get("attempt") or "1").strip() or 1))
+            by_attempt.setdefault(att, []).append(t)
+        if len(by_attempt) > 1:
+            samples: list[dict[str, float | int]] = []
+            for att in sorted(by_attempt):
+                grp = by_attempt[att]
+                n_t = max(1, len(grp))
+                passed = sum(1 for r in grp if r.get("passed") == "true")
+                pct = passed / n_t * 100.0
+                steps_avg = sum(int(r.get("total_steps") or 0) for r in grp) / n_t
+                out_k = sum(int(r.get("completion_tokens") or 0) for r in grp) / n_t / 1000.0
+                prompt_sum = sum(int(r.get("prompt_tokens") or 0) for r in grp)
+                cached_sum = sum(int(r.get("cached_tokens") or 0) for r in grp)
+                in_m = prompt_sum / n_t / 1_000_000.0
+                cache = (
+                    (cached_sum / prompt_sum * 100.0)
+                    if prompt_sum > 0
+                    else float(run.get("cache_hit_rate_pct") or 0.0)
+                )
+                samples.append(
+                    {
+                        "passed": passed,
+                        "total": n_t,
+                        "pct": pct,
+                        "steps": steps_avg,
+                        "out_k": out_k,
+                        "in_m": in_m,
+                        "cache": cache,
+                    }
+                )
+            return samples
+
+    n_tasks = max(1, int(run.get("total_tasks") or 1))
+    passed = int(run.get("passed_tasks") or 0)
+    pct = float(run.get("pass_rate") or (passed / n_tasks * 100.0))
+    return [
+        {
+            "passed": passed,
+            "total": n_tasks,
+            "pct": pct,
+            "steps": float(run.get("total_steps") or 0) / n_tasks,
+            "out_k": float(run.get("completion_tokens") or 0) / n_tasks / 1000.0,
+            "in_m": float(run.get("prompt_tokens") or 0) / n_tasks / 1_000_000.0,
+            "cache": float(run.get("cache_hit_rate_pct") or 0.0),
+        }
+    ]
+
+
 def _render_svg_line_panel(
     *,
     x0: float,
@@ -1484,28 +1664,34 @@ def _render_svg_line_panel(
     height: float,
     title: str,
     subtitle: str,
-    points: Sequence[tuple[str, float, str, str]],
+    points: Sequence[tuple[int, str, float, str, str]],
     x_labels: Sequence[str],
     y_format: str,
     floor: float | None = None,
     ceil: float | None = None,
     min_span: float = 1.0,
     show_model_sub: bool = False,
+    multi_label_mode: str = "mean_count",
+    value_format: str | None = None,
 ) -> list[str]:
-    """Renders a single card panel with gridlines, per-model lines, hollow/filled markers, and labels."""
-    vals = [p[1] for p in points]
+    """Renders a single card panel with gridlines, progression lines, and box+dot distributions for multi-run slots."""
+    vals = [p[2] for p in points]
     ymin, ymax, ticks = _svg_nice_bounds(vals, floor=floor, ceil=ceil, min_span=min_span)
     pad_l, pad_r, pad_t, pad_b = 54.0, 24.0, 46.0, 34.0
     pw = width - pad_l - pad_r
     ph = height - pad_t - pad_b
     px0 = x0 + pad_l
     py0 = y0 + pad_t
-    n = len(points)
+    n_slots = max(1, len(x_labels))
 
-    def _x_at(idx: int) -> float:
-        if n == 1:
+    def _x_at(slot_idx: int) -> float:
+        if n_slots == 1:
             return px0 + pw / 2.0
-        return px0 + (pw * idx / (n - 1)) if n <= 4 else px0 + 24.0 + (pw - 48.0) * idx / (n - 1)
+        return (
+            px0 + (pw * slot_idx / (n_slots - 1))
+            if n_slots <= 4
+            else px0 + 24.0 + (pw - 48.0) * slot_idx / (n_slots - 1)
+        )
 
     def _y_at(val: float) -> float:
         ratio = (val - ymin) / (ymax - ymin) if ymax > ymin else 0.5
@@ -1532,49 +1718,146 @@ def _render_svg_line_panel(
         f'<line x1="{px0:.1f}" y1="{py0 + ph:.1f}" x2="{px0 + pw:.1f}" y2="{py0 + ph:.1f}" stroke="#484f58" stroke-width="1"/>'
     )
 
-    by_model: dict[str, list[tuple[int, float, str]]] = {}
-    for idx, (model_key, val, _label_txt, color) in enumerate(points):
-        by_model.setdefault(model_key, []).append((idx, val, color))
+    by_model_slots: dict[str, dict[int, list[tuple[float, str, str]]]] = {}
+    by_slot_model: dict[tuple[int, str], list[tuple[float, str, str]]] = {}
+    for slot_idx, model_key, val, label_txt, color in points:
+        by_model_slots.setdefault(model_key, {}).setdefault(slot_idx, []).append(
+            (val, label_txt, color)
+        )
+        by_slot_model.setdefault((slot_idx, model_key), []).append((val, label_txt, color))
 
-    for _model_key, group in by_model.items():
-        if len(group) >= 2:
-            color = group[0][2]
-            poly = " ".join(f"{_x_at(i):.1f},{_y_at(v):.1f}" for i, v, _ in group)
+    slot_means_for_model: dict[str, dict[int, float]] = {
+        m: {
+            s_idx: sum(item[0] for item in entries) / len(entries)
+            for s_idx, entries in slot_map.items()
+        }
+        for m, slot_map in by_model_slots.items()
+    }
+    ordered_slots_for_model: dict[str, list[int]] = {
+        m: sorted(slot_map) for m, slot_map in by_model_slots.items()
+    }
+
+    for model_key, slot_map in by_model_slots.items():
+        ordered_slots = ordered_slots_for_model[model_key]
+        if len(ordered_slots) >= 2:
+            color = slot_map[ordered_slots[0]][0][2]
+            poly = " ".join(
+                f"{_x_at(s_idx):.1f},{_y_at(slot_means_for_model[model_key][s_idx]):.1f}"
+                for s_idx in ordered_slots
+            )
             lines.append(
                 f'<polyline points="{poly}" fill="none" stroke="{color}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>'
             )
 
-    last_idx_for_model = {m: g[-1][0] for m, g in by_model.items()}
-    for idx, (model_key, val, label_txt, color) in enumerate(points):
-        cx = _x_at(idx)
-        cy = _y_at(val)
-        is_latest = last_idx_for_model.get(model_key) == idx
-        fill_col = color if is_latest else "#141821"
-        stroke_col = "#141821" if is_latest else color
-        r = 5.0 if is_latest else 4.5
-        lines.append(
-            f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" fill="{fill_col}" stroke="{stroke_col}" stroke-width="2"/>'
-        )
-        prev_v = points[idx - 1][1] if idx > 0 and points[idx - 1][0] == model_key else None
-        next_v = points[idx + 1][1] if idx + 1 < n and points[idx + 1][0] == model_key else None
-        is_dip = (prev_v is not None and val < prev_v) or (next_v is not None and val < next_v)
-        above = (not is_dip) and cy >= py0 + 10.0
-        if prev_v is not None and next_v is not None and val >= prev_v and val >= next_v:
-            above = True
-        if cy > py0 + ph * 0.85:
-            above = True
-        ly = cy - 10.0 if above else cy + 16.0
-        lines.append(
-            f'<text x="{cx:.1f}" y="{ly:.1f}" font-size="10" fill="#e6edf3" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">{html.escape(label_txt)}</text>'
-        )
-        if show_model_sub:
-            sy = cy + 14.0 if above else ly + 11.0
-            short_m = model_key.split("/")[-1][:18]
+    last_slot_for_model = {m: max(slot_map) for m, slot_map in by_model_slots.items()}
+
+    for (slot_idx, model_key), grp in sorted(by_slot_model.items()):
+        cx = _x_at(slot_idx)
+        is_latest_slot = last_slot_for_model.get(model_key) == slot_idx
+        color = grp[0][2]
+
+        if len(grp) == 1:
+            val, label_txt, _ = grp[0]
+            cy = _y_at(val)
+            fill_col = color if is_latest_slot else "#141821"
+            stroke_col = "#141821" if is_latest_slot else color
+            r = 5.0 if is_latest_slot else 4.5
             lines.append(
-                f'<text x="{cx:.1f}" y="{sy:.1f}" font-size="8.5" fill="#8b949e" text-anchor="middle" font-family="ui-sans-serif,system-ui,sans-serif">{html.escape(short_m)}</text>'
+                f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" fill="{fill_col}" stroke="{stroke_col}" stroke-width="2"/>'
             )
+            m_slots = ordered_slots_for_model[model_key]
+            pos_in_m = m_slots.index(slot_idx)
+            prev_v = (
+                slot_means_for_model[model_key][m_slots[pos_in_m - 1]] if pos_in_m > 0 else None
+            )
+            next_v = (
+                slot_means_for_model[model_key][m_slots[pos_in_m + 1]]
+                if pos_in_m + 1 < len(m_slots)
+                else None
+            )
+            is_dip = (prev_v is not None and val < prev_v) or (next_v is not None and val < next_v)
+            above = (not is_dip) and cy >= py0 + 10.0
+            if prev_v is not None and next_v is not None and val >= prev_v and val >= next_v:
+                above = True
+            if cy > py0 + ph * 0.85:
+                above = True
+            ly = cy - 10.0 if above else cy + 16.0
+            lines.append(
+                f'<text x="{cx:.1f}" y="{ly:.1f}" font-size="10" fill="#e6edf3" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">{html.escape(label_txt)}</text>'
+            )
+            if show_model_sub:
+                sy = cy + 14.0 if above else ly + 11.0
+                short_m = model_key.split("/")[-1][:18]
+                lines.append(
+                    f'<text x="{cx:.1f}" y="{sy:.1f}" font-size="8.5" fill="#8b949e" text-anchor="middle" font-family="ui-sans-serif,system-ui,sans-serif">{html.escape(short_m)}</text>'
+                )
+        else:
+            vals_grp = [item[0] for item in grp]
+            v_min, v_max = min(vals_grp), max(vals_grp)
+            v_mean = sum(vals_grp) / len(vals_grp)
+            cy_hi = _y_at(v_max)
+            cy_lo = _y_at(v_min)
+            cy_mean = _y_at(v_mean)
+
+            box_w = 24.0
+            bx = cx - box_w / 2.0
+            box_h = max(6.0, cy_lo - cy_hi)
+            box_y = cy_hi if (cy_lo - cy_hi) >= 6.0 else cy_mean - 3.0
+            lines.append(
+                f'<rect x="{bx:.1f}" y="{box_y:.1f}" width="{box_w:.1f}" height="{box_h:.1f}" rx="3" fill="{color}" fill-opacity="0.16" stroke="{color}" stroke-width="1.4"/>'
+            )
+            lines.append(
+                f'<line x1="{bx:.1f}" y1="{cy_mean:.1f}" x2="{bx + box_w:.1f}" y2="{cy_mean:.1f}" stroke="{color}" stroke-width="2.2"/>'
+            )
+
+            # Plot one dot per run inside the box, horizontally jittered around cx so every run is countable.
+            k = len(grp)
+            spread = min(14.0, max(6.0, (k - 1) * 4.5))
+            sorted_vals = sorted(vals_grp)
+            for idx_pt, pt_val in enumerate(sorted_vals):
+                px = cx if k == 1 else cx - spread / 2.0 + spread * idx_pt / (k - 1)
+                py = _y_at(pt_val)
+                lines.append(
+                    f'<circle cx="{px:.1f}" cy="{py:.1f}" r="3.0" fill="#141821" stroke="{color}" stroke-width="1.7"/>'
+                )
+
+            if is_latest_slot:
+                lines.append(
+                    f'<circle cx="{cx:.1f}" cy="{cy_mean:.1f}" r="4.2" fill="{color}" stroke="#141821" stroke-width="1.5"/>'
+                )
+
+            if multi_label_mode == "mean_count":
+                top_lbl = f"{v_mean:.1f}% (n={k})"
+                bot_lbl = f"[{v_min:.0f}–{v_max:.0f}%]" if v_max > v_min else ""
+            else:
+                v_fmt = value_format or y_format
+                top_lbl = v_fmt.format(v_mean)
+                bot_lbl = (
+                    f"[{v_fmt.format(v_min)}–{v_fmt.format(v_max)}]"
+                    if round(v_max, 1) > round(v_min, 1)
+                    else ""
+                )
+
+            ly_top = min(box_y, cy_hi) - 7.0
+            lines.append(
+                f'<text x="{cx:.1f}" y="{ly_top:.1f}" font-size="10" fill="#e6edf3" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">{html.escape(top_lbl)}</text>'
+            )
+            sub_y = max(box_y + box_h, cy_lo) + 12.0
+            if bot_lbl:
+                lines.append(
+                    f'<text x="{cx:.1f}" y="{sub_y:.1f}" font-size="9" fill="#c9d1d9" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">{html.escape(bot_lbl)}</text>'
+                )
+                sub_y += 11.0
+            if show_model_sub:
+                short_m = model_key.split("/")[-1][:18]
+                lines.append(
+                    f'<text x="{cx:.1f}" y="{sub_y:.1f}" font-size="8.5" fill="#8b949e" text-anchor="middle" font-family="ui-sans-serif,system-ui,sans-serif">{html.escape(short_m)}</text>'
+                )
+
+    for slot_idx, lbl in enumerate(x_labels):
+        cx = _x_at(slot_idx)
         lines.append(
-            f'<text x="{cx:.1f}" y="{py0 + ph + 16:.1f}" font-size="9.5" fill="#8b949e" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">{html.escape(x_labels[idx])}</text>'
+            f'<text x="{cx:.1f}" y="{py0 + ph + 16:.1f}" font-size="9.5" fill="#8b949e" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">{html.escape(lbl)}</text>'
         )
 
     return lines
@@ -1582,6 +1865,7 @@ def _render_svg_line_panel(
 
 def format_experiments_svg(
     runs: Sequence[Mapping[str, str]],
+    task_rows: Sequence[Mapping[str, str]] = (),
     *,
     title: str | None = None,
 ) -> str:
@@ -1605,29 +1889,48 @@ def format_experiments_svg(
         for idx, m in enumerate(ordered_models)
     }
 
-    x_labels_wide = [_short_x_label(r, compact=False) for r in runs]
-    x_labels_compact = [_short_x_label(r, compact=True) for r in runs]
-    pass_pts: list[tuple[str, float, str, str]] = []
-    step_pts: list[tuple[str, float, str, str]] = []
-    out_pts: list[tuple[str, float, str, str]] = []
-    cache_pts: list[tuple[str, float, str, str]] = []
-    in_bars: list[tuple[str, float, str]] = []
+    tasks_by_run_id: dict[str, list[Mapping[str, str]]] = {}
+    for t in task_rows:
+        rid = t.get("run_id", "")
+        if rid:
+            tasks_by_run_id.setdefault(rid, []).append(t)
+
+    slot_index_by_key: dict[tuple[str, str], int] = {}
+    x_labels_wide: list[str] = []
+    x_labels_compact: list[str] = []
+    pass_pts: list[tuple[int, str, float, str, str]] = []
+    step_pts: list[tuple[int, str, float, str, str]] = []
+    out_pts: list[tuple[int, str, float, str, str]] = []
+    cache_pts: list[tuple[int, str, float, str, str]] = []
+    in_bars: list[tuple[int, str, float, str]] = []
 
     for r in runs:
         m = (r.get("model") or "unknown").strip()
         col = model_colors[m]
-        n_tasks = max(1, int(r.get("total_tasks") or 1))
-        passed = int(r.get("passed_tasks") or 0)
-        pct = float(r.get("pass_rate") or (passed / n_tasks * 100.0))
-        steps_avg = float(r.get("total_steps") or 0) / n_tasks
-        out_k = float(r.get("completion_tokens") or 0) / n_tasks / 1000.0
-        in_m = float(r.get("prompt_tokens") or 0) / n_tasks / 1_000_000.0
-        cache = float(r.get("cache_hit_rate_pct") or 0.0)
-        pass_pts.append((m, pct, f"{pct:.1f}% ({passed}/{n_tasks})", col))
-        step_pts.append((m, steps_avg, f"{steps_avg:.0f}", col))
-        out_pts.append((m, out_k, f"{out_k:.0f}k", col))
-        cache_pts.append((m, cache, f"{cache:.1f}%", col))
-        in_bars.append((m, in_m, col))
+        wide_lbl = _short_x_label(r, compact=False)
+        compact_lbl = _short_x_label(r, compact=True)
+        slot_key = (m, wide_lbl)
+        if slot_key not in slot_index_by_key:
+            slot_index_by_key[slot_key] = len(x_labels_wide)
+            x_labels_wide.append(wide_lbl)
+            x_labels_compact.append(compact_lbl)
+        slot_idx = slot_index_by_key[slot_key]
+
+        run_tasks = tasks_by_run_id.get(r.get("run_id", ""), [])
+        samples = _expand_svg_run_samples(r, run_tasks)
+        for sample in samples:
+            pct = float(sample["pct"])
+            passed = int(sample["passed"])
+            n_t = int(sample["total"])
+            steps_avg = float(sample["steps"])
+            out_k = float(sample["out_k"])
+            in_m = float(sample["in_m"])
+            cache = float(sample["cache"])
+            pass_pts.append((slot_idx, m, pct, f"{pct:.1f}% ({passed}/{n_t})", col))
+            step_pts.append((slot_idx, m, steps_avg, f"{steps_avg:.0f}", col))
+            out_pts.append((slot_idx, m, out_k, f"{out_k:.0f}k", col))
+            cache_pts.append((slot_idx, m, cache, f"{cache:.1f}%", col))
+            in_bars.append((slot_idx, m, in_m, col))
 
     suite_label = (runs[0].get("suite_name") or "Benchmark").strip()
     chart_title = title or f"{suite_label} Progression by Harness Version & Model"
@@ -1653,7 +1956,7 @@ def format_experiments_svg(
             width=svg_w - pad * 2,
             height=p1_h,
             title=chart_title,
-            subtitle="within-model progression (filled = latest)",
+            subtitle="within-model progression (box = multi-run range)",
             points=pass_pts,
             x_labels=x_labels_wide,
             y_format="{:.0f}%",
@@ -1661,6 +1964,7 @@ def format_experiments_svg(
             ceil=100.0,
             min_span=20.0,
             show_model_sub=True,
+            multi_label_mode="mean_count",
         )
     )
 
@@ -1688,6 +1992,7 @@ def format_experiments_svg(
             y_format="{:.0f}",
             floor=0.0,
             min_span=20.0,
+            multi_label_mode="metric",
         )
     )
     parts.extend(
@@ -1703,12 +2008,13 @@ def format_experiments_svg(
             y_format="{:.0f}k",
             floor=0.0,
             min_span=20.0,
+            multi_label_mode="metric",
         )
     )
 
     row3_y = row2_y + p2_h + 12.0
     # Left bottom panel: Prompt Tokens / Task (M) bar chart
-    in_vals = [b[1] for b in in_bars]
+    in_vals = [b[2] for b in in_bars]
     _, in_max, in_ticks = _svg_nice_bounds([0.0, *in_vals], floor=0.0, min_span=2.0)
     in_min = 0.0
     parts.append(
@@ -1731,21 +2037,47 @@ def format_experiments_svg(
         parts.append(
             f'<text x="{bpx0 - 8:.1f}" y="{ty + 3.5:.1f}" font-size="10" fill="#8b949e" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">{tick:.0f}M</text>'
         )
-    slot_w = bpw / max(1, len(in_bars))
+    bars_by_slot: dict[int, list[tuple[str, float, str]]] = {}
+    for slot_idx, m, val_m, col in in_bars:
+        bars_by_slot.setdefault(slot_idx, []).append((m, val_m, col))
+    n_bar_slots = max(1, len(x_labels_compact))
+    slot_w = bpw / n_bar_slots
     bar_w = min(30.0, max(10.0, slot_w * 0.58))
-    for idx, (_, val_m, col) in enumerate(in_bars):
-        bx = bpx0 + slot_w * idx + (slot_w - bar_w) / 2.0
-        bh = max(2.0, bph * ((val_m - in_min) / (in_max - in_min)))
+    for slot_idx in range(n_bar_slots):
+        grp = bars_by_slot.get(slot_idx, [])
+        if not grp:
+            continue
+        k = len(grp)
+        slot_cx = bpx0 + slot_w * slot_idx + slot_w / 2.0
+        col = grp[-1][2]
+        vals_m = [item[1] for item in grp]
+        mean_m = sum(vals_m) / k
+        bx = slot_cx - bar_w / 2.0
+        bh = max(2.0, bph * ((mean_m - in_min) / (in_max - in_min)))
         by = bpy0 + bph - bh
-        cx = bx + bar_w / 2.0
         parts.append(
-            f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="3" fill="{col}" opacity="0.85"/>'
+            f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="3" fill="{col}" opacity="0.82"/>'
+        )
+        top_y = by
+        if k > 1:
+            v_lo, v_hi = min(vals_m), max(vals_m)
+            y_hi = bpy0 + bph * (1.0 - (v_hi - in_min) / (in_max - in_min))
+            y_lo = bpy0 + bph * (1.0 - (v_lo - in_min) / (in_max - in_min))
+            top_y = min(top_y, y_hi)
+            parts.append(
+                f'<line x1="{slot_cx:.1f}" y1="{y_hi:.1f}" x2="{slot_cx:.1f}" y2="{y_lo:.1f}" stroke="#e6edf3" stroke-width="1.4" opacity="0.85"/>'
+            )
+            parts.append(
+                f'<line x1="{slot_cx - 4:.1f}" y1="{y_hi:.1f}" x2="{slot_cx + 4:.1f}" y2="{y_hi:.1f}" stroke="#e6edf3" stroke-width="1.4" opacity="0.85"/>'
+            )
+            parts.append(
+                f'<line x1="{slot_cx - 4:.1f}" y1="{y_lo:.1f}" x2="{slot_cx + 4:.1f}" y2="{y_lo:.1f}" stroke="#e6edf3" stroke-width="1.4" opacity="0.85"/>'
+            )
+        parts.append(
+            f'<text x="{slot_cx:.1f}" y="{top_y - 5:.1f}" font-size="9.5" fill="#e6edf3" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">{mean_m:.1f}</text>'
         )
         parts.append(
-            f'<text x="{cx:.1f}" y="{by - 5:.1f}" font-size="9.5" fill="#e6edf3" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">{val_m:.1f}</text>'
-        )
-        parts.append(
-            f'<text x="{cx:.1f}" y="{bpy0 + bph + 16:.1f}" font-size="9" fill="#8b949e" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">{html.escape(x_labels_compact[idx])}</text>'
+            f'<text x="{slot_cx:.1f}" y="{bpy0 + bph + 16:.1f}" font-size="9" fill="#8b949e" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">{html.escape(x_labels_compact[slot_idx])}</text>'
         )
 
     parts.extend(
@@ -1762,6 +2094,8 @@ def format_experiments_svg(
             floor=0.0,
             ceil=100.0,
             min_span=15.0,
+            multi_label_mode="metric",
+            value_format="{:.1f}%",
         )
     )
     parts.append("</svg>")

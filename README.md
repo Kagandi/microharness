@@ -476,6 +476,9 @@ Benchmark runs automatically upsert run summaries (`~/.microharness/experiments.
 # List recent benchmark runs
 uv run microharness experiments list --limit 20
 
+# Export side-by-side Markdown comparison (add --detailed for Steps/Task, tokens, Cost/Pass, & escalation details)
+uv run microharness experiments export --suite DeepSWE-mini --min-tasks 15 --detailed
+
 # Backfill historical *_report.json and standalone trace.json runs into CSV
 uv run microharness experiments backfill
 ```

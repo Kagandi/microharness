@@ -25,9 +25,9 @@ from core.commands import Command, _load_command
 from core.config import (
     _coerce_bool,
     _coerce_string_list,
-    _parse_non_negative_int,
     _parse_optional_positive_number,
     normalize_escalate_on,
+    parse_non_negative_int,
     read_jsonc,
 )
 from core.discovery import discover_resources
@@ -267,7 +267,7 @@ def _extract_frontmatter_config(fields: dict[str, Any]) -> dict[str, Any]:
         if raw_val.lower() in {"null", "none", "~"}:
             cfg[key] = None
         else:
-            cfg[key] = _parse_non_negative_int(fields[key], key, default=0)
+            cfg[key] = parse_non_negative_int(fields[key], key, default=0)
 
     for key in float_keys:
         if key not in fields:
