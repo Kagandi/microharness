@@ -105,6 +105,9 @@ RUN_COLUMNS: tuple[str, ...] = (
     "escalated_tasks",
     "escalate_model",
     "escalate_reasoning_effort",
+    "escalate_clean_workspace",
+    "escalate_max_handoff_diff_chars",
+    "escalate_max_handoff_output_chars",
     "report_path",
 )
 
@@ -469,6 +472,13 @@ class CsvExperimentTracker:
             ),
             "escalate_model": _format_scalar(cfg.get("escalate_model")),
             "escalate_reasoning_effort": _format_scalar(cfg.get("escalate_reasoning_effort")),
+            "escalate_clean_workspace": _format_scalar(cfg.get("escalate_clean_workspace")),
+            "escalate_max_handoff_diff_chars": _format_scalar(
+                cfg.get("escalate_max_handoff_diff_chars")
+            ),
+            "escalate_max_handoff_output_chars": _format_scalar(
+                cfg.get("escalate_max_handoff_output_chars")
+            ),
             "report_path": report_path,
         }
 
@@ -1088,23 +1098,63 @@ def _format_duration_compact(raw_duration: str) -> str:
     return f"{seconds:.1f}s"
 
 
-def _format_task_cell(task_row: Mapping[str, str] | None) -> str:
+def _format_tokens_compact(raw_tokens: str | int | None) -> str:
+    if raw_tokens in (None, ""):
+        return "—"
+    count = int(raw_tokens)
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.2f}M"
+    if count >= 1_000:
+        return f"{count / 1_000:.1f}k"
+    return str(count)
+
+
+def _format_escalation_cell(run: Mapping[str, str]) -> str:
+    esc_model = (run.get("escalate_model") or "").strip()
+    esc_effort = (run.get("escalate_reasoning_effort") or "").strip()
+    esc_tasks = int(run.get("escalated_tasks") or 0)
+    total_tasks = int(run.get("total_tasks") or 0)
+    if not esc_model and not esc_effort and esc_tasks <= 0:
+        return "—"
+    if esc_model and esc_effort:
+        target = f"`{esc_model}` (`{esc_effort}`)"
+    elif esc_model:
+        target = f"`{esc_model}`"
+    elif esc_effort:
+        target = f"`same` (`{esc_effort}`)"
+    else:
+        target = "escalated"
+    clean_tag = " [clean]" if run.get("escalate_clean_workspace") == "true" else ""
+    count_str = f" {esc_tasks}/{total_tasks}" if total_tasks > 0 else f" {esc_tasks}"
+    return f"{target}{count_str}{clean_tag}"
+
+
+def _format_task_cell(task_row: Mapping[str, str] | None, *, detailed: bool = False) -> str:
     if task_row is None:
         return "—"
     status = "PASS" if task_row.get("passed") == "true" else "FAIL"
     raw_score = task_row.get("score", "")
-    if raw_score:
-        return f"{status} ({float(raw_score):.2f})"
-    return status
+    base = f"{status} ({float(raw_score):.2f})" if raw_score else status
+    if detailed and task_row.get("escalated") == "true":
+        reason = (task_row.get("escalation_reason") or "").strip()
+        return f"{base} (esc: {reason})" if reason else f"{base} (esc)"
+    return base
 
 
-def _format_task_cell_group(task_rows: Sequence[Mapping[str, str]] | None) -> str:
+def _format_task_cell_group(
+    task_rows: Sequence[Mapping[str, str]] | None, *, detailed: bool = False
+) -> str:
     if not task_rows:
         return "—"
     if len(task_rows) == 1:
-        return _format_task_cell(task_rows[0])
+        return _format_task_cell(task_rows[0], detailed=detailed)
     passed_count = sum(1 for row in task_rows if row.get("passed") == "true")
-    return f"{passed_count}/{len(task_rows)} PASS"
+    base = f"{passed_count}/{len(task_rows)} PASS"
+    if detailed:
+        esc_count = sum(1 for row in task_rows if row.get("escalated") == "true")
+        if esc_count > 0:
+            return f"{base} ({esc_count} esc)"
+    return base
 
 
 def format_experiments_markdown(
@@ -1112,20 +1162,35 @@ def format_experiments_markdown(
     task_rows: Sequence[Mapping[str, str]] = (),
     *,
     include_tasks: bool = True,
+    detailed: bool = False,
 ) -> str:
     """Renders sanitized Markdown summary and optional per-task matrix for selected runs."""
     if not runs:
         return "_No matching experiment runs found._"
 
+    show_escalation = any(
+        bool(
+            (r.get("escalate_model") or "").strip()
+            or (r.get("escalate_reasoning_effort") or "").strip()
+            or int(r.get("escalated_tasks") or 0) > 0
+        )
+        for r in runs
+    )
+    esc_hdr = " Escalation |" if show_escalation else ""
+    esc_align = " :--- |" if show_escalation else ""
     show_repeat = any((r.get("pass_at_k") or r.get("pass_pow_k")) for r in runs)
     repeat_hdr = " pass@k / pass^k |" if show_repeat else ""
     repeat_align = " :--- |" if show_repeat else ""
+    steps_task_hdr = " Steps/Task |" if detailed else ""
+    steps_task_align = " :--- |" if detailed else ""
+    tokens_hdr = " Prompt / Output |" if detailed else ""
+    tokens_align = " :--- |" if detailed else ""
     show_cost = any(extract_reported_cost(r) is not None for r in runs)
-    cost_hdr = " Cost |" if show_cost else ""
-    cost_align = " :--- |" if show_cost else ""
+    cost_hdr = (" Cost | Cost / Pass |" if detailed else " Cost |") if show_cost else ""
+    cost_align = (" :--- | :--- |" if detailed else " :--- |") if show_cost else ""
     lines = [
-        f"| Run | Version | Model | Preset | Pass Rate |{repeat_hdr} Mean Score | Steps | Duration | Cache Hit |{cost_hdr}",
-        f"| :--- | :--- | :--- | :--- | :--- |{repeat_align} :--- | :--- | :--- | :--- |{cost_align}",
+        f"| Run | Version | Model | Preset |{esc_hdr} Pass Rate |{repeat_hdr} Mean Score | Steps |{steps_task_hdr} Duration |{tokens_hdr} Cache Hit |{cost_hdr}",
+        f"| :--- | :--- | :--- | :--- |{esc_align} :--- |{repeat_align} :--- | :--- |{steps_task_align} :--- |{tokens_align} :--- |{cost_align}",
     ]
     for r in runs:
         run_label = f"`{r.get('run_name') or r.get('run_id', '')}`"
@@ -1134,6 +1199,7 @@ def format_experiments_markdown(
         if r.get("reasoning_effort"):
             model = f"{model} (`{r['reasoning_effort']}`)"
         preset = f"`{r['preset']}`" if r.get("preset") else "—"
+        esc_cell = f" {_format_escalation_cell(r)} |" if show_escalation else ""
         passed = r.get("passed_tasks", "0")
         total = r.get("total_tasks", "0")
         pass_pct = r.get("pass_rate", "0.00")
@@ -1146,14 +1212,38 @@ def format_experiments_markdown(
             rep_cell = ""
         score = f"`{r['mean_score']}`" if r.get("mean_score") else "—"
         steps = f"`{r['total_steps']}`" if r.get("total_steps") else "—"
+        total_int = int(total or 0)
+        steps_int = int(r.get("total_steps") or 0)
+        steps_task_cell = (
+            f" {f'`{steps_int / total_int:.1f}`' if (total_int > 0 and r.get('total_steps')) else '—'} |"
+            if detailed
+            else ""
+        )
         duration = _format_duration_compact(r.get("duration_s", ""))
+        if detailed:
+            p_tok = _format_tokens_compact(r.get("prompt_tokens"))
+            c_tok = _format_tokens_compact(r.get("completion_tokens"))
+            tokens_cell = f" `{p_tok}` / `{c_tok}` |" if (p_tok != "—" or c_tok != "—") else " — |"
+        else:
+            tokens_cell = ""
         cache = f"`{r['cache_hit_rate_pct']}%`" if r.get("cache_hit_rate_pct") else "—"
         cost_val = extract_reported_cost(r)
-        cost_cell = (
-            f" {f'`${cost_val:.4f}`' if cost_val is not None else '—'} |" if show_cost else ""
-        )
+        if show_cost:
+            cost_str = f"`${cost_val:.4f}`" if cost_val is not None else "—"
+            if detailed:
+                passed_int = int(passed or 0)
+                cost_per_pass = (
+                    f"`${cost_val / passed_int:.4f}`"
+                    if (cost_val is not None and passed_int > 0)
+                    else "—"
+                )
+                cost_cell = f" {cost_str} | {cost_per_pass} |"
+            else:
+                cost_cell = f" {cost_str} |"
+        else:
+            cost_cell = ""
         lines.append(
-            f"| {run_label} | {ver} | {model} | {preset} | {pass_cell} |{rep_cell} {score} | {steps} | {duration} | {cache} |{cost_cell}"
+            f"| {run_label} | {ver} | {model} | {preset} |{esc_cell} {pass_cell} |{rep_cell} {score} | {steps} |{steps_task_cell} {duration} |{tokens_cell} {cache} |{cost_cell}"
         )
 
     run_ids = [r.get("run_id", "") for r in runs]
@@ -1172,7 +1262,7 @@ def format_experiments_markdown(
         for task_id in sorted(by_task):
             per_run = by_task[task_id]
             cells = [f"`{task_id}`"] + [
-                _format_task_cell_group(per_run.get(rid)) for rid in run_ids
+                _format_task_cell_group(per_run.get(rid), detailed=detailed) for rid in run_ids
             ]
             lines.append("| " + " | ".join(cells) + " |")
 
@@ -1235,12 +1325,14 @@ def merge_experiment_cohort(
     run_id_set = set(run_order)
     scoped_tasks = [t for t in component_tasks if t.get("run_id") in run_id_set]
 
-    dedup_tasks: dict[str, dict[str, str]] = {}
+    dedup_tasks: dict[tuple[str, str], dict[str, str]] = {}
     for t in scoped_tasks:
         tid = t.get("task_id", "")
         if not tid:
             continue
-        prev = dedup_tasks.get(tid)
+        attempt_key = (t.get("attempt") or "1").strip() or "1"
+        dedup_key = (tid, attempt_key)
+        prev = dedup_tasks.get(dedup_key)
         if prev is None or (
             (t.get("timestamp_utc", ""), run_order.get(t.get("run_id", ""), -1))
             >= (prev.get("timestamp_utc", ""), run_order.get(prev.get("run_id", ""), -1))
@@ -1248,12 +1340,13 @@ def merge_experiment_cohort(
             copy_row = dict(t)
             copy_row["run_id"] = cohort_id
             copy_row["run_name"] = label
-            dedup_tasks[tid] = copy_row
+            dedup_tasks[dedup_key] = copy_row
 
     merged_tasks = list(dedup_tasks.values())
     if merged_tasks:
         total_tasks = len(merged_tasks)
         passed_tasks = sum(1 for t in merged_tasks if t.get("passed") == "true")
+        escalated_tasks = sum(1 for t in merged_tasks if t.get("escalated") == "true")
         scores = [float(t["score"]) for t in merged_tasks if t.get("score")]
         mean_score = sum(scores) / len(scores) if scores else 0.0
         total_steps = sum(int(t.get("total_steps") or 0) for t in merged_tasks)
@@ -1266,6 +1359,7 @@ def merge_experiment_cohort(
     else:
         total_tasks = sum(int(r.get("total_tasks") or 0) for r in component_runs)
         passed_tasks = sum(int(r.get("passed_tasks") or 0) for r in component_runs)
+        escalated_tasks = sum(int(r.get("escalated_tasks") or 0) for r in component_runs)
         weighted = sum(
             float(r.get("mean_score") or 0.0) * int(r.get("total_tasks") or 0)
             for r in component_runs
@@ -1284,6 +1378,33 @@ def merge_experiment_cohort(
     total_cost = sum_reported_costs(costs)
 
     merged_run = dict(latest_run)
+    repeat_updates: dict[str, str] = {}
+    if merged_tasks:
+        by_task_attempts: dict[str, list[Mapping[str, str]]] = {}
+        max_attempt = 1
+        for t in merged_tasks:
+            tid = t.get("task_id", "")
+            if tid:
+                by_task_attempts.setdefault(tid, []).append(t)
+            att_num = int((t.get("attempt") or "1").strip() or 1)
+            if att_num > max_attempt:
+                max_attempt = att_num
+        if max_attempt > 1 and by_task_attempts:
+            any_pass = sum(
+                1
+                for grp in by_task_attempts.values()
+                if any(r.get("passed") == "true" for r in grp)
+            )
+            all_pass = sum(
+                1
+                for grp in by_task_attempts.values()
+                if len(grp) >= max_attempt and all(r.get("passed") == "true" for r in grp)
+            )
+            repeat_updates = {
+                "repeat": str(max_attempt),
+                "pass_at_k": f"{any_pass / len(by_task_attempts) * 100.0:.2f}",
+                "pass_pow_k": f"{all_pass / len(by_task_attempts) * 100.0:.2f}",
+            }
     merged_run.update(
         {
             "run_id": cohort_id,
@@ -1292,6 +1413,7 @@ def merge_experiment_cohort(
             "passed_tasks": str(passed_tasks),
             "pass_rate": f"{pass_rate:.2f}",
             "mean_score": f"{mean_score:.4f}",
+            **repeat_updates,
             "total_steps": str(total_steps),
             "duration_s": f"{duration_s:.2f}",
             "prompt_tokens": str(prompt_tokens),
@@ -1300,6 +1422,7 @@ def merge_experiment_cohort(
             "cache_hit_rate_pct": f"{cache_pct:.1f}",
             "rate_limit_wait_s": f"{rate_limit_wait_s:.2f}",
             "total_cost_usd": f"{total_cost:.6f}" if total_cost is not None else "",
+            "escalated_tasks": str(escalated_tasks),
         }
     )
     return merged_run, merged_tasks

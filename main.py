@@ -108,11 +108,14 @@ from core.cli.auth import (
 )
 from core.cli.plugin import _build_plugin_arg_parser as _build_plugin_arg_parser
 from core.config import (
+    DEFAULT_ESCALATE_MAX_HANDOFF_DIFF_CHARS,
+    DEFAULT_ESCALATE_MAX_HANDOFF_OUTPUT_CHARS,
     ConfigLayers,
     _parse_optional_positive_number,
     normalize_escalate_model,
     normalize_escalate_on,
     normalize_reasoning_effort,
+    parse_non_negative_int,
     resolve_project_tool_trust,
 )
 from core.defaults import get_default
@@ -401,6 +404,24 @@ def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Reset workspace to pre-task state before Attempt 2 (--escalate-clean-workspace / --no-escalate-clean-workspace; default: false)",
+    )
+    parser.add_argument(
+        "--escalate-max-handoff-diff-chars",
+        type=int,
+        default=None,
+        help=(
+            "Max workspace git diff characters included in Attempt 2 escalation handoff "
+            f"(default from config: {DEFAULT_ESCALATE_MAX_HANDOFF_DIFF_CHARS}; 0 omits diff)"
+        ),
+    )
+    parser.add_argument(
+        "--escalate-max-handoff-output-chars",
+        type=int,
+        default=None,
+        help=(
+            "Max failure/verifier output characters included in Attempt 2 escalation handoff "
+            f"(default from config: {DEFAULT_ESCALATE_MAX_HANDOFF_OUTPUT_CHARS}; 0 omits output)"
+        ),
     )
 
 
@@ -916,6 +937,23 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         )
     )
 
+    def _resolve_non_negative_int(key: str, default: int) -> int | None:
+        raw_arg = getattr(args, key, None)
+        if raw_arg is not None:
+            return parse_non_negative_int(raw_arg, key, default=default)
+        if config.get(key) is not None:
+            return parse_non_negative_int(
+                config[key], key, default=default, treat_empty_as_default=True
+            )
+        return None
+
+    escalate_max_handoff_diff_chars = _resolve_non_negative_int(
+        "escalate_max_handoff_diff_chars", DEFAULT_ESCALATE_MAX_HANDOFF_DIFF_CHARS
+    )
+    escalate_max_handoff_output_chars = _resolve_non_negative_int(
+        "escalate_max_handoff_output_chars", DEFAULT_ESCALATE_MAX_HANDOFF_OUTPUT_CHARS
+    )
+
     return CliContext(
         args=args,
         config=config,
@@ -959,6 +997,8 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         escalate_reasoning_effort=escalate_reasoning_effort,
         escalate_on=escalate_on,
         escalate_clean_workspace=escalate_clean_workspace,
+        escalate_max_handoff_diff_chars=escalate_max_handoff_diff_chars,
+        escalate_max_handoff_output_chars=escalate_max_handoff_output_chars,
         model_providers=model_providers,
         auth_flows=auth_flows,
         plugin_provider_profiles=plugin_provider_profiles,
@@ -1182,6 +1222,8 @@ def main(argv: list[str] | None = None) -> None:
         escalate_reasoning_effort=context.escalate_reasoning_effort,
         escalate_on=context.escalate_on,
         escalate_clean_workspace=context.escalate_clean_workspace,
+        escalate_max_handoff_diff_chars=context.escalate_max_handoff_diff_chars,
+        escalate_max_handoff_output_chars=context.escalate_max_handoff_output_chars,
         verbose=True,
     )
     if context.model_spec is not None:

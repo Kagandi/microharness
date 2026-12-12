@@ -182,8 +182,21 @@ def _benchmark_metadata(
         meta["escalate_reasoning_effort"] = context.escalate_reasoning_effort
         if context.escalate_on is not None:
             meta["escalate_on"] = list(context.escalate_on)
-        if context.escalate_clean_workspace is not None:
-            meta["escalate_clean_workspace"] = context.escalate_clean_workspace
+        meta["escalate_clean_workspace"] = (
+            context.escalate_clean_workspace
+            if context.escalate_clean_workspace is not None
+            else bool(get_default("escalate_clean_workspace"))
+        )
+        meta["escalate_max_handoff_diff_chars"] = (
+            context.escalate_max_handoff_diff_chars
+            if context.escalate_max_handoff_diff_chars is not None
+            else int(get_default("escalate_max_handoff_diff_chars"))
+        )
+        meta["escalate_max_handoff_output_chars"] = (
+            context.escalate_max_handoff_output_chars
+            if context.escalate_max_handoff_output_chars is not None
+            else int(get_default("escalate_max_handoff_output_chars"))
+        )
     return meta
 
 
@@ -518,6 +531,11 @@ def _build_experiments_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional custom title for the --write-svg chart",
     )
+    export_parser.add_argument(
+        "--detailed",
+        action="store_true",
+        help="Include Steps/Task, Prompt/Output token counts, Cost/Pass, and per-task escalation details in Markdown output",
+    )
     return parser
 
 
@@ -612,6 +630,7 @@ def run_experiments_cli(argv: Sequence[str]) -> int:
             runs,
             task_rows,
             include_tasks=not args.no_tasks,
+            detailed=bool(getattr(args, "detailed", False)),
         )
         if args.write:
             try:

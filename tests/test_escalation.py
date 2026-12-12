@@ -303,6 +303,10 @@ class TestTaskBoundaryEscalation(unittest.TestCase):
             "--escalate-on",
             "eval_failed",
             "--escalate-clean-workspace",
+            "--escalate-max-handoff-diff-chars",
+            "0",
+            "--escalate-max-handoff-output-chars",
+            "2500",
         ]
         parser = _build_arg_parser(argv)
         args = parser.parse_args(argv)
@@ -314,6 +318,8 @@ class TestTaskBoundaryEscalation(unittest.TestCase):
             ("doom_loop", "max_steps_exceeded", "eval_failed"),
         )
         self.assertTrue(ctx.escalate_clean_workspace)
+        self.assertEqual(ctx.escalate_max_handoff_diff_chars, 0)
+        self.assertEqual(ctx.escalate_max_handoff_output_chars, 2500)
 
         harness = ctx.harness(verbose_override=False)
         self.assertEqual(harness.escalate_model, "openai/gpt-5")
@@ -323,6 +329,8 @@ class TestTaskBoundaryEscalation(unittest.TestCase):
             ("doom_loop", "max_steps_exceeded", "eval_failed"),
         )
         self.assertTrue(harness.escalate_clean_workspace)
+        self.assertEqual(harness.escalate_max_handoff_diff_chars, 0)
+        self.assertEqual(harness.escalate_max_handoff_output_chars, 2500)
 
         meta = _benchmark_metadata(ctx)
         self.assertEqual(meta["escalate_model"], "openai/gpt-5")
@@ -332,6 +340,41 @@ class TestTaskBoundaryEscalation(unittest.TestCase):
             ["doom_loop", "max_steps_exceeded", "eval_failed"],
         )
         self.assertTrue(meta["escalate_clean_workspace"])
+        self.assertEqual(meta["escalate_max_handoff_diff_chars"], 0)
+        self.assertEqual(meta["escalate_max_handoff_output_chars"], 2500)
+
+        # Negative case: negative handoff char caps are rejected cleanly.
+        for bad_flag in (
+            "--escalate-max-handoff-diff-chars",
+            "--escalate-max-handoff-output-chars",
+        ):
+            with self.subTest(bad_flag=bad_flag):
+                bad_argv = [
+                    "--dir",
+                    str(self.workspace),
+                    "--global-dir",
+                    str(self.global_dir),
+                    bad_flag,
+                    "-1",
+                ]
+                bad_args = _build_arg_parser(bad_argv).parse_args(bad_argv)
+                with self.assertRaises(ValueError):
+                    _resolve_cli_context(bad_args)
+
+        # Default handoff settings populate benchmark metadata whenever escalation is configured.
+        default_argv = [
+            "--dir",
+            str(self.workspace),
+            "--global-dir",
+            str(self.global_dir),
+            "--escalate-reasoning-effort",
+            "max",
+        ]
+        default_ctx = _resolve_cli_context(_build_arg_parser(default_argv).parse_args(default_argv))
+        default_meta = _benchmark_metadata(default_ctx)
+        self.assertFalse(default_meta["escalate_clean_workspace"])
+        self.assertEqual(default_meta["escalate_max_handoff_diff_chars"], 12000)
+        self.assertEqual(default_meta["escalate_max_handoff_output_chars"], 4000)
 
     def test_no_escalation_when_attempt_one_passes(self) -> None:
         """Negative case: passing Attempt 1 never invokes escalation model or Attempt 2."""

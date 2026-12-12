@@ -91,7 +91,7 @@ Benchmark runs automatically upsert run-level summaries (`~/.microharness/experi
 
 - `harness_version`, `git_commit`, dirty state
 - Active `preset`, `subagents`, model configuration
-- Pass/fail scores, `repeat` / `attempt` / `pass@k` / `pass^k`, `max_cost_usd`, durations, token/cache telemetry, escalation metadata (`escalated_tasks`, `escalate_model`, `escalate_reasoning_effort` in `experiments.csv`, plus `escalated`, `escalation_reason`, `escalated_from`, `escalated_to` in `experiments_tasks.csv`), and provider-reported USD cost (`total_cost_usd`, plus parent/subagent breakdown columns `subagent_steps`, `subagent_*_tokens`, `parent_cost_usd`, and `subagent_cost_usd` in `experiments_tasks.csv`, including backfill recovery from saved `trace.json` telemetry)
+- Pass/fail scores, `repeat` / `attempt` / `pass@k` / `pass^k`, `max_cost_usd`, durations, token/cache telemetry, escalation metadata (`escalated_tasks`, `escalate_model`, `escalate_reasoning_effort`, `escalate_clean_workspace`, `escalate_max_handoff_diff_chars`, `escalate_max_handoff_output_chars` in `experiments.csv`, plus `escalated`, `escalation_reason`, `escalated_from`, `escalated_to` in `experiments_tasks.csv`), and provider-reported USD cost (`total_cost_usd`, plus parent/subagent breakdown columns `subagent_steps`, `subagent_*_tokens`, `parent_cost_usd`, and `subagent_cost_usd` in `experiments_tasks.csv`, including backfill recovery from saved `trace.json` telemetry)
 
 ```bash
 # Inspect recent benchmark runs
@@ -101,8 +101,9 @@ uv run microharness experiments list --limit 20
 # (skips interactive/ACP sessions: interactive_session_*, tui_session_*, acp_sess_*, acp_load_*, acp_fork_*)
 uv run microharness experiments backfill
 
-# Export sanitized Markdown tables for specific runs
+# Export sanitized Markdown tables for specific runs (add --detailed for Steps/Task, Prompt/Output tokens, Cost/Pass, and per-task escalation tags)
 uv run microharness experiments export --suite DeepSWE-mini --min-tasks 15
+uv run microharness experiments export --suite DeepSWE-mini --min-tasks 15 --detailed
 ```
 
 ---
