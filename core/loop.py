@@ -71,6 +71,9 @@ class AgentLoop:
         bind_fn = getattr(tools, "bind_hook_state", None)
         if callable(bind_fn):
             bind_fn(self._hook_state)
+        bind_memory_fn = getattr(tools, "bind_memory", None)
+        if callable(bind_memory_fn):
+            bind_memory_fn(memory)
         self.last_post_step_outcome: HookOutcome | None = None
 
     def _raise_if_cancelled(self, context: str) -> None:

@@ -170,7 +170,7 @@ Check for:
 
 ### 5. Subagents (`.microharness/agents/*.md`, Presets & Parallel Delegation)
 Delegate isolated subtasks to child agents with a clean `Memory` (zero parent context bias) and scoped tools:
-* **Built-in Presets**: `explore` (read-only `read_file`, `grep`, `glob`, `git_read`), `reviewer` (unbiased read-only code review), and `worker` (full file + bash tools, excluding recursive `subagent` calls).
+* **Built-in Presets**: `explore` (read-only `read_file`, `grep`, `glob`, `git_read`), `reviewer` (unbiased read-only code review), `worker` (full file + bash tools, excluding recursive `subagent` calls), and `review-fix` (blind, writable adversarial reviewer that runs edge-case tests and fixes gaps in place from a clean context; pass the original task verbatim). The opt-in `finish_review_gate` (`--finish-review-gate`) blocks `finish` after edits until `review-fix` has run — only when the agent itself calls `finish`, never on other stops.
 * **Custom Agent Files**: Place Markdown definitions with optional YAML frontmatter in `~/.microharness/agents/*.md` (`[global]`) or `.microharness/agents/*.md` (`[project]`, shadowing global and built-in presets):
   ```markdown
   ---
@@ -462,21 +462,18 @@ uv run main.py --benchmark deepswe-mini --jobs 4 --repeat 3 --docker
 # Run a specific task with custom step, timeout, & USD spend budgets:
 uv run main.py --benchmark deepswe-mini --task aiomonitor --max-steps 500 --timeout 7200 --max-cost 2.50 --docker
 
-# Escalate failing Attempt 1 tasks at the task boundary using a compact handoff:
-uv run main.py --benchmark deepswe-mini --model fast --escalate-model smart --escalate-reasoning-effort high --docker
-
 # Run with official Datacurve Pier framework using microharness adapter:
 uvx --from datacurve-pier pier run -p datasets/deep-swe/tasks/aiomonitor-task-snapshots-diff \
   --agent-import-path benchmarks.pier_agent:MicroharnessAgent --env docker
 ```
 
 ### Experiment Tracking (`microharness experiments`)
-Benchmark runs automatically upsert run summaries (`~/.microharness/experiments.csv`) and per-task outcomes (`~/.microharness/experiments_tasks.csv`), recording `harness_version`, `git_commit`, active `preset`, `subagents`, `max_cost_usd`, escalation outcomes (`escalated_tasks`, `escalated`, `escalation_reason`), scores, token/cache telemetry, and provider-reported USD cost with parent/subagent attribution (`total_cost_usd`, `parent_cost_usd`, `subagent_cost_usd`, `subagent_steps`):
+Benchmark runs automatically upsert run summaries (`~/.microharness/experiments.csv`) and per-task outcomes (`~/.microharness/experiments_tasks.csv`), recording `harness_version`, `git_commit`, active `preset`, `subagents`, `max_cost_usd`, scores, token/cache telemetry, and provider-reported USD cost with parent/subagent attribution (`total_cost_usd`, `parent_cost_usd`, `subagent_cost_usd`, `subagent_steps`):
 ```bash
 # List recent benchmark runs
 uv run microharness experiments list --limit 20
 
-# Export side-by-side Markdown comparison (add --detailed for Steps/Task, tokens, Cost/Pass, & escalation details)
+# Export side-by-side Markdown comparison (add --detailed for Steps/Task, tokens, & Cost/Pass)
 uv run microharness experiments export --suite DeepSWE-mini --min-tasks 15 --detailed
 
 # Backfill historical *_report.json and standalone trace.json runs into CSV

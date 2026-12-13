@@ -11,7 +11,7 @@ import tomllib
 from benchmarks.runner import matches_task_filter, split_task_filters
 from core.defaults import get_default
 from core.environment import ContainerEnvironment, Environment
-from core.escalation import truncate_preserving_matching_lines
+from core.finalization import truncate_preserving_matching_lines
 from core.types import EvalResult, StepTrace, Task
 
 DEFAULT_HARBOR_OUTPUT_PREVIEW_CHARS: int = int(get_default("harbor_output_preview_chars"))
@@ -123,7 +123,7 @@ class HarborEvaluator:
         # 3. Execute verifier script /tests/test.sh inside container
         exit_code, test_output = env.execute_bash("bash /tests/test.sh", timeout=self.timeout)
 
-        # 4. Read reward artifact and restore pre-eval workspace so Attempt 2 starts clean
+        # 4. Read reward artifact and restore the pre-eval workspace (eval staging mutated it)
         reward_script = (
             "cat /logs/verifier/reward.json 2>/dev/null || true; "
             "if [ -d /tmp/_mh_ws_backup ]; then "

@@ -1529,6 +1529,10 @@ class TestMiniSWEBenchmarks(unittest.TestCase):
         self.assertEqual(minimal_pass.score, 1.0)
         self.assertEqual(minimal_pass.attempt, 1)
         self.assertIsNone(minimal_pass.total_cost_usd)
+        self.assertFalse(minimal_pass.escalated)
+        self.assertIsNone(minimal_pass.escalation_reason)
+        self.assertIsNone(minimal_pass.escalated_from)
+        self.assertIsNone(minimal_pass.escalated_to)
 
         rich = _task_report_from_dict(
             {
@@ -1566,6 +1570,45 @@ class TestMiniSWEBenchmarks(unittest.TestCase):
             with self.subTest(bad_row=bad_row):
                 with self.assertRaises(ValueError):
                     _task_report_from_dict(bad_row)
+
+    def test_to_markdown_renders_escalation_only_for_historical_escalated_tasks(self):
+        """Invariant: escalation summary/column appear only when loaded task data records escalation; legacy escalate_* config no longer adds display."""
+        from benchmarks.runner import BenchmarkReport, TaskReport
+
+        def _report(escalated: bool) -> BenchmarkReport:
+            return BenchmarkReport(
+                suite_name="Legacy",
+                total_tasks=1,
+                passed_tasks=1,
+                pass_rate=100.0,
+                mean_score=1.0,
+                total_duration_s=1.0,
+                escalated_tasks=1 if escalated else 0,
+                tasks=[
+                    TaskReport(
+                        task_id="legacy_task",
+                        passed=True,
+                        score=1.0,
+                        total_steps=3,
+                        duration_s=1.0,
+                        finish_reason="completed",
+                        trace_path="t.json",
+                        workspace_path="",
+                        escalated=escalated,
+                        escalation_reason="eval_failed" if escalated else None,
+                    )
+                ],
+                config={"model": "m", "escalate_reasoning_effort": "max"},
+            )
+
+        historical_md = _report(True).to_markdown()
+        self.assertIn("- **Escalated Tasks:** 1/1", historical_md)
+        self.assertIn(" Escalation |", historical_md)
+        self.assertIn("eval_failed", historical_md)
+
+        fresh_md = _report(False).to_markdown()
+        self.assertNotIn("Escalated Tasks", fresh_md)
+        self.assertNotIn(" Escalation |", fresh_md)
 
     def test_load_retained_trials_handles_corrupt_reports_and_attempt_warnings(self):
         """Invariant: _load_retained_trials warns and falls back cleanly on corrupt files and warns when previous attempts exceed repeat."""

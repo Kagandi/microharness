@@ -238,11 +238,6 @@ class BenchmarkReport:
                 cfg_parts.append(f"Provider: {self.config['provider']}")
             if self.config.get("reasoning_effort"):
                 cfg_parts.append(f"Reasoning: {str(self.config['reasoning_effort']).upper()}")
-            if self.config.get("escalate_model") or self.config.get("escalate_reasoning_effort"):
-                esc_target = self.config.get("escalate_model") or self.config.get("model") or "same"
-                esc_eff = self.config.get("escalate_reasoning_effort")
-                esc_suffix = f" ({str(esc_eff).upper()})" if esc_eff else ""
-                cfg_parts.append(f"Escalate: {esc_target}{esc_suffix}")
             if self.config.get("max_steps"):
                 cfg_parts.append(f"Max Steps: {self.config['max_steps']}")
             if self.config.get("jobs") and int(self.config["jobs"]) > 1:
@@ -475,10 +470,6 @@ def _task_report_from_run_result(
         subagent_cached_tokens=int(getattr(run_result, "subagent_cached_tokens", 0) or 0),
         parent_cost_usd=coerce_reported_cost(getattr(run_result, "parent_cost_usd", None)),
         subagent_cost_usd=coerce_reported_cost(getattr(run_result, "subagent_cost_usd", None)),
-        escalated=bool(getattr(run_result, "escalated", False)),
-        escalation_reason=getattr(run_result, "escalation_reason", None),
-        escalated_from=getattr(run_result, "escalated_from", None),
-        escalated_to=getattr(run_result, "escalated_to", None),
     )
 
 

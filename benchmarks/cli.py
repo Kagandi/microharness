@@ -177,26 +177,6 @@ def _benchmark_metadata(
             preset=context.preset,
         ),
     }
-    if context.escalate_model is not None or context.escalate_reasoning_effort is not None:
-        meta["escalate_model"] = context.escalate_model
-        meta["escalate_reasoning_effort"] = context.escalate_reasoning_effort
-        if context.escalate_on is not None:
-            meta["escalate_on"] = list(context.escalate_on)
-        meta["escalate_clean_workspace"] = (
-            context.escalate_clean_workspace
-            if context.escalate_clean_workspace is not None
-            else bool(get_default("escalate_clean_workspace"))
-        )
-        meta["escalate_max_handoff_diff_chars"] = (
-            context.escalate_max_handoff_diff_chars
-            if context.escalate_max_handoff_diff_chars is not None
-            else int(get_default("escalate_max_handoff_diff_chars"))
-        )
-        meta["escalate_max_handoff_output_chars"] = (
-            context.escalate_max_handoff_output_chars
-            if context.escalate_max_handoff_output_chars is not None
-            else int(get_default("escalate_max_handoff_output_chars"))
-        )
     return meta
 
 
@@ -534,7 +514,7 @@ def _build_experiments_arg_parser() -> argparse.ArgumentParser:
     export_parser.add_argument(
         "--detailed",
         action="store_true",
-        help="Include Steps/Task, Prompt/Output token counts, Cost/Pass, and per-task escalation details in Markdown output",
+        help="Include Steps/Task, Prompt/Output token counts, Cost/Pass in Markdown output",
     )
     return parser
 

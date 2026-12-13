@@ -40,6 +40,7 @@
   "model_timeout": 90.0,
   "model_metadata_timeout": 1.5,
   "stream": true,
+  "checkpoint_workspace_snapshot": false,
   "stream_include_usage": true,
   "stream_redraw_interval": 0.05,
   "max_completion_tokens": null,
@@ -69,6 +70,13 @@
   "doom_loop_repeat_threshold": 5,
   "doom_loop_max_nudges": 1,
   "finish_verification_gate": false,
+  "finish_review_gate": false,
+  "finish_review_gate_agent": "review-fix",
+  "finish_review_gate_max_blocks": 1,
+  "finish_review_gate_max_task_chars": 8000,
+  "finish_review_gate_model": null,
+  "finish_review_gate_effort": null,
+  "finish_review_gate_max_cost_usd": null,
   "finish_gate_max_blocks": 1,
   "finish_gate_verify_tools": [
     "bash"
@@ -139,17 +147,6 @@
       "filter_flags": ["-t", "--testNamePattern", "--testPathPattern", "-k", "--grep"]
     }
   ],
-  "escalate_model": null,
-  "escalate_reasoning_effort": null,
-  "escalate_on": [
-    "doom_loop",
-    "max_steps_exceeded",
-    "runaway_generation",
-    "finish_gate_blocked"
-  ],
-  "escalate_clean_workspace": false,
-  "escalate_max_handoff_diff_chars": 12000,
-  "escalate_max_handoff_output_chars": 4000,
   "hook_command_timeout": 10.0,
   "max_hook_output_chars": 2000,
   "max_empty_nudges": 3,

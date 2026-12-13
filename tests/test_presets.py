@@ -695,7 +695,10 @@ Fast dev prompt.
             "main-reviewer": ({"reviewer"}, set()),
             "plan-explore-workers": ({"explore", "worker"}, set()),
             "single-agent": (set(), set()),
-            "skilled-solo": (set(), {"adversarial-tests", "self-review", "spec-contract"}),
+            "skilled-solo": (
+                {"review-fix"},
+                {"adversarial-tests", "self-review", "spec-contract"},
+            ),
         }
         actual_dirs = {p.name for p in examples_dir.iterdir() if p.is_dir()}
         self.assertEqual(actual_dirs, set(expected.keys()))
@@ -713,6 +716,38 @@ Fast dev prompt.
         self.assertNotIn("model", skilled_solo.config)
         self.assertTrue(skilled_solo.config["finish_verification_gate"])
         self.assertTrue(skilled_solo.config["finish_gate_require_unfiltered"])
+        self.assertFalse(skilled_solo.config.get("finish_review_gate", False))
+        self.assertEqual(
+            skilled_solo.tools, ("bash", "read_file", "write_file", "edit_file", "subagent")
+        )
+        review_fix = discover_preset_subagents(skilled_solo)["review-fix"]
+        from core.subagents import REVIEW_FIX_SYSTEM_PROMPT
+
+        self.assertEqual(review_fix.system_prompt, REVIEW_FIX_SYSTEM_PROMPT)
+        self.assertFalse(review_fix.read_only)
+        self.assertEqual(
+            review_fix.tools,
+            ("read_file", "write_file", "edit_file", "bash", "grep", "glob", "git_read"),
+        )
+        skilled_harness = Harness(
+            model=MockModel([("ok", [])]),
+            workspace_dir=self.workspace,
+            global_dir=self.global_dir,
+            runs_dir=self.root / "runs" / "skilled-solo",
+            preset=str(examples_dir / "skilled-solo"),
+            verbose=False,
+        )
+        self.assertFalse(skilled_harness.finish_review_gate)
+        self.assertNotIn("finish_review_gate", skilled_harness.hooks)
+        skilled_env = Environment(workspace_dir=self.workspace, logs_dir=self.root / "logs")
+        skilled_tools = skilled_harness._init_tools(skilled_env)
+        self.assertEqual(
+            set(skilled_tools._tools.keys()),
+            {"bash", "read_file", "write_file", "edit_file", "subagent"},
+        )
+        subagent_tool = skilled_tools.get("subagent")
+        self.assertIsNotNone(subagent_tool)
+        self.assertEqual(set(subagent_tool.subagents.keys()), {"review-fix"})  # type: ignore[union-attr]
 
         strict_override_dir = self.global_dir / "presets" / "unfiltered-override"
         _write(
@@ -728,6 +763,24 @@ Fast dev prompt.
         override_preset = load_preset(strict_override_dir, scope="global")
         self.assertTrue(override_preset.config["finish_verification_gate"])
         self.assertFalse(override_preset.config["finish_gate_require_unfiltered"])
+
+        xreview_dir = self.global_dir / "presets" / "xreview-override"
+        _write(
+            xreview_dir / "agent.md",
+            "---\n"
+            "name: XReview Override\n"
+            "finish_review_gate: true\n"
+            "finish_review_gate_model: other/model\n"
+            "finish_review_gate_effort: max\n"
+            "finish_review_gate_max_cost_usd: 0.25\n"
+            "---\n"
+            "Review blindly.\n",
+        )
+        xreview_preset = load_preset(xreview_dir, scope="global")
+        self.assertTrue(xreview_preset.config["finish_review_gate"])
+        self.assertEqual(xreview_preset.config["finish_review_gate_model"], "other/model")
+        self.assertEqual(xreview_preset.config["finish_review_gate_effort"], "max")
+        self.assertEqual(xreview_preset.config["finish_review_gate_max_cost_usd"], 0.25)
 
 
 if __name__ == "__main__":

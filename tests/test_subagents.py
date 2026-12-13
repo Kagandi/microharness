@@ -185,10 +185,22 @@ class TestSubagentParsingAndDiscovery(unittest.TestCase):
             agents = discover_subagents(workspace, global_dir)
             self.assertEqual(
                 set(agents.keys()),
-                {"explore", "reviewer", "worker", "deploy-checker", "custom-dir"},
+                {"explore", "reviewer", "worker", "review-fix", "deploy-checker", "custom-dir"},
             )
             self.assertEqual(agents["explore"].scope, "builtin")
             self.assertEqual(agents["worker"].scope, "builtin")
+            self.assertEqual(agents["review-fix"].scope, "builtin")
+            self.assertFalse(agents["review-fix"].read_only)
+            self.assertEqual(
+                agents["review-fix"].tools,
+                ("read_file", "write_file", "edit_file", "bash", "grep", "glob", "git_read"),
+            )
+            self.assertIn("VERDICT: CLEAN", agents["review-fix"].system_prompt)
+            self.assertIn("VERDICT: FIXED", agents["review-fix"].system_prompt)
+            self.assertIn("VERDICT: UNRESOLVED", agents["review-fix"].system_prompt)
+            self.assertIn("coverage matrix", agents["review-fix"].system_prompt)
+            self.assertIn("EXACT value", agents["review-fix"].system_prompt)
+            self.assertIn("differential probes", agents["review-fix"].system_prompt)
             self.assertEqual(agents["deploy-checker"].scope, "global")
 
             # Project reviewer shadows global and builtin and retains read_only=True by default
@@ -294,6 +306,50 @@ class TestSubagentToolExecution(unittest.TestCase):
         self.assertIn(
             "Unknown tool 'write_file'", trace_data["steps"][0]["tool_results"][1]["output"]
         )
+
+    def test_agent_model_overrides_apply_without_parent_passing_model(self):
+        """Invariant: a configured per-agent model/effort override (e.g. the finish
+        review gate's cross-model review-fix settings) is applied by SubagentTool itself
+        when the parent omits model/effort — including proactive interactive calls that
+        never see a gate block message — while an explicit per-call model still wins."""
+        built: list[tuple[str, str | None]] = []
+
+        class ChildModel:
+            def generate(self, messages, tools):
+                return "VERDICT: CLEAN", []
+
+        def builder(spec, effort):
+            built.append((spec, effort))
+            return True, "", ChildModel()
+
+        subagents = discover_subagents(self.ws, None)
+        tool = SubagentTool(
+            env=self.env,
+            parent_registry=self.registry,
+            subagents=subagents,
+            model_getter=lambda: ChildModel(),
+            model_builder=builder,
+            run_dir_getter=lambda: self.runs / "parent_run",
+            agent_model_overrides={"review-fix": ("other/model", "max")},
+        )
+
+        code, output = tool.execute(agent="review-fix", task="Review the diff")
+        self.assertEqual(code, 0)
+        self.assertIn("VERDICT: CLEAN", output)
+        self.assertEqual(built, [("other/model", "max")])
+
+        built.clear()
+        code, output = tool.execute(
+            agent="review-fix", task="Review again", model="explicit/model", effort="low"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(built, [("explicit/model", "low")])
+
+        # Agents without an override keep inheriting the parent model (no builder call).
+        built.clear()
+        code, output = tool.execute(agent="reviewer", task="Review quietly")
+        self.assertEqual(code, 0)
+        self.assertEqual(built, [])
 
     def test_worker_excludes_subagent_and_finish_and_records_modified_files(self):
         """Invariant: worker receives file tools (excluding subagent/finish) and propagates modified_files to parent."""
@@ -1430,6 +1486,85 @@ class TestSubagentInteractiveAndTUI(unittest.TestCase):
             self.assertEqual(len(err_traces), 1)
             err_trace = json.loads(err_traces[0].read_text(encoding="utf-8"))
             self.assertEqual(err_trace["finish_reason"], "error")
+
+    def test_agent_cost_caps_bind_paid_reviewer_without_global_budget(self):
+        """Invariant: a per-agent cost cap (the finish review gate's max_cost_usd for a
+        paid cross-model review-fix) stops that child with cost_limit even when the
+        parent has no global budget, tightens rather than loosens a global budget,
+        leaves uncapped agents alone, and rejects non-positive caps."""
+        from core.usage import UsageTelemetry
+
+        class _CostlyModel(UsageTelemetry):
+            endpoint = "https://openrouter.ai/api/v1"
+            model = "paid-model"
+
+            def __init__(self):
+                self._init_cache_telemetry()
+                self.calls = 0
+
+            def generate(self, messages, tools):
+                self.calls += 1
+                pattern = f"needle{self.calls}"
+                self._update_usage({"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.002})
+                return "Probing", [
+                    ToolCall(
+                        id=f"g{self.calls}",
+                        name="grep",
+                        arguments={"pattern": pattern, "path": "."},
+                    )
+                ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "ws"
+            logs = root / "logs"
+            ws.mkdir()
+            logs.mkdir()
+            (ws / "probe.py").write_text("needle1 = 1\n", encoding="utf-8")
+            env = Environment(workspace_dir=ws, logs_dir=logs)
+            registry = ToolRegistry(env=env)
+            registry.register(ReadFileTool(env))
+
+            with self.assertRaises(ValueError):
+                SubagentTool(
+                    env=env,
+                    parent_registry=registry,
+                    subagents=discover_subagents(ws, None),
+                    model_getter=lambda: _CostlyModel(),
+                    agent_cost_caps={"review-fix": 0},
+                )
+
+            # No global budget (remaining_cost_getter=None): the cap alone binds.
+            capped_model = _CostlyModel()
+            capped = SubagentTool(
+                env=env,
+                parent_registry=registry,
+                subagents=discover_subagents(ws, None),
+                model_getter=lambda: capped_model,
+                run_dir_getter=lambda: root / "runs" / "capped",
+                agent_cost_caps={"review-fix": 0.001},
+                max_retries=0,
+            )
+            code, out = capped.execute(agent="review-fix", task="Review the diff", max_steps=50)
+            self.assertEqual(code, 1)
+            self.assertIn("cost_limit in", out)
+            # Stopped after the first over-cap step, not at max_steps=50.
+            self.assertNotIn("in 50 step(s)", out)
+
+            # Uncapped agent on the same costly model is unaffected by review-fix's cap.
+            free_model = _CostlyModel()
+            free = SubagentTool(
+                env=env,
+                parent_registry=registry,
+                subagents=discover_subagents(ws, None),
+                model_getter=lambda: free_model,
+                run_dir_getter=lambda: root / "runs" / "free",
+                agent_cost_caps={"review-fix": 0.001},
+                max_retries=0,
+            )
+            code, out = free.execute(agent="explore", task="Inspect", max_steps=2)
+            self.assertNotIn("cost_limit in 0 step(s)", out)
+            self.assertIn("max_steps_exceeded in 2 step(s)", out)
 
     def test_subagent_exhausted_cost_budget_returns_cost_limit_without_running_model(self):
         """Invariant: zero remaining spend budget short-circuits before model_getter or trace creation."""

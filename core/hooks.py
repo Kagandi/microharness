@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from core.defaults import load_defaults
 from core.editing import check_python_syntax
-from core.types import DOOM_LOOP, ToolCall, ToolResult
+from core.types import DOOM_LOOP, ToolCall, ToolResult, render_content_text
 
 _DEFAULTS = load_defaults()
 
@@ -48,11 +48,20 @@ HOOK_EVENTS: frozenset[str] = frozenset(
 PYTHON_SYNTAX_HOOK_NAME = "python_syntax_diagnostics"
 DOOM_LOOP_HOOK_NAME = "doom_loop_detection"
 FINISH_VERIFICATION_HOOK_NAME = "finish_verification_gate"
+FINISH_REVIEW_HOOK_NAME = "finish_review_gate"
 DEFAULT_DOOM_LOOP_THRESHOLD: int = int(_DEFAULTS["doom_loop_threshold"])
 DEFAULT_DOOM_LOOP_THRASH_THRESHOLD: int = int(_DEFAULTS["doom_loop_thrash_threshold"])
 DEFAULT_DOOM_LOOP_REPEAT_THRESHOLD: int = int(_DEFAULTS["doom_loop_repeat_threshold"])
 DEFAULT_DOOM_LOOP_MAX_NUDGES: int = int(_DEFAULTS["doom_loop_max_nudges"])
 DEFAULT_FINISH_GATE_MAX_BLOCKS: int = int(_DEFAULTS["finish_gate_max_blocks"])
+DEFAULT_FINISH_REVIEW_GATE_AGENT: str = str(_DEFAULTS["finish_review_gate_agent"])
+DEFAULT_FINISH_REVIEW_GATE_MAX_BLOCKS: int = int(_DEFAULTS["finish_review_gate_max_blocks"])
+DEFAULT_FINISH_REVIEW_GATE_MAX_TASK_CHARS: int = int(_DEFAULTS["finish_review_gate_max_task_chars"])
+DEFAULT_FINISH_REVIEW_GATE_MODEL: str | None = _DEFAULTS.get("finish_review_gate_model")  # type: ignore[assignment]
+DEFAULT_FINISH_REVIEW_GATE_EFFORT: str | None = _DEFAULTS.get("finish_review_gate_effort")  # type: ignore[assignment]
+DEFAULT_FINISH_REVIEW_GATE_MAX_COST_USD: float | None = _DEFAULTS.get(  # type: ignore[assignment]
+    "finish_review_gate_max_cost_usd"
+)
 DEFAULT_FINISH_GATE_VERIFY_TOOLS: tuple[str, ...] = tuple(_DEFAULTS["finish_gate_verify_tools"])
 DEFAULT_FINISH_GATE_REQUIRE_UNFILTERED: bool = bool(_DEFAULTS["finish_gate_require_unfiltered"])
 DEFAULT_FINISH_GATE_FILTER_RULES: tuple[dict[str, Any], ...] = tuple(
@@ -1081,6 +1090,191 @@ def make_finish_verification_hook(
     return Hook(name=name, event=PRE_TOOL, events=(PRE_TOOL, POST_TOOL), fn=_run)
 
 
+def _original_task_text(memory: Memory | None, max_chars: int) -> str:
+    """Returns the genuine user instructions in ``memory``, bounded to ``max_chars``.
+
+    Autonomous runs have a single user message (the task). Interactive sessions
+    accumulate one user message per turn, interleaved with harness nudges and
+    compaction summaries (also ``role="user"``); bracket-prefixed injections such
+    as ``[Loop guard]``/``[Harness guard]``/``[Context Compaction Summary]`` are
+    excluded. Multiple genuine turns are joined in order; when truncating a
+    multi-turn concatenation the most recent turns are kept, while a single long
+    task keeps its head (where the spec clauses live).
+    """
+    if memory is None or max_chars <= 0:
+        return ""
+    texts: list[str] = []
+    for message in memory.messages:
+        if message.role != "user":
+            continue
+        text = render_content_text(message.content).strip()
+        if not text or text.startswith("["):
+            continue
+        texts.append(text)
+    if not texts:
+        return ""
+    if len(texts) == 1:
+        text = texts[0]
+        if len(text) > max_chars:
+            return f"{text[:max_chars].rstrip()}\n... [truncated]"
+        return text
+    joined = "\n\n".join(texts)
+    if len(joined) <= max_chars:
+        return joined
+    marker = "... [truncated]\n"
+    return marker + joined[-(max_chars - len(marker)) :].lstrip()
+
+
+def _workspace_patch_digest(env: Environment | None) -> str | None:
+    """Digests the uncommitted workspace diff; ``""`` when clean, ``None`` when undeterminable."""
+    getter = getattr(env, "get_git_patch", None)
+    if not callable(getter):
+        return None
+    try:
+        patch = getter()
+    except Exception:
+        return None
+    if not patch:
+        return ""
+    return hashlib.sha256(patch.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _invokes_review_agent(tool_args: Mapping[str, Any] | None, agent: str) -> bool:
+    """True when a ``subagent`` call targets the review agent (single-task or ``tasks`` form)."""
+    if not isinstance(tool_args, Mapping):
+        return False
+    raw = tool_args.get("agent")
+    if isinstance(raw, str) and raw.strip().lower() == agent.lower():
+        return True
+    tasks = tool_args.get("tasks")
+    if isinstance(tasks, Sequence) and not isinstance(tasks, (str, bytes)):
+        return any(
+            isinstance(entry, Mapping)
+            and isinstance(entry.get("agent"), str)
+            and str(entry["agent"]).strip().lower() == agent.lower()
+            for entry in tasks
+        )
+    return False
+
+
+def make_finish_review_hook(
+    max_blocks: int = DEFAULT_FINISH_REVIEW_GATE_MAX_BLOCKS,
+    *,
+    agent: str = DEFAULT_FINISH_REVIEW_GATE_AGENT,
+    max_task_chars: int = DEFAULT_FINISH_REVIEW_GATE_MAX_TASK_CHARS,
+    model: str | None = DEFAULT_FINISH_REVIEW_GATE_MODEL,
+    effort: str | None = DEFAULT_FINISH_REVIEW_GATE_EFFORT,
+    max_cost_usd: float | None = DEFAULT_FINISH_REVIEW_GATE_MAX_COST_USD,
+    name: str = FINISH_REVIEW_HOOK_NAME,
+) -> Hook:
+    """Creates a hook blocking ``finish`` until one blind review subagent pass covers the edits.
+
+    The gate only evaluates when the agent itself calls ``finish`` (it never fires on
+    ``max_steps``, ``doom_loop``, timeouts, or other harness-driven stops). It is a
+    nudge: after ``max_blocks`` blocks the next ``finish`` is allowed so a run can never
+    deadlock. The review subagent runs in a clean ``Memory``; the block message hands the
+    parent the verbatim original task so the review stays independent of the author's framing.
+    """
+    if isinstance(max_blocks, bool) or not isinstance(max_blocks, int) or max_blocks < 0:
+        raise ValueError(
+            f"Unsupported finish-review-gate max_blocks: {max_blocks!r}. Must be >= 0."
+        )
+    if (
+        isinstance(max_task_chars, bool)
+        or not isinstance(max_task_chars, int)
+        or max_task_chars < 0
+    ):
+        raise ValueError(
+            f"Unsupported finish-review-gate max_task_chars: {max_task_chars!r}. Must be >= 0."
+        )
+    agent_name = str(agent).strip()
+    if not agent_name:
+        raise ValueError("finish-review-gate agent must be a non-empty subagent name.")
+    model_name = str(model).strip() if model is not None else ""
+    if model is not None and not model_name:
+        raise ValueError("finish-review-gate model must be a non-empty string when provided.")
+    effort_name = str(effort).strip() if effort is not None else ""
+    if effort is not None and not effort_name:
+        raise ValueError("finish-review-gate effort must be a non-empty string when provided.")
+    if max_cost_usd is not None and (
+        isinstance(max_cost_usd, bool)
+        or not isinstance(max_cost_usd, (int, float))
+        or not max_cost_usd > 0
+    ):
+        raise ValueError(
+            f"Unsupported finish-review-gate max_cost_usd: {max_cost_usd!r}. Must be > 0."
+        )
+
+    def _run(ctx: HookContext) -> HookDecision | None:
+        state = ctx.state.setdefault(
+            name,
+            {
+                "edited": False,
+                "dirty_since_review": False,
+                "reviews": 0,
+                "reviewed_digest": None,
+                "blocks_sent": 0,
+            },
+        )
+        if ctx.event == POST_TOOL:
+            code = 0 if ctx.exit_code is None else int(ctx.exit_code)
+            if code != 0:
+                return None
+            if ctx.tool_name == "subagent" and _invokes_review_agent(ctx.tool_args, agent_name):
+                state["reviews"] += 1
+                state["dirty_since_review"] = False
+                state["blocks_sent"] = 0
+                state["reviewed_digest"] = _workspace_patch_digest(ctx.env)
+            elif ctx.modifies_files:
+                state["edited"] = True
+                state["dirty_since_review"] = True
+            return None
+
+        if ctx.event != PRE_TOOL or ctx.tool_name != "finish":
+            return None
+
+        digest = _workspace_patch_digest(ctx.env)
+        if state["reviews"] == 0:
+            needs_review = bool(state["edited"] or digest)
+            reason = "no blind review has run on your changes yet"
+        else:
+            needs_review = bool(
+                state["dirty_since_review"]
+                or (digest is not None and digest != state["reviewed_digest"])
+            )
+            reason = "you changed files after the last blind review"
+        if not needs_review or state["blocks_sent"] >= max_blocks:
+            return None
+
+        state["blocks_sent"] += 1
+        task_text = _original_task_text(ctx.memory, max_task_chars)
+        task_block = (
+            f"\n\n<original_task>\n{task_text}\n</original_task>"
+            if task_text
+            else " (the original task statement you were given)"
+        )
+        overrides = ""
+        if model_name:
+            overrides += f', `model="{model_name}"`'
+        if effort_name:
+            overrides += f', `effort="{effort_name}"`'
+        if max_cost_usd is not None:
+            overrides += f" (this review pass is capped at ${float(max_cost_usd):.4f})"
+        return HookDecision(
+            block=True,
+            message=(
+                f"[Review gate] Cannot finish yet: {reason}. Call the `subagent` tool with "
+                f'agent="{agent_name}"{overrides} and `task` set to the USER INSTRUCTIONS below, verbatim '
+                "(do not summarize your work or hint at what you tested): it reviews with a "
+                "clean context from the task and `git diff`, writes and runs adversarial "
+                "tests, and fixes missed edge cases in place. When it returns, address "
+                f"anything it marks UNRESOLVED, then call `finish` again.{task_block}"
+            ),
+        )
+
+    return Hook(name=name, event=PRE_TOOL, events=(PRE_TOOL, POST_TOOL), fn=_run)
+
+
 def build_default_hooks() -> list[Hook]:
     """Returns built-in default hooks registered on new harnesses and registries."""
     return [
@@ -1217,12 +1411,24 @@ def build_hook_registry(
     trust_project_hooks: bool = False,
     finish_verification_gate: bool = False,
     finish_gate_require_unfiltered: bool = DEFAULT_FINISH_GATE_REQUIRE_UNFILTERED,
+    finish_review_gate: bool = False,
+    finish_review_gate_model: str | None = DEFAULT_FINISH_REVIEW_GATE_MODEL,
+    finish_review_gate_effort: str | None = DEFAULT_FINISH_REVIEW_GATE_EFFORT,
+    finish_review_gate_max_cost_usd: float | None = DEFAULT_FINISH_REVIEW_GATE_MAX_COST_USD,
 ) -> HookRegistry:
     """Builds a :class:`HookRegistry` from defaults, config specs, and explicit hooks."""
     registry = HookRegistry.with_defaults() if include_defaults else HookRegistry.empty()
     if finish_verification_gate:
         registry.register(
             make_finish_verification_hook(require_unfiltered=finish_gate_require_unfiltered)
+        )
+    if finish_review_gate:
+        registry.register(
+            make_finish_review_hook(
+                model=finish_review_gate_model,
+                effort=finish_review_gate_effort,
+                max_cost_usd=finish_review_gate_max_cost_usd,
+            )
         )
     disabled: set[str] = {str(n).strip() for n in disabled_hooks if str(n).strip()}
     warned_untrusted = False
@@ -1286,6 +1492,21 @@ def build_hook_registry(
                     verify_command_pattern=str(verify_pattern) if verify_pattern else None,
                     require_unfiltered=req_unfiltered,
                     filter_rules=spec_filter_rules,
+                )
+            )
+            return
+
+        if name == FINISH_REVIEW_HOOK_NAME and "command" not in spec and "fn" not in spec:
+            registry.register(
+                make_finish_review_hook(
+                    max_blocks=spec.get("max_blocks", DEFAULT_FINISH_REVIEW_GATE_MAX_BLOCKS),
+                    agent=str(spec.get("agent", DEFAULT_FINISH_REVIEW_GATE_AGENT)),
+                    max_task_chars=spec.get(
+                        "max_task_chars", DEFAULT_FINISH_REVIEW_GATE_MAX_TASK_CHARS
+                    ),
+                    model=spec.get("model", DEFAULT_FINISH_REVIEW_GATE_MODEL),
+                    effort=spec.get("effort", DEFAULT_FINISH_REVIEW_GATE_EFFORT),
+                    max_cost_usd=spec.get("max_cost_usd", DEFAULT_FINISH_REVIEW_GATE_MAX_COST_USD),
                 )
             )
             return

@@ -108,14 +108,8 @@ from core.cli.auth import (
 )
 from core.cli.plugin import _build_plugin_arg_parser as _build_plugin_arg_parser
 from core.config import (
-    DEFAULT_ESCALATE_MAX_HANDOFF_DIFF_CHARS,
-    DEFAULT_ESCALATE_MAX_HANDOFF_OUTPUT_CHARS,
     ConfigLayers,
     _parse_optional_positive_number,
-    normalize_escalate_model,
-    normalize_escalate_on,
-    normalize_reasoning_effort,
-    parse_non_negative_int,
     resolve_project_tool_trust,
 )
 from core.defaults import get_default
@@ -384,44 +378,74 @@ def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
         help="Require an unfiltered verification run (rejecting subset filters like pytest -k or go test -run) to clear `finish_verification_gate` (--finish-gate-require-unfiltered / --no-finish-gate-require-unfiltered; default from config)",
     )
     parser.add_argument(
-        "--escalate-model",
-        default=None,
-        help="Model identifier or alias for task-boundary Attempt 2 escalation on failure",
-    )
-    parser.add_argument(
-        "--escalate-reasoning-effort",
-        default=None,
-        help="Reasoning effort level for escalated Attempt 2 ('low', 'medium', 'high', 'xhigh', 'max', numeric budget, or 'off')",
-    )
-    parser.add_argument(
-        "--escalate-on",
-        action="append",
-        default=None,
-        help="Failure trigger(s) for task-boundary escalation (repeatable or comma-separated; e.g. 'doom_loop,max_steps,runaway_generation,finish_gate_blocked,eval_failed')",
-    )
-    parser.add_argument(
-        "--escalate-clean-workspace",
+        "--finish-review-gate",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Reset workspace to pre-task state before Attempt 2 (--escalate-clean-workspace / --no-escalate-clean-workspace; default: false)",
+        help="Require one blind `review-fix` subagent pass after file edits before `finish` (--finish-review-gate / --no-finish-review-gate; default from config)",
     )
     parser.add_argument(
-        "--escalate-max-handoff-diff-chars",
-        type=int,
+        "--finish-review-gate-model",
         default=None,
-        help=(
-            "Max workspace git diff characters included in Attempt 2 escalation handoff "
-            f"(default from config: {DEFAULT_ESCALATE_MAX_HANDOFF_DIFF_CHARS}; 0 omits diff)"
-        ),
+        help="Model alias or provider/model spec the finish review gate asks the agent to use for `review-fix` (asymmetric cross-model review; default from config, null inherits the parent model)",
     )
     parser.add_argument(
-        "--escalate-max-handoff-output-chars",
+        "--finish-review-gate-max-cost-usd",
+        type=float,
+        default=None,
+        help="Maximum USD spend for one `review-fix` pass enforced via the finish review gate (tightens, never loosens, --max-cost; default from config)",
+    )
+    parser.add_argument(
+        "--finish-review-gate-effort",
+        default=None,
+        help="Reasoning effort the finish review gate asks the agent to use for `review-fix` ('low', 'medium', 'high', 'xhigh', 'max', numeric budget, or 'off'; default from config)",
+    )
+    parser.add_argument(
+        "--review-from-run",
+        default=None,
+        metavar="RUN_DIR",
+        help="Checkpoint mode: run standalone `review-fix` variants from a finished run directory (its trace.json instruction + patch.diff) against fresh copies of --dir, without re-running the parent implementation",
+    )
+    parser.add_argument(
+        "--harbor-task",
+        default=None,
+        metavar="TASK_DIR",
+        help="With --review-from-run: run reviewers inside the Harbor task's Docker image (task.toml docker_image/init_workdir/network) for full isolation and the task's exact toolchain",
+    )
+    parser.add_argument(
+        "--reviewer-model",
+        action="append",
+        default=None,
+        metavar="MODEL",
+        help="Reviewer model alias/spec for one `review-fix` variant under --review-from-run (repeatable, one launch per model, in order)",
+    )
+    parser.add_argument(
+        "--reviewer-effort",
+        default=None,
+        help="Reasoning effort for every --review-from-run reviewer variant ('low', 'medium', 'high', 'xhigh', 'max', numeric budget, or 'off')",
+    )
+    parser.add_argument(
+        "--reviewer-max-cost-usd",
+        type=float,
+        default=None,
+        help="Maximum USD spend per --review-from-run reviewer variant (per-agent cap; optional)",
+    )
+    parser.add_argument(
+        "--reviewer-max-steps",
         type=int,
         default=None,
-        help=(
-            "Max failure/verifier output characters included in Attempt 2 escalation handoff "
-            f"(default from config: {DEFAULT_ESCALATE_MAX_HANDOFF_OUTPUT_CHARS}; 0 omits output)"
-        ),
+        help="Maximum steps per --review-from-run reviewer variant (default: subagent_max_steps from config)",
+    )
+    parser.add_argument(
+        "--checkpoint-workspace-snapshot",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Snapshot the exact finished workspace into <run_dir>/workspace_snapshot at run end, so a later --review-from-run resumes that state verbatim (including gitignored files); default from config (off)",
+    )
+    parser.add_argument(
+        "--reviewer-out",
+        default=None,
+        metavar="DIR",
+        help="Output directory for --review-from-run variant workspaces/reports (default: <RUN_DIR>/reviews)",
     )
 
 
@@ -905,55 +929,6 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         default=get_default("max_completion_tokens"),
         treat_empty_as_default=True,
     )
-    raw_esc_model = getattr(args, "escalate_model", None)
-    escalate_model = normalize_escalate_model(
-        raw_esc_model if raw_esc_model is not None else config.get("escalate_model")
-    )
-    raw_esc_effort = getattr(args, "escalate_reasoning_effort", None)
-    escalate_reasoning_effort = normalize_reasoning_effort(
-        raw_esc_effort if raw_esc_effort is not None else config.get("escalate_reasoning_effort")
-    )
-    raw_esc_on = getattr(args, "escalate_on", None)
-    if raw_esc_on is not None:
-        flat_esc_on: list[str] = []
-        for entry in raw_esc_on:
-            for part in str(entry).split(","):
-                cleaned = part.strip()
-                if cleaned:
-                    flat_esc_on.append(cleaned)
-        escalate_on: tuple[str, ...] | None = normalize_escalate_on(flat_esc_on)
-    elif "escalate_on" in config and config["escalate_on"] is not None:
-        escalate_on = normalize_escalate_on(config["escalate_on"])
-    else:
-        escalate_on = None
-    raw_esc_clean = getattr(args, "escalate_clean_workspace", None)
-    escalate_clean_workspace: bool | None = (
-        bool(raw_esc_clean)
-        if raw_esc_clean is not None
-        else (
-            bool(config["escalate_clean_workspace"])
-            if config.get("escalate_clean_workspace") is not None
-            else None
-        )
-    )
-
-    def _resolve_non_negative_int(key: str, default: int) -> int | None:
-        raw_arg = getattr(args, key, None)
-        if raw_arg is not None:
-            return parse_non_negative_int(raw_arg, key, default=default)
-        if config.get(key) is not None:
-            return parse_non_negative_int(
-                config[key], key, default=default, treat_empty_as_default=True
-            )
-        return None
-
-    escalate_max_handoff_diff_chars = _resolve_non_negative_int(
-        "escalate_max_handoff_diff_chars", DEFAULT_ESCALATE_MAX_HANDOFF_DIFF_CHARS
-    )
-    escalate_max_handoff_output_chars = _resolve_non_negative_int(
-        "escalate_max_handoff_output_chars", DEFAULT_ESCALATE_MAX_HANDOFF_OUTPUT_CHARS
-    )
-
     return CliContext(
         args=args,
         config=config,
@@ -977,6 +952,7 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         docker_network=docker_network,
         allow_network_tools=allow_network_tools,
         include_tool_docs=include_tool_docs,
+        checkpoint_workspace_snapshot=getattr(args, "checkpoint_workspace_snapshot", None),
         include_inspection_tools=include_inspection_tools,
         bash_timeout=bash_timeout,
         trust_project_tools=trust_project_tools,
@@ -991,14 +967,12 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         stream=getattr(args, "stream", None),
         finish_verification_gate=getattr(args, "finish_gate", None),
         finish_gate_require_unfiltered=getattr(args, "finish_gate_require_unfiltered", None),
+        finish_review_gate=getattr(args, "finish_review_gate", None),
+        finish_review_gate_model=getattr(args, "finish_review_gate_model", None),
+        finish_review_gate_effort=getattr(args, "finish_review_gate_effort", None),
+        finish_review_gate_max_cost_usd=getattr(args, "finish_review_gate_max_cost_usd", None),
         max_cost_usd=max_cost_usd,
         max_completion_tokens=max_completion_tokens,
-        escalate_model=escalate_model,
-        escalate_reasoning_effort=escalate_reasoning_effort,
-        escalate_on=escalate_on,
-        escalate_clean_workspace=escalate_clean_workspace,
-        escalate_max_handoff_diff_chars=escalate_max_handoff_diff_chars,
-        escalate_max_handoff_output_chars=escalate_max_handoff_output_chars,
         model_providers=model_providers,
         auth_flows=auth_flows,
         plugin_provider_profiles=plugin_provider_profiles,
@@ -1054,6 +1028,112 @@ def _run_single_task(context: CliContext, parser: argparse.ArgumentParser) -> No
     )
     harness = context.harness(sandbox=bool(args.sandbox or context.config.get("sandbox", False)))
     _print_run_summary(harness.run(task))
+
+
+def _run_review_variants_cli(args: Any, context: CliContext) -> None:
+    """Checkpoint mode: launch standalone `review-fix` variants from a finished run.
+
+    The finished run's ``trace.json`` (original instruction) + ``patch.diff``
+    (the parent's result) are the checkpoint; each ``--reviewer-model``
+    variant runs in a fresh copy of ``--dir`` with that patch applied, so
+    the parent implementation is never re-run and variants never see each
+    other's edits.
+    """
+    from core.config import normalize_reasoning_effort
+    from core.review_runner import (
+        load_run_checkpoint,
+        make_env_tool_factory,
+        run_review_fix_variants,
+    )
+
+    run_dir = Path(args.review_from_run).resolve()
+    harbor_image: str | None = None
+    harbor_workdir: str | None = None
+    harbor_network: str | None = None
+    if getattr(args, "harbor_task", None):
+        from benchmarks.harbor import load_harbor_task
+
+        try:
+            harbor_task, _evaluator = load_harbor_task(Path(args.harbor_task))
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"❌ {exc}", file=sys.stderr)
+            sys.exit(1)
+        harbor_image = harbor_task.docker_image
+        harbor_workdir = harbor_task.init_workdir
+        harbor_network = harbor_task.docker_network
+    try:
+        checkpoint = load_run_checkpoint(run_dir)
+        if harbor_image is not None and checkpoint.task_id != harbor_task.id:  # type: ignore[possibly-undefined]
+            print(
+                f"❌ Harbor task id mismatch: checkpoint is '{checkpoint.task_id}', "
+                f"Harbor task is '{harbor_task.id}'.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        effort = normalize_reasoning_effort(args.reviewer_effort)
+        if (
+            args.reviewer_effort is not None
+            and effort is None
+            and str(args.reviewer_effort).strip().lower() not in ("off", "none", "")
+        ):
+            effort = str(args.reviewer_effort).strip().lower()
+    except ValueError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    out_dir = Path(args.reviewer_out).resolve() if args.reviewer_out else run_dir / "reviews"
+    ignore_paths = [out_dir, run_dir, Path(context.runs_dir).resolve()]
+
+    def _harness_factory(workspace_copy: Path, logs_dir: Path) -> Any:
+        return Harness(
+            model=context.model,
+            workspace_dir=workspace_copy,
+            global_dir=context.global_dir,
+            runs_dir=logs_dir.parent / "runs",
+            sandbox=False,
+            verbose=False,
+            finish_review_gate_max_cost_usd=args.reviewer_max_cost_usd,
+        )
+
+    try:
+        results = run_review_fix_variants(
+            base_workspace=context.target_dir or Path.cwd(),
+            checkpoint=checkpoint,
+            models=list(args.reviewer_model or []),
+            effort=effort,
+            max_cost_usd=args.reviewer_max_cost_usd,
+            max_steps=args.reviewer_max_steps,
+            out_dir=out_dir,
+            tool_factory=make_env_tool_factory(
+                harness_factory=_harness_factory,
+                checkpoint=checkpoint,
+                docker_image=harbor_image,
+                init_workdir=harbor_workdir,
+                docker_network=harbor_network,
+            ),
+            ignore_paths=ignore_paths,
+            docker_image=harbor_image,
+            init_workdir=harbor_workdir,
+            docker_network=harbor_network,
+        )
+    except (ValueError, RuntimeError) as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"Checkpoint task: {checkpoint.task_id} (from {run_dir})")
+    failed = False
+    for result in results:
+        failed = failed or result.exit_code != 0
+        cost = f"${result.cost_usd:.4f}" if result.cost_usd is not None else "cost unknown"
+        patch_note = (
+            f"patch={result.review_dir / 'patch.diff'}" if result.patch_diff else "patch=none"
+        )
+        print(
+            f"- {result.model}: VERDICT: {result.verdict} (exit {result.exit_code}, {cost}, {patch_note})"
+        )
+    print(f"Summary: {out_dir / 'summary.json'}")
+    if failed:
+        sys.exit(1)
 
 
 def _run_deepswe_mini(context: CliContext) -> None:
@@ -1134,6 +1214,10 @@ def main(argv: list[str] | None = None) -> None:
     context = _resolve_cli_context(args)
 
     if _dispatch_benchmark(context):
+        return
+
+    if getattr(args, "review_from_run", None):
+        _run_review_variants_cli(args, context)
         return
 
     if args.batch:
@@ -1217,13 +1301,11 @@ def main(argv: list[str] | None = None) -> None:
         guard_incomplete_turns=_interactive_guards_incomplete_turns(context),
         finish_verification_gate=context.finish_verification_gate,
         finish_gate_require_unfiltered=context.finish_gate_require_unfiltered,
+        finish_review_gate=context.finish_review_gate,
+        finish_review_gate_model=context.finish_review_gate_model,
+        finish_review_gate_effort=context.finish_review_gate_effort,
+        finish_review_gate_max_cost_usd=context.finish_review_gate_max_cost_usd,
         max_cost_usd=context.max_cost_usd,
-        escalate_model=context.escalate_model,
-        escalate_reasoning_effort=context.escalate_reasoning_effort,
-        escalate_on=context.escalate_on,
-        escalate_clean_workspace=context.escalate_clean_workspace,
-        escalate_max_handoff_diff_chars=context.escalate_max_handoff_diff_chars,
-        escalate_max_handoff_output_chars=context.escalate_max_handoff_output_chars,
         verbose=True,
     )
     if context.model_spec is not None:
