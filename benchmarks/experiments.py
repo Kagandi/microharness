@@ -103,11 +103,6 @@ RUN_COLUMNS: tuple[str, ...] = (
     "rate_limit_wait_s",
     "total_cost_usd",
     "escalated_tasks",
-    "escalate_model",
-    "escalate_reasoning_effort",
-    "escalate_clean_workspace",
-    "escalate_max_handoff_diff_chars",
-    "escalate_max_handoff_output_chars",
     "report_path",
 )
 
@@ -469,15 +464,6 @@ class CsvExperimentTracker:
                     getattr(report, "escalated_tasks", 0)
                     or sum(1 for t in report.tasks if getattr(t, "escalated", False))
                 )
-            ),
-            "escalate_model": _format_scalar(cfg.get("escalate_model")),
-            "escalate_reasoning_effort": _format_scalar(cfg.get("escalate_reasoning_effort")),
-            "escalate_clean_workspace": _format_scalar(cfg.get("escalate_clean_workspace")),
-            "escalate_max_handoff_diff_chars": _format_scalar(
-                cfg.get("escalate_max_handoff_diff_chars")
-            ),
-            "escalate_max_handoff_output_chars": _format_scalar(
-                cfg.get("escalate_max_handoff_output_chars")
             ),
             "report_path": report_path,
         }

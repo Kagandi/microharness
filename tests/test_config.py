@@ -844,7 +844,6 @@ class TestDeclarativeSettingSpecs(unittest.TestCase):
             "plugins",
             "disabled_plugins",
             "plugin_options",
-            "escalate_on",
         }
         self.assertEqual(set(scalar_names) & composite_fields, set())
         self.assertEqual(set(scalar_names) | composite_fields, set(resolved_fields))
@@ -981,13 +980,6 @@ class TestDeclarativeSettingSpecs(unittest.TestCase):
                 ConfigLayers.of({}, {"permission_mode": "yolo"}),
                 "permission_mode",
                 "project",
-            ),
-            (
-                "preset_bad_escalate_on",
-                HarnessConfig(),
-                ConfigLayers.of({}, {}, {"escalate_on": ["bogus_trigger"]}),
-                "escalate_on",
-                "preset",
             ),
             (
                 "project_bad_disabled_hooks",

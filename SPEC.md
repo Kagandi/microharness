@@ -53,7 +53,7 @@ microharness/
 │   │   └── acp.py              # `microharness acp` stdio JSON-RPC 2.0 server entrypoint
 │   ├── types.py                # Data contracts (Message, ToolCall, Task, Trajectory, RunResult)
 │   ├── prompts.py              # System prompt templates, context discovery & prompt assembly
-│   ├── escalation.py           # Task-boundary escalation, post-run finalization & telemetry rollup
+│   ├── finalization.py         # Run finalization & telemetry helpers
 │   ├── environment.py          # Workspace & bash execution (in-place & sandbox)
 │   ├── tools.py                # Pluggable tool protocol & built-ins (bash, read_file, write_file)
 │   ├── memory.py               # Context manager, stats & compaction policies
@@ -124,7 +124,7 @@ microharness/
     ├── test_session.py         # Step driver, session index & trace reconstruction
     ├── test_interactive.py     # Command router & rendering
     ├── test_tui_session.py     # TUI turn rendering & cancellation
-    ├── test_escalation.py      # Task-boundary escalation, handoff & telemetry rollup tests
+    ├── test_run_finalization.py # Run finalization & telemetry helper tests
     └── test_harness.py         # End-to-end lifecycle, multi-turn chat, skills & guardrails
 ```
 
@@ -325,7 +325,7 @@ The harness discovers global machine configuration, steering guidelines, skills,
    * Expands commands in both batch instructions (`microharness "/review src/auth.py"`) and interactive chat (`👤 You: /review src/auth.py`).
    * `/help` dynamically lists available custom commands alongside built-in meta-commands.
 5. **Subagents (`.microharness/agents/*.md` & `SubagentTool`)**:
-   * Built-in presets (`explore`, `reviewer`, `worker`) plus global (`~/.microharness/agents/*.md`) and project (`.microharness/agents/*.md`, `.microharness/agents/<name>/AGENT.md`) definitions where project files shadow global and built-in definitions.
+   * Built-in presets (`explore`, `reviewer`, `worker`, `review-fix`) plus global (`~/.microharness/agents/*.md`) and project (`.microharness/agents/*.md`, `.microharness/agents/<name>/AGENT.md`) definitions where project files shadow global and built-in definitions.
    * YAML frontmatter supports `name`, `description`, `tools` (comma-separated, inline `[...]`, or YAML list with `read`/`write`/`edit` aliases; `subagent` and `finish` always stripped), `model` (`inherit` or model spec/alias), `effort` (`reasoning_effort` / `thinking` aliases), and optional `max_steps` (`max_turns` alias).
    * `SubagentTool` (`name = "subagent"`, `parallel_safe = True`) executes each subagent in-process with a fresh `Memory` (zero parent context bias), a scoped `ToolRegistry`, child traces under `<run_dir>/subagents/`, deadline/cancellation propagation, parallel concurrency (via multiple tool calls in a step or `tasks=[...]`), and parent run token rollup.
    * Interactive `/agent` (`/agents`, `/subagent`) command and TUI floating autocomplete menu support listing, inspecting, and delegating to subagents with live child-step progress lines.

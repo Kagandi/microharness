@@ -74,13 +74,12 @@ harness = Harness(
 | `disabled_hooks` | list / CSV | Hook names to disable (supports inline or YAML `- item` lists) |
 | `finish_verification_gate` | bool | Require a passing verification command after edits before `finish` (default `false`) |
 | `finish_gate_require_unfiltered` | bool | Reject filtered/subset test runs (e.g., `pytest -k`, `go test -run`, `cargo test <filter>`, `jest -t`) when clearing `finish_verification_gate` (default `false`) |
-| `escalate_model` | string / `null` | Optional escalation model alias or `provider/model` spec for Attempt 2 on failure |
-| `escalate_reasoning_effort` (`escalate_effort`) | string / `null` | Optional reasoning effort override for Attempt 2 (`low`, `medium`, `high`, `xhigh`, `max`, numeric budget, or `off`) |
-| `escalate_on` | list / CSV | Failure triggers for Attempt 2 (defaults: `doom_loop`, `max_steps` / `max_steps_exceeded`, `runaway_generation`, `finish_gate_blocked`; opt-in: `eval_failed`, etc.) |
-| `escalate_clean_workspace` | bool | Reset workspace to pre-task state before Attempt 2 instead of keeping partial edits (default `false`) |
-| `escalate_max_handoff_diff_chars`, `escalate_max_handoff_output_chars` | int | Truncation caps for Attempt 1 diff and error output in the Attempt 2 handoff prompt |
+| `finish_review_gate` | bool | Block `finish` after edits until the `review-fix` subagent runs from a clean context on the original task (default `false`; requires the `subagent` tool in `tools`) |
+| `finish_review_gate_model`, `finish_review_gate_effort` | string | Model/effort the gate asks the agent to pass to `review-fix` for asymmetric cross-model review (default `null`: inherit parent model/effort) |
+| `finish_review_gate_max_cost_usd` | float | Maximum USD spend for one `review-fix` pass (default `null`: no per-review cap beyond global `max_cost_usd`) |
+| `checkpoint_workspace_snapshot` | bool | Copy the exact finished workspace to `<run_dir>/workspace_snapshot` at run end for verbatim `--review-from-run` restore (default `false`) |
 | `isolated` | bool | Shorthand setting all four `inherit_*` / `include_*` flags below to `false` |
-| `include_builtin_subagents` | bool | Include built-in `explore`, `reviewer`, and `worker` subagents (default `true`, or `false` when `isolated: true`) |
+| `include_builtin_subagents` | bool | Include built-in `explore`, `reviewer`, `worker`, and `review-fix` subagents (default `true`, or `false` when `isolated: true`) |
 | `inherit_global` | bool | Inherit global `skills/`, `tools/`, `agents/`, `commands/`, `AGENTS.md`, and `hooks` |
 | `inherit_project` | bool | Inherit project `.microharness/` config, `skills/`, `tools/`, `agents/`, and `commands/` |
 | `include_workspace_agents_md` | bool | Append workspace `AGENTS.md` to the system prompt |
@@ -140,7 +139,7 @@ The repository includes the presets used in our Mini-SWE and DeepSWE-mini evalua
 | [`single-agent`](https://github.com/Kagandi/microharness/tree/main/examples/presets/single-agent) | Single coding loop (no subagent delegation) | Built-in coding + inspection tools | `uv run microharness --preset ./examples/presets/single-agent` |
 | [`hy4-solo`](https://github.com/Kagandi/microharness/tree/main/examples/presets/hy4-solo) | Isolated solo baseline (`include_tool_docs: false`) | None (`bash`, `read_file`, `write_file`, `edit_file`) | `uv run microharness --preset ./examples/presets/hy4-solo` |
 | [`hy4-skilled`](https://github.com/Kagandi/microharness/tree/main/examples/presets/hy4-skilled) | Solo loop with structured skill gates | Skills: `spec-contract`, `adversarial-tests`, `self-review` | `uv run microharness --preset ./examples/presets/hy4-skilled` |
-| [`skilled-solo`](https://github.com/Kagandi/microharness/tree/main/examples/presets/skilled-solo) | Model-agnostic solo loop + `finish_verification_gate` (`finish_gate_require_unfiltered: true`) | Skills: `spec-contract`, `adversarial-tests`, `self-review` | `uv run microharness --preset ./examples/presets/skilled-solo --provider vercel --model meta/muse-ember-1.1` |
+| [`skilled-solo`](https://github.com/Kagandi/microharness/tree/main/examples/presets/skilled-solo) | Model-agnostic solo loop + `finish_verification_gate` (`finish_gate_require_unfiltered: true`) + on-demand `review-fix` subagent (finish gate opt-in) | Subagent: `review-fix`; Skills: `spec-contract`, `adversarial-tests`, `self-review` | `uv run microharness --preset ./examples/presets/skilled-solo --provider vercel --model meta/muse-ember-1.1` |
 | [`main-explore`](https://github.com/Kagandi/microharness/tree/main/examples/presets/main-explore) | Main developer + fast read-only discovery | Subagent: `explore` (`google/gemini-3.5-flash-lite`) | `uv run microharness --preset ./examples/presets/main-explore` |
 | [`main-reviewer`](https://github.com/Kagandi/microharness/tree/main/examples/presets/main-reviewer) | Main developer + independent code review | Subagent: `reviewer` (`hy4-flash`, read-only) | `uv run microharness --preset ./examples/presets/main-reviewer` |
 | [`plan-explore-workers`](https://github.com/Kagandi/microharness/tree/main/examples/presets/plan-explore-workers) | Orchestrator planning & dispatching workers | Subagents: `explore` (`gemini-3.5-flash-lite`), `worker` (`hy4-flash`) | `uv run microharness --preset ./examples/presets/plan-explore-workers` |

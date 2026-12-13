@@ -27,52 +27,6 @@ DEFAULT_TRIGGER_RATIO: float = float(get_default("trigger_ratio"))
 DEFAULT_SUBAGENT_MAX_STEPS: int | None = get_default("subagent_max_steps")
 DEFAULT_MAX_COST_USD: float | None = get_default("max_cost_usd")
 DEFAULT_MAX_COMPLETION_TOKENS: int | None = get_default("max_completion_tokens")
-DEFAULT_ESCALATE_MODEL: str | dict[str, Any] | None = get_default("escalate_model")
-DEFAULT_ESCALATE_REASONING_EFFORT: str | None = get_default("escalate_reasoning_effort")
-DEFAULT_ESCALATE_ON: tuple[str, ...] = tuple(get_default("escalate_on"))
-DEFAULT_ESCALATE_CLEAN_WORKSPACE: bool = bool(get_default("escalate_clean_workspace"))
-DEFAULT_ESCALATE_MAX_HANDOFF_DIFF_CHARS: int = int(get_default("escalate_max_handoff_diff_chars"))
-DEFAULT_ESCALATE_MAX_HANDOFF_OUTPUT_CHARS: int = int(
-    get_default("escalate_max_handoff_output_chars")
-)
-
-ESCALATION_TRIGGERS: frozenset[str] = frozenset(
-    {
-        "doom_loop",
-        "max_steps_exceeded",
-        "runaway_generation",
-        "finish_gate_blocked",
-        "eval_failed",
-        "hook_blocked",
-        "timeout",
-        "cost_limit",
-        "error",
-        "environment_error",
-        "interrupted",
-        "rate_limited",
-    }
-)
-_ESCALATION_TRIGGER_ALIASES: dict[str, str] = {
-    "doom_loop": "doom_loop",
-    "max_steps": "max_steps_exceeded",
-    "max_steps_exceeded": "max_steps_exceeded",
-    "runaway": "runaway_generation",
-    "runaway_generation": "runaway_generation",
-    "finish_gate": "finish_gate_blocked",
-    "finish_gate_blocked": "finish_gate_blocked",
-    "eval_fail": "eval_failed",
-    "eval_failed": "eval_failed",
-    "hook_blocked": "hook_blocked",
-    "timeout": "timeout",
-    "cost_limit": "cost_limit",
-    "error": "error",
-    "environment_error": "environment_error",
-    "interrupted": "interrupted",
-    "user_cancelled": "interrupted",
-    "cancelled": "interrupted",
-    "rate_limited": "rate_limited",
-}
-
 GLOBAL_CONFIG_FILENAME = "config.json"
 PROJECT_CONFIG_RELPATH = ".microharness/config.json"
 
@@ -410,70 +364,6 @@ def normalize_reasoning_effort(effort: str | None) -> str | None:
     )
 
 
-def normalize_escalate_model(raw: Any) -> str | dict[str, Any] | None:
-    """Normalizes an ``escalate_model`` config value to a model spec string, dict, or ``None``."""
-    if raw is None:
-        return None
-    if isinstance(raw, Mapping):
-        cleaned_map = dict(raw)
-        return cleaned_map or None
-    if isinstance(raw, str):
-        cleaned = raw.strip()
-        if not cleaned or cleaned.lower() in DISABLED_VALUES:
-            return None
-        return cleaned
-    raise ValueError(
-        f"Unsupported escalate_model: {raw!r}. Must be a model string, spec object, or null."
-    )
-
-
-def normalize_escalate_on(
-    raw: Any,
-    *,
-    default: Sequence[str] | None = None,
-) -> tuple[str, ...]:
-    """Normalizes ``escalate_on`` triggers to canonical failure/finish_reason names."""
-    if raw is None:
-        return tuple(default) if default is not None else DEFAULT_ESCALATE_ON
-    if isinstance(raw, str):
-        stripped = raw.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            stripped = stripped[1:-1].strip()
-        if not stripped or stripped.lower() in DISABLED_VALUES:
-            return ()
-        items = [part.strip() for part in stripped.split(",") if part.strip()]
-    elif isinstance(raw, Iterable) and not isinstance(raw, (bytes, Mapping)):
-        items = []
-        for entry in raw:
-            if not isinstance(entry, str):
-                raise ValueError(
-                    f"Unsupported escalate_on entry: {entry!r}. Must be a string trigger name."
-                )
-            cleaned = entry.strip()
-            if cleaned:
-                items.append(cleaned)
-    else:
-        raise ValueError(
-            f"Unsupported escalate_on: {raw!r}. Must be a list of trigger names or comma-separated string."
-        )
-
-    if len(items) == 1 and items[0].lower() in DISABLED_VALUES:
-        return ()
-
-    normalized: list[str] = []
-    for item in items:
-        key = item.strip().lower().replace("-", "_").replace(" ", "_")
-        if key in DISABLED_VALUES:
-            continue
-        canonical = _ESCALATION_TRIGGER_ALIASES.get(key)
-        if canonical is None:
-            valid = ", ".join(sorted(ESCALATION_TRIGGERS))
-            raise ValueError(f"Unsupported escalate_on trigger: {item!r}. Valid options: {valid}.")
-        if canonical not in normalized:
-            normalized.append(canonical)
-    return tuple(normalized)
-
-
 @dataclass(frozen=True)
 class _SettingSpec:
     """Declarative specification for a uniform cascaded configuration setting."""
@@ -537,9 +427,21 @@ _SCALAR_SETTING_SPECS: tuple[_SettingSpec, ...] = (
         _coerce_bool,
         default_key="finish_gate_require_unfiltered",
     ),
+    _SettingSpec("finish_review_gate", _coerce_bool, default_key="finish_review_gate"),
+    _SettingSpec("finish_review_gate_model", _coerce_optional_stripped_str),
+    _SettingSpec("finish_review_gate_effort", str, normalizer=normalize_reasoning_effort),
+    _SettingSpec(
+        "finish_review_gate_max_cost_usd",
+        _positive_float_parser("finish_review_gate_max_cost_usd"),
+        default_key="finish_review_gate_max_cost_usd",
+        treat_empty_as_default=True,
+    ),
     _SettingSpec("include_tool_docs", _coerce_bool, default_key="include_tool_docs"),
     _SettingSpec("include_inspection_tools", _coerce_bool, default_key="include_inspection_tools"),
     _SettingSpec("checkpoints", _coerce_bool, default=True),
+    _SettingSpec(
+        "checkpoint_workspace_snapshot", _coerce_bool, default_key="checkpoint_workspace_snapshot"
+    ),
     _SettingSpec("enable_plugins", _coerce_bool, default_key="enable_plugins"),
     _SettingSpec(
         "enable_entrypoint_plugins", _coerce_bool, default_key="enable_entrypoint_plugins"
@@ -557,25 +459,6 @@ _SCALAR_SETTING_SPECS: tuple[_SettingSpec, ...] = (
         treat_empty_as_default=True,
     ),
     _SettingSpec("stream", _coerce_bool, default_key="stream"),
-    _SettingSpec("escalate_model", normalize_escalate_model, default_key="escalate_model"),
-    _SettingSpec(
-        "escalate_reasoning_effort",
-        normalize_reasoning_effort,
-        default_key="escalate_reasoning_effort",
-    ),
-    _SettingSpec("escalate_clean_workspace", _coerce_bool, default_key="escalate_clean_workspace"),
-    _SettingSpec(
-        "escalate_max_handoff_diff_chars",
-        _non_negative_int_parser("escalate_max_handoff_diff_chars"),
-        default_key="escalate_max_handoff_diff_chars",
-        treat_empty_as_default=True,
-    ),
-    _SettingSpec(
-        "escalate_max_handoff_output_chars",
-        _non_negative_int_parser("escalate_max_handoff_output_chars"),
-        default_key="escalate_max_handoff_output_chars",
-        treat_empty_as_default=True,
-    ),
 )
 
 
@@ -728,20 +611,6 @@ def _resolve_permission_mode(
         raise ValueError(_format_scoped_error("permission_mode", scope, exc)) from exc
 
 
-def _resolve_escalate_on(
-    layers: ConfigLayers,
-    explicit: Sequence[str] | str | None,
-    default: tuple[str, ...],
-) -> tuple[str, ...]:
-    """Resolves and normalizes ``escalate_on`` triggers across config layers."""
-    spec = _SettingSpec("escalate_on", lambda v: v, default=default)
-    raw, scope = _pick_setting_value(spec, explicit, layers, default)
-    try:
-        return normalize_escalate_on(raw, default=default)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(_format_scoped_error("escalate_on", scope, exc)) from exc
-
-
 @dataclass(frozen=True)
 class HarnessConfig:
     """Settings a caller may supply explicitly. ``None`` means "not specified"."""
@@ -770,10 +639,15 @@ class HarnessConfig:
     include_default_hooks: bool | None = None
     finish_verification_gate: bool | None = None
     finish_gate_require_unfiltered: bool | None = None
+    finish_review_gate: bool | None = None
+    finish_review_gate_model: str | None = None
+    finish_review_gate_effort: str | None = None
+    finish_review_gate_max_cost_usd: float | None = None
     include_tool_docs: bool | None = None
     include_inspection_tools: bool | None = None
     permission_mode: str | None = None
     checkpoints: bool | None = None
+    checkpoint_workspace_snapshot: bool | None = None
     enable_plugins: bool | None = None
     enable_entrypoint_plugins: bool | None = None
     enable_code_mode: bool | None = None
@@ -784,12 +658,6 @@ class HarnessConfig:
     docker_cpus: float | None = None
     docker_pids_limit: int | None = None
     stream: bool | None = None
-    escalate_model: str | Mapping[str, Any] | None = None
-    escalate_reasoning_effort: str | None = None
-    escalate_on: Sequence[str] | str | None = None
-    escalate_clean_workspace: bool | None = None
-    escalate_max_handoff_diff_chars: int | None = None
-    escalate_max_handoff_output_chars: int | None = None
 
     def resolve(self, layers: ConfigLayers) -> "ResolvedConfig":
         """Applies the precedence cascade and normalizes validated settings."""
@@ -807,9 +675,6 @@ class HarnessConfig:
             layers, explicit=self.disabled_plugins
         )
         resolved["plugin_options"] = dict(self.plugin_options) if self.plugin_options else {}
-        resolved["escalate_on"] = _resolve_escalate_on(
-            layers, self.escalate_on, tuple(defaults["escalate_on"])
-        )
         return ResolvedConfig(**resolved)
 
 
@@ -841,10 +706,15 @@ class ResolvedConfig:
     include_default_hooks: bool = True
     finish_verification_gate: bool = False
     finish_gate_require_unfiltered: bool = False
+    finish_review_gate: bool = False
+    finish_review_gate_model: str | None = None
+    finish_review_gate_effort: str | None = None
+    finish_review_gate_max_cost_usd: float | None = None
     include_tool_docs: bool = True
     include_inspection_tools: bool = False
     permission_mode: str = "auto"
     checkpoints: bool = True
+    checkpoint_workspace_snapshot: bool = False
     enable_plugins: bool = True
     enable_entrypoint_plugins: bool = False
     enable_code_mode: bool = False
@@ -855,12 +725,6 @@ class ResolvedConfig:
     docker_cpus: float | None = None
     docker_pids_limit: int | None = None
     stream: bool = True
-    escalate_model: str | dict[str, Any] | None = None
-    escalate_reasoning_effort: str | None = None
-    escalate_on: tuple[str, ...] = DEFAULT_ESCALATE_ON
-    escalate_clean_workspace: bool = DEFAULT_ESCALATE_CLEAN_WORKSPACE
-    escalate_max_handoff_diff_chars: int = DEFAULT_ESCALATE_MAX_HANDOFF_DIFF_CHARS
-    escalate_max_handoff_output_chars: int = DEFAULT_ESCALATE_MAX_HANDOFF_OUTPUT_CHARS
 
 
 def resolve_plugin_configs(

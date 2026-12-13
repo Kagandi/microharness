@@ -75,9 +75,6 @@ uv run microharness --benchmark deepswe-mini --jobs 4 --repeat 3 --docker
 # Run a single task with custom budgets
 uv run microharness --benchmark deepswe-mini --task aiomonitor --max-steps 500 --timeout 7200 --docker
 
-# Escalate agent-side Attempt 1 failures (doom_loop, max_steps_exceeded, runaway_generation, finish_gate_blocked)
-uv run microharness --benchmark deepswe-mini --model fast --escalate-model smart --escalate-reasoning-effort high --docker
-
 # Run via Datacurve Pier adapter (benchmarks/pier_agent.py)
 uvx --from datacurve-pier pier run -p datasets/deep-swe/tasks/aiomonitor-task-snapshots-diff \
   --agent-import-path benchmarks.pier_agent:MicroharnessAgent --env docker
@@ -91,7 +88,7 @@ Benchmark runs automatically upsert run-level summaries (`~/.microharness/experi
 
 - `harness_version`, `git_commit`, dirty state
 - Active `preset`, `subagents`, model configuration
-- Pass/fail scores, `repeat` / `attempt` / `pass@k` / `pass^k`, `max_cost_usd`, durations, token/cache telemetry, escalation metadata (`escalated_tasks`, `escalate_model`, `escalate_reasoning_effort`, `escalate_clean_workspace`, `escalate_max_handoff_diff_chars`, `escalate_max_handoff_output_chars` in `experiments.csv`, plus `escalated`, `escalation_reason`, `escalated_from`, `escalated_to` in `experiments_tasks.csv`), and provider-reported USD cost (`total_cost_usd`, plus parent/subagent breakdown columns `subagent_steps`, `subagent_*_tokens`, `parent_cost_usd`, and `subagent_cost_usd` in `experiments_tasks.csv`, including backfill recovery from saved `trace.json` telemetry)
+- Pass/fail scores, `repeat` / `attempt` / `pass@k` / `pass^k`, `max_cost_usd`, durations, token/cache telemetry, and provider-reported USD cost (`total_cost_usd`, plus parent/subagent breakdown columns `subagent_steps`, `subagent_*_tokens`, `parent_cost_usd`, and `subagent_cost_usd` in `experiments_tasks.csv`, including backfill recovery from saved `trace.json` telemetry)
 
 ```bash
 # Inspect recent benchmark runs
@@ -101,7 +98,7 @@ uv run microharness experiments list --limit 20
 # (skips interactive/ACP sessions: interactive_session_*, tui_session_*, acp_sess_*, acp_load_*, acp_fork_*)
 uv run microharness experiments backfill
 
-# Export sanitized Markdown tables for specific runs (add --detailed for Steps/Task, Prompt/Output tokens, Cost/Pass, and per-task escalation tags)
+# Export sanitized Markdown tables for specific runs (add --detailed for Steps/Task, Prompt/Output tokens, and Cost/Pass)
 uv run microharness experiments export --suite DeepSWE-mini --min-tasks 15
 uv run microharness experiments export --suite DeepSWE-mini --min-tasks 15 --detailed
 ```
@@ -157,12 +154,9 @@ Published `DeepSWE-mini` runs prioritize affordable fast models over flagship pr
 - **`muse-ember-1.1-skilled-solo-deepswe-mini`** (`meta/muse-ember-1.1`, [`skilled-solo`](presets.md#reference-benchmark-presets-examplespresets) on `main` `f5d35e4`, `--jobs 2`, Vercel AI Gateway `$0/$0`): **`$0.0000` actual** (`$2.5899` counterfactual at `$0.10/$0.004/$0.50`, `-41.6%` vs. bare) across 15 tasks, lifting pass rate to **`12/15 (80.00%)`** with the highest mean score (`0.9981`), cutting completion tokens by **`65.8%`** (`2.52M -> 863.1k`, including `1.71M -> 63.2k` with `0` compactions on `yaegi-go-embed-directives`), and lifting cache hit rate from `80.4%` to **`85.6%`** (`120.81M` prompt tokens, `1,126` steps). *(Table duration `1467.0s` reflects the final `--resume` pass for the last 2 tasks; cumulative per-task execution time across all 15 tasks was `11,352s` under `--jobs 2`.)*
 - **`muse-ember-1.1-skilled-solo-repeat3`** (`meta/muse-ember-1.1`, [`skilled-solo`](presets.md#reference-benchmark-presets-examplespresets) on `main` `0251ff2`, `--jobs 2 --repeat 3`, Vercel AI Gateway `$0/$0`): **`$0.0000` actual** (`$2.7108` counterfactual per 15-task sweep, `-38.8%` vs. bare) across 45 trials (`15 tasks × 3`), averaging **`11.00/15 (73.33%)`** per sweep (**`33/45`**, **`pass@3: 80.00%`**, **`pass^3: 60.00%`**, `0.9967` mean score; individual sweeps `12/15`, `10/15`, `11/15`) at **`1,146.0` steps**, **`116.28M` prompt tokens**, **`83.8%` cache hit**, and **`874.3k` completion tokens** per sweep (`-65.4%` output tokens vs. `0.5.0` bare). Across repeats, `9/15` tasks passed `3/3`, `3/15` passed `2/3` (`expr-try-catch-errors`, `prometheus-transactional-reload-status`, `textual-kitty-key-phases`), and `3/15` failed `0/3` (`bandit-structured-nosec-directives`, `scc-bounded-memory-spilling`, `termenv-preserve-ansi-resets`).
 
-### Non-Blind Reference: Verifier-Assisted Attempt 2 (`--escalate-on eval_failed`)
+### Historical Note: Removed Task-Boundary Escalation
 
-> **Note:** Escalating on `eval_failed` passes held-out Harbor verifier failure headers and tracebacks (`eval_result.feedback`) into Attempt 2. That models a **CI-feedback repair workflow**, not a blind 1-shot benchmark score, so `eval_failed` is excluded from default `escalate_on` and these runs are separated from the blind progression table above.
-
-- **`muse-ember-1.1-skilled-solo-escalate-max`** (`meta/muse-ember-1.1`, `skilled-solo` `high` → `max` with opt-in `eval_failed`, combined 15-task cohort from `v0.7.0`, `--docker --docker-network none --jobs 2–3`): **`15/15 (100.00%)`** (`1.0000` mean score, `1,381` steps, `148.85M` prompt tokens, `89.6%` cache hit, `1.06M` completion tokens, `$2.6207` counterfactual). `11/15` passed Attempt 1 (`high`), and all `4/4` `eval_failed` escalations (`termenv`, `bandit`, `scc`, `expr`) converted on Attempt 2 (`max`).
-- **Deconfound ablations ([#138](https://github.com/Kagandi/microharness/issues/138)):** On the 4 hard tasks, `high` → `high` (`eval_failed`) also converted **`4/4 (100.00%)`** while cutting Attempt 2 tokens by `-43.6%` prompt (`6.21M` vs `11.01M`) and `-50.3%` output (`90.0k` vs `181.1k`), whereas `max`-only without escalation passed only **`1/4 (25.00%)`** (`expr`; `46.19M` prompt / `386.2k` output). Across all 15 tasks, `low` → `max` (`eval_failed`) reached **`14/15 (93.33%)`** (`10/15` Attempt 1 pass, `4/5` escalated conversions, missing `bandit` at `0.9943`) in `932` steps and `57.00M` prompt / `617.5k` output tokens (`~$0.86` counterfactual).
+Task-boundary escalation (Attempt 2 handoff on failure, including the non-blind `eval_failed` verifier-assisted mode) has been removed and is no longer reproducible. Earlier `experiments.csv` / `experiments_tasks.csv` rows and `trace.json` files that recorded escalation (`escalated_tasks`, `escalate_*`, `escalated`, `escalation_reason`, `escalated_from`, `escalated_to`) still load, merge into cohorts, and export; the `Escalation` column and `--detailed` per-task tags appear only when such historical data is selected. Those runs are not part of the blind 1-shot results above.
 
 ### Methodology & Reading Benchmark Numbers
 

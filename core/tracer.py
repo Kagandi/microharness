@@ -619,6 +619,7 @@ class Tracer:
                 f"- **Subagents**: {sub_steps} steps "
                 f"({sub_usage.prompt_tokens:,} in / {sub_usage.completion_tokens:,} out{sub_cost_tag})"
             )
+        # Legacy: renders telemetry from historical runs recorded before task-boundary escalation was removed.
         if isinstance(self.telemetry, dict) and self.telemetry.get("escalated"):
             esc_reason = self.telemetry.get("escalation_reason") or "unknown"
             esc_from = self.telemetry.get("escalated_from") or "base"

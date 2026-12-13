@@ -88,10 +88,6 @@ def print_run_summary(result: RunResult) -> None:
         sub_comp = int(getattr(result, "subagent_completion_tokens", 0) or 0)
         sub_cost_str = f", ${sub_cost:.4f}" if sub_cost is not None else ""
         print(f"Subagents: {sub_steps} steps ({sub_prompt:,} in, {sub_comp:,} out{sub_cost_str})")
-    if getattr(result, "escalated", False):
-        print(
-            f"Escalated: {result.escalation_reason} ({result.escalated_from} -> {result.escalated_to})"
-        )
     print(f"Workspace: {result.workspace_path}")
     print(f"Trace: {Path(result.trace_path).parent / 'trace.md'}")
     if result.patch_path:
@@ -114,6 +110,7 @@ class CliContext:
     docker_network: str | None = None
     allow_network_tools: bool | None = None
     include_tool_docs: bool | None = None
+    checkpoint_workspace_snapshot: bool | None = None
     include_inspection_tools: bool | None = None
     bash_timeout: float | None = None
     trust_project_tools: bool = False
@@ -131,14 +128,12 @@ class CliContext:
     stream: bool | None = None
     finish_verification_gate: bool | None = None
     finish_gate_require_unfiltered: bool | None = None
+    finish_review_gate: bool | None = None
+    finish_review_gate_model: str | None = None
+    finish_review_gate_effort: str | None = None
+    finish_review_gate_max_cost_usd: float | None = None
     max_cost_usd: float | None = None
     max_completion_tokens: int | None = None
-    escalate_model: str | dict[str, Any] | None = None
-    escalate_reasoning_effort: str | None = None
-    escalate_on: tuple[str, ...] | None = None
-    escalate_clean_workspace: bool | None = None
-    escalate_max_handoff_diff_chars: int | None = None
-    escalate_max_handoff_output_chars: int | None = None
     model_providers: tuple[ModelProvider, ...] = ()
     auth_flows: tuple[AuthFlowProvider, ...] = ()
     plugin_provider_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -201,6 +196,7 @@ class CliContext:
             docker_network=self.docker_network,
             allow_network_tools=self.allow_network_tools,
             include_tool_docs=self.include_tool_docs,
+            checkpoint_workspace_snapshot=self.checkpoint_workspace_snapshot,
             include_inspection_tools=self.include_inspection_tools,
             bash_timeout=self.bash_timeout,
             evaluator=evaluator,
@@ -221,22 +217,12 @@ class CliContext:
             stream=self.stream,
             finish_verification_gate=self.finish_verification_gate,
             finish_gate_require_unfiltered=self.finish_gate_require_unfiltered,
+            finish_review_gate=self.finish_review_gate,
+            finish_review_gate_model=self.finish_review_gate_model,
+            finish_review_gate_effort=self.finish_review_gate_effort,
+            finish_review_gate_max_cost_usd=self.finish_review_gate_max_cost_usd,
             max_cost_usd=self.max_cost_usd,
             max_completion_tokens=self.max_completion_tokens,
-            escalate_model=(
-                self.escalate_model
-                if self.escalate_model is not None
-                else ("" if self.config.get("escalate_model") is not None else None)
-            ),
-            escalate_reasoning_effort=(
-                self.escalate_reasoning_effort
-                if self.escalate_reasoning_effort is not None
-                else ("off" if self.config.get("escalate_reasoning_effort") is not None else None)
-            ),
-            escalate_on=self.escalate_on,
-            escalate_clean_workspace=self.escalate_clean_workspace,
-            escalate_max_handoff_diff_chars=self.escalate_max_handoff_diff_chars,
-            escalate_max_handoff_output_chars=self.escalate_max_handoff_output_chars,
         )
         if self.model_spec is not None:
             harness.apply_model_context_tokens(self.model_spec)

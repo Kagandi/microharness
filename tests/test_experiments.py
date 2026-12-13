@@ -1420,8 +1420,8 @@ class TestExperimentTracking(unittest.TestCase):
         self.assertIn("[67–80%]", stacked_svg)
         self.assertIn('fill-opacity="0.16"', stacked_svg)
 
-    def test_escalation_ablation_columns_cohort_and_detailed_export(self):
-        """Invariant: escalation handoff settings persist to CSV, cohort merges recompute escalated_tasks and repeat metrics, and --detailed export renders ablation metrics."""
+    def test_legacy_escalation_columns_still_load_merge_and_export(self):
+        """Invariant: historical escalation columns survive upserts, cohort merges recompute escalated_tasks and repeat metrics, and exports still render them, while live configs no longer write escalate_* columns."""
         global_dir = self.tmp_dir / "global"
         tracker = CsvExperimentTracker(global_dir)
 
@@ -1479,11 +1479,6 @@ class TestExperimentTracking(unittest.TestCase):
                 "model": "meta/muse-ember-1.1",
                 "reasoning_effort": "high",
                 "preset": "skilled-solo",
-                "escalate_model": None,
-                "escalate_reasoning_effort": "max",
-                "escalate_clean_workspace": False,
-                "escalate_max_handoff_diff_chars": 12000,
-                "escalate_max_handoff_output_chars": 4000,
                 "timestamp_utc": "2026-12-12T08:00:00Z",
             },
         )
@@ -1526,11 +1521,6 @@ class TestExperimentTracking(unittest.TestCase):
                 "model": "meta/muse-ember-1.1",
                 "reasoning_effort": "high",
                 "preset": "skilled-solo",
-                "escalate_model": None,
-                "escalate_reasoning_effort": "max",
-                "escalate_clean_workspace": True,
-                "escalate_max_handoff_diff_chars": 0,
-                "escalate_max_handoff_output_chars": 2000,
                 "timestamp_utc": "2026-12-12T09:00:00Z",
             },
         )
@@ -1569,6 +1559,30 @@ class TestExperimentTracking(unittest.TestCase):
         )
         tracker.record_run(b1, output_dir=self.tmp_dir / "runs" / "esc-b1", run_id="esc-b1")
         tracker.record_run(b2, output_dir=self.tmp_dir / "runs" / "esc-b2", run_id="esc-b2")
+
+        # Live runs no longer write escalate_* config columns.
+        with tracker.runs_csv_path.open(encoding="utf-8", newline="") as handle:
+            header = list(csv.DictReader(handle).fieldnames or [])
+        self.assertEqual([c for c in header if c.startswith("escalate_")], [])
+        self.assertEqual([c for c in RUN_COLUMNS if c.startswith("escalate_")], [])
+
+        # Simulate a historical runs CSV that recorded escalation settings.
+        legacy_columns = {
+            "escalate_model": {"esc-b1": "", "esc-b2": ""},
+            "escalate_reasoning_effort": {"esc-b1": "max", "esc-b2": "max"},
+            "escalate_clean_workspace": {"esc-b1": "false", "esc-b2": "true"},
+            "escalate_max_handoff_diff_chars": {"esc-b1": "12000", "esc-b2": "0"},
+            "escalate_max_handoff_output_chars": {"esc-b1": "4000", "esc-b2": "2000"},
+        }
+        rows = load_experiment_runs(tracker.runs_csv_path)
+        with tracker.runs_csv_path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=[*header, *legacy_columns])
+            writer.writeheader()
+            for row in rows:
+                for col, by_run in legacy_columns.items():
+                    row[col] = by_run.get(row["run_id"], "")
+                writer.writerow(row)
+
         tracker.record_run(
             solo_zero_pass, output_dir=self.tmp_dir / "runs" / "solo-0", run_id="solo-0"
         )
@@ -1580,6 +1594,8 @@ class TestExperimentTracking(unittest.TestCase):
         self.assertEqual(stored_runs["esc-b2"]["escalate_clean_workspace"], "true")
         self.assertEqual(stored_runs["esc-b2"]["escalate_max_handoff_diff_chars"], "0")
         self.assertEqual(stored_runs["esc-b2"]["escalate_max_handoff_output_chars"], "2000")
+        self.assertEqual(stored_runs["solo-0"]["escalate_reasoning_effort"], "")
+        self.assertEqual(stored_runs["solo-0"]["escalated_tasks"], "0")
 
         runs, tasks = resolve_export_data(
             tracker.runs_csv_path,

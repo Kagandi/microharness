@@ -12,7 +12,7 @@ import shlex
 import sys
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from core.defaults import get_default
 from core.discovery import discover_resources
@@ -20,6 +20,9 @@ from core.environment import Environment, validate_read_only_git_args
 from core.hooks import POST_TOOL, PRE_TOOL, HookContext, HookRegistry
 from core.protocols import ModelCancelledError
 from core.types import ContentPart, ToolCall, ToolResult, normalize_image_part
+
+if TYPE_CHECKING:
+    from core.memory import Memory
 
 
 @runtime_checkable
@@ -823,6 +826,7 @@ class ToolRegistry:
         self.max_tool_tokens = max_tool_tokens
         self.hooks = hooks if hooks is not None else HookRegistry.with_defaults()
         self._hook_state: dict[str, Any] = {}
+        self._hook_memory: Memory | None = None
         self._tools: dict[str, Tool] = {}
         self._deferred: set[str] = set()
         self._discoverable_deferred: set[str] = set()
@@ -960,6 +964,10 @@ class ToolRegistry:
         """Shares a loop-scoped hook state dict across pre_tool/post_tool and step hooks."""
         self._hook_state = state
 
+    def bind_memory(self, memory: Memory | None) -> None:
+        """Exposes the owning loop's ``Memory`` to pre_tool/post_tool hooks (read-only by convention)."""
+        self._hook_memory = memory
+
     def dispatch(self, tool_call: ToolCall, step_index: int = 0) -> ToolResult:
         hook_state = self._hook_state
         tool = self._tools.get(tool_call.name)
@@ -1004,6 +1012,7 @@ class ToolRegistry:
                 step_index=step_index,
                 modifies_files=modifies,
                 path=target_path,
+                memory=self._hook_memory,
                 state=hook_state,
             ),
         )
@@ -1067,6 +1076,7 @@ class ToolRegistry:
                 step_index=step_index,
                 modifies_files=modifies,
                 path=target_path,
+                memory=self._hook_memory,
                 state=hook_state,
             ),
         )
