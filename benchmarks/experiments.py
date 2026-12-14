@@ -103,6 +103,9 @@ RUN_COLUMNS: tuple[str, ...] = (
     "rate_limit_wait_s",
     "total_cost_usd",
     "escalated_tasks",
+    "checkpoint_source",
+    "checkpoint_step",
+    "replay_agent",
     "report_path",
 )
 
@@ -139,6 +142,11 @@ TASK_COLUMNS: tuple[str, ...] = (
     "parent_cost_usd",
     "subagent_cost_usd",
     "total_cost_usd",
+    "checkpoint_source",
+    "checkpoint_step",
+    "replay_agent",
+    "checkpoint_source_passed",
+    "checkpoint_workspace_source",
     "trace_path",
     "patch_path",
 )
@@ -465,6 +473,9 @@ class CsvExperimentTracker:
                     or sum(1 for t in report.tasks if getattr(t, "escalated", False))
                 )
             ),
+            "checkpoint_source": _format_scalar(cfg.get("checkpoint_source")),
+            "checkpoint_step": _format_scalar(cfg.get("checkpoint_step")),
+            "replay_agent": _format_scalar(cfg.get("replay_agent")),
             "report_path": report_path,
         }
 
@@ -519,6 +530,21 @@ class CsvExperimentTracker:
                     ),
                     "total_cost_usd": (
                         f"{t.total_cost_usd:.6f}" if t.total_cost_usd is not None else ""
+                    ),
+                    "checkpoint_source": _format_scalar(
+                        getattr(t, "checkpoint_source", None) or cfg.get("checkpoint_source")
+                    ),
+                    "checkpoint_step": _format_scalar(
+                        getattr(t, "checkpoint_step", None) or cfg.get("checkpoint_step")
+                    ),
+                    "replay_agent": _format_scalar(
+                        getattr(t, "replay_agent", None) or cfg.get("replay_agent")
+                    ),
+                    "checkpoint_source_passed": _format_scalar(
+                        getattr(t, "checkpoint_source_passed", None)
+                    ),
+                    "checkpoint_workspace_source": _format_scalar(
+                        getattr(t, "checkpoint_workspace_source", None)
                     ),
                     "trace_path": t.trace_path,
                     "patch_path": t.patch_path or "",
@@ -730,6 +756,15 @@ def _report_from_dict(data: dict[str, Any]) -> BenchmarkReport:
                     "escalated_to",
                     telemetry.get("escalated_to") if telemetry else None,
                 ),
+                checkpoint_source=t.get("checkpoint_source"),
+                checkpoint_step=t.get("checkpoint_step"),
+                replay_agent=t.get("replay_agent"),
+                checkpoint_source_passed=(
+                    bool(t["checkpoint_source_passed"])
+                    if t.get("checkpoint_source_passed") is not None
+                    else None
+                ),
+                checkpoint_workspace_source=t.get("checkpoint_workspace_source"),
             )
         )
 
@@ -881,6 +916,21 @@ def _report_from_standalone_trace(trace_file: Path, tr: dict[str, Any]) -> Bench
         cfg["max_steps"] = task_obj["max_steps"]
     if task_obj.get("docker_image"):
         cfg["docker"] = True
+    cp_meta = tr.get("checkpoint") if isinstance(tr.get("checkpoint"), dict) else {}
+    assert isinstance(cp_meta, dict)
+    cp_source = cp_meta.get("source_run_dir")
+    cp_step = (
+        str(cp_meta["from_step"])
+        if cp_meta.get("from_step") is not None
+        else ("end" if cp_source else None)
+    )
+    cp_agent = cp_meta.get("agent")
+    if cp_source:
+        cfg["checkpoint_source"] = cp_source
+    if cp_step:
+        cfg["checkpoint_step"] = cp_step
+    if cp_agent:
+        cfg["replay_agent"] = cp_agent
 
     task_rep = TaskReport(
         task_id=task_id,
@@ -909,6 +959,15 @@ def _report_from_standalone_trace(trace_file: Path, tr: dict[str, Any]) -> Bench
         escalation_reason=telemetry.get("escalation_reason"),
         escalated_from=telemetry.get("escalated_from"),
         escalated_to=telemetry.get("escalated_to"),
+        checkpoint_source=str(cp_source) if cp_source else None,
+        checkpoint_step=cp_step,
+        replay_agent=str(cp_agent) if cp_agent else None,
+        checkpoint_source_passed=(
+            bool(cp_meta["source_passed"]) if cp_meta.get("source_passed") is not None else None
+        ),
+        checkpoint_workspace_source=(
+            str(cp_meta["workspace_source"]) if cp_meta.get("workspace_source") else None
+        ),
     )
     return BenchmarkReport(
         suite_name=suite_name,
@@ -977,6 +1036,9 @@ def backfill_runs(
             if not isinstance(data, dict) or "suite_name" not in data:
                 continue
             reported_dirs.add(report_file.parent.resolve())
+            for task_entry in data.get("tasks") or []:
+                if isinstance(task_entry, dict) and task_entry.get("trace_path"):
+                    reported_dirs.add(Path(str(task_entry["trace_path"])).parent.resolve())
             report = _report_from_dict(data)
             if "timestamp_utc" not in report.config:
                 report.config["timestamp_utc"] = _extract_timestamp_from_report(report_file, data)
@@ -1143,6 +1205,22 @@ def _format_task_cell_group(
     return base
 
 
+def _format_checkpoint_cell(run: Mapping[str, str]) -> str:
+    source = (run.get("checkpoint_source") or "").strip()
+    step = (run.get("checkpoint_step") or "").strip()
+    agent = (run.get("replay_agent") or "").strip()
+    if not source and not agent:
+        return "—"
+    parts: list[str] = []
+    if agent:
+        parts.append(f"`{agent}`")
+    if step:
+        parts.append(f"@{step}")
+    if source:
+        parts.append(f"from `{Path(source).name or source}`")
+    return " ".join(parts)
+
+
 def format_experiments_markdown(
     runs: Sequence[Mapping[str, str]],
     task_rows: Sequence[Mapping[str, str]] = (),
@@ -1164,6 +1242,12 @@ def format_experiments_markdown(
     )
     esc_hdr = " Escalation |" if show_escalation else ""
     esc_align = " :--- |" if show_escalation else ""
+    show_checkpoint = any(
+        bool((r.get("checkpoint_source") or "").strip() or (r.get("replay_agent") or "").strip())
+        for r in runs
+    )
+    cp_hdr = " Checkpoint |" if show_checkpoint else ""
+    cp_align = " :--- |" if show_checkpoint else ""
     show_repeat = any((r.get("pass_at_k") or r.get("pass_pow_k")) for r in runs)
     repeat_hdr = " pass@k / pass^k |" if show_repeat else ""
     repeat_align = " :--- |" if show_repeat else ""
@@ -1175,8 +1259,8 @@ def format_experiments_markdown(
     cost_hdr = (" Cost | Cost / Pass |" if detailed else " Cost |") if show_cost else ""
     cost_align = (" :--- | :--- |" if detailed else " :--- |") if show_cost else ""
     lines = [
-        f"| Run | Version | Model | Preset |{esc_hdr} Pass Rate |{repeat_hdr} Mean Score | Steps |{steps_task_hdr} Duration |{tokens_hdr} Cache Hit |{cost_hdr}",
-        f"| :--- | :--- | :--- | :--- |{esc_align} :--- |{repeat_align} :--- | :--- |{steps_task_align} :--- |{tokens_align} :--- |{cost_align}",
+        f"| Run | Version | Model | Preset |{esc_hdr}{cp_hdr} Pass Rate |{repeat_hdr} Mean Score | Steps |{steps_task_hdr} Duration |{tokens_hdr} Cache Hit |{cost_hdr}",
+        f"| :--- | :--- | :--- | :--- |{esc_align}{cp_align} :--- |{repeat_align} :--- | :--- |{steps_task_align} :--- |{tokens_align} :--- |{cost_align}",
     ]
     for r in runs:
         run_label = f"`{r.get('run_name') or r.get('run_id', '')}`"
@@ -1186,6 +1270,7 @@ def format_experiments_markdown(
             model = f"{model} (`{r['reasoning_effort']}`)"
         preset = f"`{r['preset']}`" if r.get("preset") else "—"
         esc_cell = f" {_format_escalation_cell(r)} |" if show_escalation else ""
+        cp_cell = f" {_format_checkpoint_cell(r)} |" if show_checkpoint else ""
         passed = r.get("passed_tasks", "0")
         total = r.get("total_tasks", "0")
         pass_pct = r.get("pass_rate", "0.00")
@@ -1229,7 +1314,7 @@ def format_experiments_markdown(
         else:
             cost_cell = ""
         lines.append(
-            f"| {run_label} | {ver} | {model} | {preset} |{esc_cell} {pass_cell} |{rep_cell} {score} | {steps} |{steps_task_cell} {duration} |{tokens_cell} {cache} |{cost_cell}"
+            f"| {run_label} | {ver} | {model} | {preset} |{esc_cell}{cp_cell} {pass_cell} |{rep_cell} {score} | {steps} |{steps_task_cell} {duration} |{tokens_cell} {cache} |{cost_cell}"
         )
 
     run_ids = [r.get("run_id", "") for r in runs]

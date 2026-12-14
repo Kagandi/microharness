@@ -15,32 +15,68 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
-import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from core.checkpoint_replay import (
+    WORKSPACE_SNAPSHOT_DIRNAME as WORKSPACE_SNAPSHOT_DIRNAME,
+)
+from core.checkpoint_replay import (
+    RunCheckpoint as RunCheckpoint,
+)
+from core.checkpoint_replay import (
+    apply_checkpoint_patch as apply_checkpoint_patch,
+)
+from core.checkpoint_replay import (
+    apply_checkpoint_patch_in_container,
+    overlay_workspace_snapshot,
+)
+from core.checkpoint_replay import (
+    bash_references_outside_workspace as _core_bash_references_outside_workspace,
+)
+from core.checkpoint_replay import (
+    collect_result_patch as collect_result_patch,
+)
+from core.checkpoint_replay import (
+    copy_workspace as copy_workspace,
+)
+from core.checkpoint_replay import (
+    git_head_ref as _git_head_ref,
+)
+from core.checkpoint_replay import (
+    load_run_checkpoint as _load_checkpoint,
+)
+from core.checkpoint_replay import (
+    make_leak_guard_handler as _core_leak_guard_handler,
+)
+from core.checkpoint_replay import (
+    write_workspace_snapshot as write_workspace_snapshot,
+)
 from core.environment import DockerEnvironment, Environment, GuardedEnvironment
 
-_COPY_IGNORE_NAMES = frozenset(
-    {".venv", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".logs", "site"}
+_REVIEW_VERIFIER_MARKERS: tuple[str, ...] = (
+    "test.patch",
+    "grader",
+    "deep-swe",
+    "verifier",
+    "reward.json",
+    "f2p_node",
 )
-WORKSPACE_SNAPSHOT_DIRNAME = "workspace_snapshot"
 _SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _VERDICT_RE = re.compile(r"VERDICT:\s*(CLEAN|FIXED|UNRESOLVED)")
 
 
-@dataclass(frozen=True)
-class RunCheckpoint:
-    """Original task + resulting patch persisted by a finished run."""
+def bash_references_outside_workspace(command: str, workspace: Path) -> bool:
+    """True when a reviewer bash command reaches outside ``workspace`` or names leak markers."""
+    return _core_bash_references_outside_workspace(
+        command, workspace, extra_markers=_REVIEW_VERIFIER_MARKERS
+    )
 
-    task_id: str
-    instruction: str
-    patch_diff: str | None
-    run_dir: Path
-    workspace_snapshot: Path | None = None
+
+def _leak_guard_handler(workspace: Path) -> Callable[[str, str], bool]:
+    return _core_leak_guard_handler(workspace, extra_markers=_REVIEW_VERIFIER_MARKERS)
 
 
 @dataclass(frozen=True)
@@ -65,158 +101,7 @@ def load_run_checkpoint(run_dir: Path | str) -> RunCheckpoint:
     no task instruction — a checkpoint without the original task cannot
     seed a blind review.
     """
-    root = Path(run_dir)
-    trace_path = root / "trace.json"
-    if not trace_path.is_file():
-        raise ValueError(f"No trace.json in run directory: {root}")
-    try:
-        data = json.loads(trace_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Unreadable trace.json in {root}: {exc}") from exc
-    task = data.get("task") if isinstance(data, dict) else None
-    instruction = str(task.get("instruction") or "").strip() if isinstance(task, dict) else ""
-    if not instruction:
-        raise ValueError(
-            f"Trace in {root} carries no task instruction; cannot seed a blind review."
-        )
-    patch_file = root / "patch.diff"
-    patch_diff: str | None = None
-    if patch_file.is_file():
-        patch_diff = patch_file.read_text(encoding="utf-8", errors="replace") or None
-    if patch_diff is None and isinstance(data, dict):
-        inline = data.get("patch_diff")
-        patch_diff = str(inline) if isinstance(inline, str) and inline.strip() else None
-    task_id = str(task.get("id") or root.name) if isinstance(task, dict) else root.name
-    snapshot_dir = root / WORKSPACE_SNAPSHOT_DIRNAME
-    return RunCheckpoint(
-        task_id=task_id,
-        instruction=instruction,
-        patch_diff=patch_diff,
-        run_dir=root,
-        workspace_snapshot=snapshot_dir if snapshot_dir.is_dir() else None,
-    )
-
-
-def _copy_ignore(extra_dirs: list[Path]) -> Callable[[str, list[str]], set[str]]:
-    ignored_roots = [p.resolve() for p in extra_dirs]
-
-    def _ignore(dirpath: str, names: list[str]) -> set[str]:
-        ignored = {name for name in names if name in _COPY_IGNORE_NAMES}
-        for name in names:
-            candidate = (Path(dirpath) / name).resolve()
-            if any(candidate == root for root in ignored_roots):
-                ignored.add(name)
-        return ignored
-
-    return _ignore
-
-
-def copy_workspace(src: Path, dst: Path, *, ignore_paths: Sequence[Path] = ()) -> None:
-    """Copies the base workspace (including ``.git``) for one isolated review."""
-    shutil.copytree(src, dst, ignore=_copy_ignore(list(ignore_paths)))
-
-
-def write_workspace_snapshot(
-    workspace: Path | str, run_dir: Path | str, *, ignore_paths: Sequence[Path] = ()
-) -> Path:
-    """Copies the workspace exactly as it is now into ``<run_dir>/workspace_snapshot``.
-
-    This is the durable checkpoint of a finished run's workspace state —
-    including gitignored/generated files a ``patch.diff`` reconstruction
-    would miss. The run directory itself is always excluded (it may live
-    inside the workspace).
-    """
-    src = Path(workspace).resolve()
-    root = Path(run_dir)
-    dest = root / WORKSPACE_SNAPSHOT_DIRNAME
-    if dest.exists():
-        shutil.rmtree(dest)
-    copy_workspace(src, dest, ignore_paths=[root.resolve(), *[Path(p) for p in ignore_paths]])
-    return dest
-
-
-def apply_checkpoint_patch(workspace: Path, patch_diff: str | None) -> None:
-    """Applies the checkpoint patch to a workspace copy, failing loudly on mismatch."""
-    if not patch_diff or not patch_diff.strip():
-        return
-    if (workspace / ".git").exists():
-        res = subprocess.run(
-            ["git", "apply", "--whitespace=nowarn", "-"],
-            cwd=str(workspace),
-            input=patch_diff.encode("utf-8"),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-        if res.returncode != 0:
-            err = res.stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(
-                f"Failed to apply checkpoint patch in {workspace} (git apply): {err or 'unknown error'}"
-            )
-        return
-    patch_cmd = shutil.which("patch")
-    if patch_cmd is None:
-        raise RuntimeError(
-            "Checkpoint patch cannot be applied: workspace is not a git repository "
-            "and no `patch` command is available."
-        )
-    res = subprocess.run(
-        [patch_cmd, "-p1", "--batch", "--forward"],
-        cwd=str(workspace),
-        input=patch_diff.encode("utf-8"),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-    if res.returncode != 0:
-        err = res.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"Failed to apply checkpoint patch in {workspace} (patch -p1): {err}")
-
-
-def _git_head_ref(workspace: Path) -> str | None:
-    if not (workspace / ".git").exists():
-        return None
-    res = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=str(workspace),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-    if res.returncode != 0:
-        return None
-    ref = res.stdout.decode("utf-8", errors="replace").strip()
-    return ref or None
-
-
-def collect_result_patch(workspace: Path, *, base_ref: str | None = None) -> str:
-    """Returns the full diff (tracked + newly added files) a review pass produced.
-
-    Diffed against ``base_ref`` (the checkpoint copy's HEAD before the
-    reviewer ran) so reviewers that commit their work still yield a patch;
-    falls back to ``HEAD`` when no base ref is known.
-    """
-    if not (workspace / ".git").exists():
-        return ""
-    add_res = subprocess.run(
-        ["git", "add", "-A"],
-        cwd=str(workspace),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-    if add_res.returncode != 0:
-        return ""
-    diff_res = subprocess.run(
-        ["git", "diff", base_ref or "HEAD"],
-        cwd=str(workspace),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-    if diff_res.returncode != 0:
-        return ""
-    return diff_res.stdout.decode("utf-8", errors="replace")
+    return _load_checkpoint(run_dir)
 
 
 def _slugify_model(model: str, index: int) -> str:
@@ -375,68 +260,6 @@ def run_review_fix_variants(
     return results
 
 
-# Markers that must never appear in a reviewer's bash commands: reaching
-# them means leaving the workspace for run histories, traces, or verifier
-# artifacts (the leak a checkpoint review must never make). Absolute paths
-# are likewise denied unless inside the workspace copy or a toolchain /
-# device allowlist prefix.
-_LEAK_MARKERS = (
-    "trace.json",
-    "trajectory",
-    "test.patch",
-    "grader",
-    "deep-swe",
-    "verifier",
-    "reward.json",
-    "f2p_node",
-    ".microharness/runs",
-    "microharness/runs",
-)
-_ALLOWED_ABSOLUTE_PREFIXES = (
-    "/dev/",
-    "/usr/bin/",
-    "/usr/local/bin/",
-    "/usr/local/go/",
-    "/opt/homebrew/",
-    "/bin/",
-    "/sbin/",
-    "/usr/sbin/",
-)
-_PARENT_REF_RE = re.compile(r"(?<![\w.])\.\.(?![\w.])")
-_ABS_PATH_RE = re.compile(r"(?<![\w.])\/[^\s\"'<>|;&()]+")
-
-
-def bash_references_outside_workspace(command: str, workspace: Path) -> bool:
-    """True when a bash command reaches outside ``workspace`` or names leak markers."""
-    lowered = command.lower()
-    if any(marker in lowered for marker in _LEAK_MARKERS):
-        return True
-    if _PARENT_REF_RE.search(command) or "~" in command or "$HOME" in command:
-        return True
-    root = Path(workspace).resolve()
-    for token in _ABS_PATH_RE.findall(command):
-        if set(token) <= {".", "/"}:
-            continue  # fragment of a relative path such as ./...
-        candidate = Path(token).resolve() if not token.startswith("$") else None
-        if candidate is None:
-            continue
-        if candidate == root or root in candidate.parents:
-            continue
-        if token.startswith(_ALLOWED_ABSOLUTE_PREFIXES):
-            continue
-        return True
-    return False
-
-
-def _leak_guard_handler(workspace: Path) -> Callable[[str, str], bool]:
-    def _handler(action: str, detail: str) -> bool:
-        if action != "bash":
-            return True
-        return not bash_references_outside_workspace(detail, workspace)
-
-    return _handler
-
-
 def make_env_tool_factory(
     *,
     harness_factory: Callable[[Path, Path], Any],
@@ -470,32 +293,11 @@ def make_env_tool_factory(
             )
             try:
                 if checkpoint is not None and checkpoint.workspace_snapshot is not None:
-                    shutil.rmtree(workspace_copy / ".git", ignore_errors=True)
-                    shutil.copytree(
-                        checkpoint.workspace_snapshot,
-                        workspace_copy,
-                        dirs_exist_ok=True,
-                        ignore=shutil.ignore_patterns(".git"),
-                    )
-                    if checkpoint.workspace_snapshot.joinpath(".git").exists():
-                        shutil.copytree(
-                            checkpoint.workspace_snapshot / ".git",
-                            workspace_copy / ".git",
-                            dirs_exist_ok=True,
-                        )
+                    overlay_workspace_snapshot(checkpoint.workspace_snapshot, workspace_copy)
                 elif checkpoint is not None and checkpoint.patch_diff:
-                    patch_name = ".checkpoint.patch"
-                    (workspace_copy / patch_name).write_text(
-                        checkpoint.patch_diff, encoding="utf-8"
+                    apply_checkpoint_patch_in_container(
+                        docker_env, workspace_copy, checkpoint.patch_diff
                     )
-                    code, out = docker_env.execute_bash(
-                        f"git apply --whitespace=nowarn {patch_name} && rm -f {patch_name}",
-                        timeout=120.0,
-                    )
-                    if code != 0:
-                        raise RuntimeError(
-                            f"Failed to apply checkpoint patch inside Harbor container: {out}"
-                        )
             except Exception:
                 docker_env.teardown()
                 raise

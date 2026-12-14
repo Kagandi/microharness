@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -640,3 +642,184 @@ def run_experiments_cli(argv: Sequence[str]) -> int:
 
     parser.print_help()
     return 1
+
+
+def run_from_checkpoint_cli(
+    args: argparse.Namespace,
+    context: CliContext,
+    parser: argparse.ArgumentParser,
+    *,
+    variant_context_builder: Callable[[argparse.Namespace, CliContext, str], CliContext],
+) -> None:
+    """Executes generalized checkpoint replay & branching for ``--from-run``."""
+    from benchmarks.checkpoint_replay import (
+        _in_repo_task_lookup,
+        _slugify_variant,
+        load_suite_checkpoints,
+        run_checkpoint_suite,
+    )
+    from benchmarks.experiments import CsvExperimentTracker
+    from benchmarks.harbor import DEEPSWE_MINI_TASKS
+    from core.checkpoint_replay import DEFAULT_MID_RUN_WORKSPACE, DEFAULT_REPLAY_AGENT
+
+    if getattr(args, "review_from_run", None):
+        parser.error("--from-run cannot be combined with --review-from-run.")
+
+    try:
+        suite = load_suite_checkpoints(
+            args.from_run,
+            task_filter=getattr(args, "task", None),
+            only_failed=bool(getattr(args, "only_failed", False)),
+            from_step=getattr(args, "from_step", None),
+            mid_run_workspace=(
+                getattr(args, "mid_run_workspace", None) or DEFAULT_MID_RUN_WORKSPACE
+            ),
+        )
+        jobs, _ = _resolve_benchmark_jobs_and_repeat(context)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if not suite.checkpoints:
+        print("ℹ️ No matching checkpoints found for replay.")
+        return
+
+    agent = (
+        getattr(args, "subagent", None) or DEFAULT_REPLAY_AGENT
+    ).strip() or DEFAULT_REPLAY_AGENT
+    raw_variants = [
+        str(m).strip() for m in (getattr(args, "variant_model", None) or []) if str(m).strip()
+    ]
+    variant_specs: list[str | None] = list(raw_variants) if raw_variants else [None]
+
+    if getattr(args, "replay_out", None):
+        out_root = Path(args.replay_out).resolve()
+    elif getattr(args, "runs_dir", None):
+        out_root = Path(args.runs_dir).resolve()
+    else:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        out_root = suite.source_dir / "branches" / stamp
+
+    in_repo_ids = set(_in_repo_task_lookup())
+    is_builtin_or_harbor = bool(
+        getattr(args, "harbor_task", None)
+        or getattr(args, "harbor_suite", None)
+        or all(
+            cp.task_id in in_repo_ids or cp.task_id in DEEPSWE_MINI_TASKS
+            for cp in suite.checkpoints
+        )
+    )
+    include_workspace = not is_builtin_or_harbor
+
+    allow_eval = getattr(args, "checkpoint_eval", None)
+    effective_allow_eval = True if allow_eval is None else bool(allow_eval)
+    explicit_cli_model = getattr(args, "model", None)
+    explicit_cli_provider = getattr(args, "provider", None)
+    explicit_cli_effort = getattr(args, "reasoning", None)
+    explicit_docker_net = normalize_optional_str(getattr(args, "docker_network", None))
+    preset_cap = resolve_preset_context_cap(context.preset)
+    tracker = CsvExperimentTracker(context.global_dir)
+
+    reports = []
+    for index, variant_spec in enumerate(variant_specs, start=1):
+        variant_ctx = (
+            variant_context_builder(args, context, variant_spec)
+            if variant_spec is not None
+            else context
+        )
+        model_label = str(
+            getattr(variant_ctx.model, "model", None)
+            or variant_spec
+            or variant_ctx.config.get("model")
+            or f"variant_{index}"
+        )
+        variant_out = (
+            out_root
+            if len(variant_specs) == 1
+            else (out_root / _slugify_variant(model_label, index))
+        )
+        scoped_ctx = replace(variant_ctx, runs_dir=variant_out)
+
+        def _make_harness_factory(ctx: CliContext):
+            def _factory(evaluator: Any) -> Harness:
+                return ctx.harness(
+                    evaluator,
+                    include_workspace=include_workspace,
+                    isolate_model=(jobs > 1),
+                    verbose_override=False if jobs > 1 else None,
+                )
+
+            return _factory
+
+        meta = _benchmark_metadata(scoped_ctx)
+        meta["checkpoint_source"] = str(suite.source_dir)
+        meta["checkpoint_step"] = str(args.from_step) if args.from_step is not None else "end"
+        meta["replay_agent"] = agent
+        if jobs > 1:
+            meta["jobs"] = jobs
+
+        raw_cfg_steps = scoped_ctx.config.get("max_steps")
+        effective_max_steps = getattr(args, "max_steps", None) or (
+            int(raw_cfg_steps) if raw_cfg_steps else None
+        )
+        override_subagent_model = bool(
+            variant_spec is not None or explicit_cli_model or explicit_cli_provider
+        )
+        try:
+            report = run_checkpoint_suite(
+                suite=suite,
+                harness_factory=_make_harness_factory(scoped_ctx),
+                out_dir=variant_out,
+                agent=agent,
+                followup_instruction=getattr(args, "instruction", None),
+                base_workspace=context.target_dir,
+                harbor_task=getattr(args, "harbor_task", None),
+                harbor_suite=getattr(args, "harbor_suite", None),
+                target_dir=context.target_dir,
+                eval_cmd=getattr(args, "eval_cmd", None),
+                allow_eval=effective_allow_eval,
+                max_steps=effective_max_steps,
+                timeout_seconds=getattr(args, "timeout", None),
+                docker_image=getattr(args, "docker_image", None),
+                docker_network=explicit_docker_net,
+                require_finish_tool=task_requires_finish_tool(scoped_ctx),
+                bash_timeout=scoped_ctx.bash_timeout,
+                max_cost_usd=scoped_ctx.max_cost_usd,
+                preset_cap=preset_cap,
+                config=meta,
+                tracker=tracker,
+                jobs=jobs,
+                resume=bool(getattr(args, "resume", False)),
+                verbose=True,
+                override_subagent_model=override_subagent_model,
+                subagent_effort_override=explicit_cli_effort,
+            )
+            reports.append((model_label, variant_out, report))
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            print(f"❌ {exc}", file=sys.stderr)
+            sys.exit(1)
+
+    if len(reports) > 1:
+        summary = {
+            "checkpoint_source": str(suite.source_dir),
+            "from_step": args.from_step,
+            "agent": agent,
+            "preset": context.preset.id if context.preset else None,
+            "variants": [
+                {
+                    "model": label,
+                    "out_dir": str(v_out),
+                    "total_tasks": rep.total_tasks,
+                    "passed_tasks": rep.passed_tasks,
+                    "pass_rate": rep.pass_rate,
+                    "mean_score": rep.mean_score,
+                    "total_cost_usd": rep.total_cost_usd,
+                    "duration_s": rep.total_duration_s,
+                }
+                for label, v_out, rep in reports
+            ],
+        }
+        out_root.mkdir(parents=True, exist_ok=True)
+        summary_path = out_root / "variants_summary.json"
+        summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print(f"📊 Variant sweep summary saved to: {summary_path}")

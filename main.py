@@ -17,6 +17,7 @@ import argparse
 import os
 import sys
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -68,6 +69,7 @@ from benchmarks.cli import (
 from benchmarks.cli import (
     dispatch_benchmark,
     run_experiments_cli,
+    run_from_checkpoint_cli,
 )
 from core.auth_store import get_auth_record
 from core.cli import (
@@ -446,6 +448,86 @@ def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         metavar="DIR",
         help="Output directory for --review-from-run variant workspaces/reports (default: <RUN_DIR>/reviews)",
+    )
+    parser.add_argument(
+        "--from-run",
+        default=None,
+        metavar="RUN_OR_SUITE_DIR",
+        help=(
+            "Generalized checkpoint replay: resume or branch from a single run directory "
+            "(trace.json/trajectory.jsonl) or an entire suite run directory, allowing model, "
+            "provider, reasoning, preset, subagent, or parent-loop swaps with automatic evaluation"
+        ),
+    )
+    parser.add_argument(
+        "--from-step",
+        type=int,
+        default=None,
+        metavar="N",
+        help="With --from-run: branch mid-run from 1-indexed step N of trajectory.jsonl (default: run end)",
+    )
+    parser.add_argument(
+        "--mid-run-workspace",
+        choices=["auto", "replay-edits", "end", "base"],
+        default=None,
+        help=(
+            "With --from-run --from-step N: how mid-run workspace state is reconstructed "
+            "('auto' requires exact reconstruction; 'replay-edits', 'end', or 'base' force best-effort)"
+        ),
+    )
+    parser.add_argument(
+        "--subagent",
+        default=None,
+        metavar="NAME",
+        help=(
+            "With --from-run: execution target on the checkpoint — 'parent' (default: direct "
+            "parent AgentLoop continuation from reconstructed Memory), or any built-in/preset/custom "
+            "subagent such as 'review-fix', 'worker', 'reviewer', or 'explore'"
+        ),
+    )
+    parser.add_argument(
+        "--variant-model",
+        action="append",
+        default=None,
+        metavar="MODEL",
+        help=(
+            "With --from-run: repeatable model alias or provider/model spec to sweep across "
+            "the checkpoint(s) (defaults to --model / active configured model)"
+        ),
+    )
+    parser.add_argument(
+        "--only-failed",
+        action="store_true",
+        default=False,
+        help="With --from-run on a suite run directory: only branch from failed tasks",
+    )
+    parser.add_argument(
+        "--harbor-suite",
+        default=None,
+        metavar="TASKS_DIR",
+        help=(
+            "With --from-run: Harbor/DeepSWE tasks directory for Docker environment and "
+            "HarborEvaluator grading (auto-detects datasets/deep-swe/tasks when available)"
+        ),
+    )
+    parser.add_argument(
+        "--eval-cmd",
+        default=None,
+        metavar="CMD",
+        help="With --from-run: shell test command to grade branched runs when no suite/Harbor evaluator applies",
+    )
+    parser.add_argument(
+        "--eval",
+        dest="checkpoint_eval",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="With --from-run: enable or disable automatic post-branch evaluation (--eval / --no-eval; default: auto when evaluator exists)",
+    )
+    parser.add_argument(
+        "--replay-out",
+        default=None,
+        metavar="DIR",
+        help="Output directory for --from-run branch workspaces, reports, and summaries (default: explicit --runs-dir or <RUN_DIR>/branches/<timestamp>)",
     )
 
 
@@ -1136,6 +1218,47 @@ def _run_review_variants_cli(args: Any, context: CliContext) -> None:
         sys.exit(1)
 
 
+def _context_for_variant_model(
+    args: argparse.Namespace,
+    base_context: CliContext,
+    variant_model: str,
+) -> CliContext:
+    variant_args = argparse.Namespace(**vars(args))
+    variant_args.model = variant_model
+    registry = load_provider_registry(
+        global_dir=base_context.global_dir,
+        project_dir=base_context.target_dir,
+        inline_providers=base_context.config.get("providers"),
+        plugin_providers=base_context.plugin_provider_profiles,
+    )
+    model_obj = _resolve_model(
+        variant_args,
+        base_context.config,
+        base_context.cache_ttl,
+        base_context.reasoning_effort,
+        global_dir=base_context.global_dir,
+        target_dir=base_context.target_dir,
+        registry=registry,
+        model_providers=base_context.model_providers,
+    )
+    model_spec = _startup_model_spec(variant_args, base_context.config, registry)
+    return replace(base_context, args=variant_args, model=model_obj, model_spec=model_spec)
+
+
+def _run_from_checkpoint_cli(
+    args: argparse.Namespace,
+    context: CliContext,
+    parser: argparse.ArgumentParser,
+) -> None:
+    """Generalized checkpoint replay & branching from a single run or suite directory."""
+    run_from_checkpoint_cli(
+        args,
+        context,
+        parser,
+        variant_context_builder=_context_for_variant_model,
+    )
+
+
 def _run_deepswe_mini(context: CliContext) -> None:
     """Runs the DeepSWE-mini suite, preserving ``main._resolve_deepswe_dataset`` patchability."""
     _benchmarks_run_deepswe_mini(context, dataset_resolver=_resolve_deepswe_dataset)
@@ -1212,6 +1335,10 @@ def main(argv: list[str] | None = None) -> None:
         _list_models_cli(args)
         return
     context = _resolve_cli_context(args)
+
+    if getattr(args, "from_run", None):
+        _run_from_checkpoint_cli(args, context, parser)
+        return
 
     if _dispatch_benchmark(context):
         return

@@ -1,16 +1,26 @@
 from __future__ import annotations
 
 import math
+import re
 import sys
 import time
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from core.auth import load_auth_plugins
 from core.auth_store import canonicalize_provider
+from core.checkpoint_replay import (
+    DEFAULT_CONTINUATION_PROMPT,
+    DEFAULT_REPLAY_AGENT,
+    RunCheckpoint,
+    copy_workspace,
+    make_leak_guard_handler,
+    materialize_checkpoint_workspace,
+)
 from core.checkpoints import CheckpointManager, UndoResult
 from core.commands import (
     Command,
@@ -1910,6 +1920,8 @@ class Harness:
         initial_images: Sequence[ContentPart] | None = None,
         max_context_tokens: int | None = None,
         trigger_ratio: float | None = None,
+        prepare_base_workspace: Callable[[Path], None] | None = None,
+        restore_checkpoint_state: Callable[[Environment], None] | None = None,
     ) -> tuple[Environment, ToolRegistry, Memory, Tracer, AgentLoop, Path]:
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         run_id = f"{task_id}_{timestamp}_{uuid.uuid4().hex[:6]}"
@@ -1921,6 +1933,8 @@ class Harness:
         use_sandbox = self.sandbox or force_sandbox or (self.explicit_workspace_dir is None)
         workspace = (run_dir / "workspace") if use_sandbox else self.explicit_workspace_dir
         workspace.mkdir(parents=True, exist_ok=True)
+        if prepare_base_workspace is not None:
+            prepare_base_workspace(workspace)
         config_ws = self._config_workspace(workspace)
         # Container tasks with init_workdir (e.g. Harbor/DeepSWE /app) and synthetic
         # initial_files sandboxes (e.g. Mini-SWE / demos) have their own files inside
@@ -1976,6 +1990,11 @@ class Harness:
                 started_providers.append(provider)
             self._active_tool_providers = started_providers
             self._initial_git_head = env.get_git_head()
+            if restore_checkpoint_state is not None:
+                base_env = env._inner if isinstance(env, GuardedEnvironment) else env
+                restore_checkpoint_state(base_env)
+                if self._initial_git_head is None:
+                    self._initial_git_head = base_env.get_git_head()
             agents_instructions = self._load_agents_instructions(config_ws)
             skills = (
                 preloaded_skills
@@ -2335,6 +2354,317 @@ class Harness:
                 snapshot_workspace=self.checkpoint_workspace_snapshot,
             )
         finally:
+            self._cleanup_task_run(subagent_tool=subagent_tool, env=env)
+
+    @staticmethod
+    def _parse_subagent_finish_reason(exit_code: int, output: str) -> str:
+        if exit_code == 0:
+            return "completed"
+        match = re.match(r"^\[Subagent:[^\]]+\]\s*\(([^\s)]+)\s+in\b", (output or "").strip())
+        if match:
+            reason = match.group(1).strip()
+            if reason:
+                return reason
+        return "error"
+
+    def _resolve_checkpoint_task(self, checkpoint: RunCheckpoint, task: Task | None) -> Task:
+        if task is None:
+            return Task(
+                id=checkpoint.task_id,
+                instruction=checkpoint.instruction,
+                require_finish_tool=self.require_finish_tool,
+            )
+        resolved = replace(task, initial_files=dict(task.initial_files))
+        if not (resolved.instruction or "").strip():
+            resolved.instruction = checkpoint.instruction
+        return resolved
+
+    @staticmethod
+    def _restore_parent_checkpoint_memory(
+        memory: Memory,
+        checkpoint: RunCheckpoint,
+        followup_instruction: str | None,
+    ) -> int:
+        if checkpoint.messages:
+            restored = [Message.from_dict(dict(m)) for m in checkpoint.messages]
+            memory.restore_messages(restored, refresh_system_prompt=memory.system_prompt)
+        clean_followup = (followup_instruction or "").strip()
+        if clean_followup:
+            memory.add_user(clean_followup)
+        elif memory.messages and memory.messages[-1].role == "assistant":
+            memory.add_user(DEFAULT_CONTINUATION_PROMPT)
+        if checkpoint.from_step is not None:
+            return checkpoint.from_step + 1
+        return max(1, checkpoint.total_steps + 1)
+
+    def _resolve_checkpoint_subagent_tool(
+        self,
+        *,
+        env: Environment,
+        tool_registry: ToolRegistry,
+        use_sandbox: bool,
+        clear_frontmatter_model: bool = False,
+    ) -> SubagentTool:
+        existing = tool_registry.get("subagent")
+        if isinstance(existing, SubagentTool):
+            if clear_frontmatter_model:
+                existing.subagents = {
+                    k: replace(v, model=None) for k, v in existing.subagents.items()
+                }
+            return existing
+        config_ws = self._config_workspace(env.workspace_dir)
+        agents_instructions = self._load_agents_instructions(config_ws)
+        skills_index = render_skills_index(
+            self._discover_skills(config_ws, path_base=env.workspace_dir)
+        )
+        factory = self._make_subagent_tool_factory(
+            env,
+            tool_registry,
+            sandboxed=use_sandbox,
+            agents_instructions=agents_instructions,
+            skills_index=skills_index,
+        )
+        subagents = self._discover_subagents(config_ws)
+        if clear_frontmatter_model:
+            subagents = {k: replace(v, model=None) for k, v in subagents.items()}
+        return factory(subagents)
+
+    def run_from_checkpoint(
+        self,
+        checkpoint: RunCheckpoint,
+        *,
+        task: Task | None = None,
+        agent: str = DEFAULT_REPLAY_AGENT,
+        followup_instruction: str | None = None,
+        base_workspace: Path | str | None = None,
+        ignore_paths: Sequence[Path] = (),
+        leak_guard: bool | None = None,
+        extra_leak_markers: Sequence[str] = (),
+        override_subagent_model: bool = False,
+        subagent_effort_override: str | None = None,
+    ) -> RunResult:
+        """Executes a parent continuation or subagent branch on top of ``checkpoint``."""
+        run_start = time.time()
+        start_rl_wait = self._rate_limit_wait()
+        start_cost = extract_reported_cost(self.get_cache_stats())
+
+        effective_task = self._resolve_checkpoint_task(checkpoint, task)
+        params = self._resolve_task_run_params(effective_task)
+        agent_name = (agent or DEFAULT_REPLAY_AGENT).strip() or DEFAULT_REPLAY_AGENT
+        is_parent = agent_name.lower() == "parent"
+        effective_leak_guard = (
+            bool(leak_guard)
+            if leak_guard is not None
+            else (agent_name.lower() in ("review-fix", "reviewer"))
+        )
+
+        needs_base = checkpoint.needs_base_workspace(
+            docker_mode=params["active_docker"]
+        ) and not bool(effective_task.initial_files)
+        resolved_base_ws: Path | None = None
+        if needs_base:
+            candidate = (
+                Path(base_workspace).resolve()
+                if base_workspace is not None
+                else self.explicit_workspace_dir
+            )
+            if candidate is None or not candidate.is_dir():
+                raise ValueError(
+                    f"Checkpoint '{checkpoint.task_id}' ({checkpoint.workspace_reconstruction_mode}) "
+                    "requires a valid base workspace directory (--dir)."
+                )
+            resolved_base_ws = candidate
+
+        ws_source_holder: list[str] = []
+
+        def _prepare_base(ws_copy: Path) -> None:
+            if resolved_base_ws is not None:
+                copy_workspace(
+                    resolved_base_ws,
+                    ws_copy,
+                    ignore_paths=[
+                        self.runs_dir,
+                        checkpoint.run_dir,
+                        *(Path(p) for p in ignore_paths),
+                    ],
+                )
+
+        def _restore_checkpoint(base_env: Environment) -> None:
+            ws_src = materialize_checkpoint_workspace(
+                checkpoint,
+                base_env,
+                init_workdir=effective_task.init_workdir,
+            )
+            ws_source_holder.append(ws_src)
+
+        env, tool_registry, memory, tracer, loop, run_dir = self._setup_run(
+            task_id=effective_task.id,
+            system_prompt=params["system_prompt"],
+            initial_instruction=effective_task.instruction,
+            initial_files=effective_task.initial_files,
+            force_sandbox=True,
+            docker_image=effective_task.docker_image,
+            init_workdir=effective_task.init_workdir,
+            require_finish_tool=params["require_finish"] if is_parent else False,
+            docker_network=params["effective_network"],
+            allow_network_tools=params["effective_allow_network"],
+            bash_timeout=params["effective_bash_timeout"],
+            initial_images=effective_task.images,
+            max_context_tokens=effective_task.max_context_tokens,
+            trigger_ratio=effective_task.trigger_ratio,
+            prepare_base_workspace=_prepare_base if resolved_base_ws is not None else None,
+            restore_checkpoint_state=_restore_checkpoint,
+        )
+
+        subagent_tool = tool_registry.get("subagent")
+        if not is_parent:
+            subagent_tool = self._resolve_checkpoint_subagent_tool(
+                env=env,
+                tool_registry=tool_registry,
+                use_sandbox=True,
+                clear_frontmatter_model=override_subagent_model,
+            )
+        if isinstance(subagent_tool, SubagentTool):
+            subagent_tool.run_dir_getter = lambda: run_dir
+            subagent_tool.max_context_tokens_getter = lambda: memory.max_context_tokens
+            subagent_tool.trigger_ratio = memory.trigger_ratio
+            subagent_tool.on_file_modified = memory.record_modified_file
+
+        effective_max_cost: float | None = params["effective_max_cost"]
+        cost_getter = make_run_cost_getter(
+            lambda: tracer.steps,
+            self.get_cache_stats,
+            subagent_tool,
+            0,
+            start_cost,
+        )
+        bind_subagent_budget(subagent_tool, cost_getter, effective_max_cost)
+
+        ws_source = (
+            ws_source_holder[0] if ws_source_holder else checkpoint.workspace_reconstruction_mode
+        )
+        tracer.checkpoint_metadata = {
+            "source_run_dir": str(checkpoint.run_dir),
+            "task_id": checkpoint.task_id,
+            "from_step": checkpoint.from_step,
+            "agent": agent_name,
+            "workspace_mode": checkpoint.workspace_reconstruction_mode,
+            "workspace_source": ws_source,
+            "source_passed": checkpoint.source_passed,
+            "source_score": checkpoint.source_score,
+            "source_finish_reason": checkpoint.source_finish_reason,
+            "followup_instruction": (
+                followup_instruction.strip()
+                if followup_instruction and followup_instruction.strip()
+                else None
+            ),
+        }
+
+        prev_guard: tuple[str, Any] | None = None
+        try:
+            if not is_parent:
+                assert isinstance(subagent_tool, SubagentTool)
+                spec, agent_err = subagent_tool._resolve_agent(agent_name)  # noqa: SLF001
+                if spec is None:
+                    raise ValueError(agent_err)
+
+            self._log_task_banner(
+                effective_task,
+                env,
+                active_docker=params["active_docker"],
+                active_image=params["active_image"],
+                effective_network=params["effective_network"],
+                effective_allow_network=params["effective_allow_network"],
+            )
+            if self.verbose and checkpoint.mid_run_analysis is not None:
+                for warning in checkpoint.mid_run_analysis.warnings:
+                    print(f"⚠️ {warning}")
+
+            task_deadline = (
+                (run_start + effective_task.timeout_seconds)
+                if effective_task.timeout_seconds
+                else None
+            )
+            if isinstance(self.model, DeadlineAwareModel):
+                self.model.set_deadline(task_deadline)
+
+            if effective_leak_guard and isinstance(env, GuardedEnvironment):
+                prev_guard = (env.mode, env.confirm_handler)
+                env.mode = "ask"
+                env.confirm_handler = make_leak_guard_handler(
+                    env.workspace_dir, extra_markers=extra_leak_markers
+                )
+
+            total_steps_override: int | None = None
+            if is_parent:
+                start_step = self._restore_parent_checkpoint_memory(
+                    memory, checkpoint, followup_instruction
+                )
+                _, finish_reason, _ = self._execute_steps(
+                    loop=loop,
+                    tracer=tracer,
+                    start_step=start_step,
+                    max_steps=effective_task.max_steps,
+                    deadline=task_deadline,
+                    require_finish_tool=params["require_finish"],
+                    max_cost_usd=effective_max_cost,
+                    cost_getter=cost_getter if effective_max_cost is not None else None,
+                )
+            else:
+                assert isinstance(subagent_tool, SubagentTool)
+                base_inst = effective_task.instruction.strip()
+                clean_followup = (followup_instruction or "").strip()
+                if clean_followup and base_inst:
+                    subagent_task = f"{base_inst}\n\nFollow-up instruction:\n{clean_followup}"
+                else:
+                    subagent_task = clean_followup or base_inst
+                exit_code, subagent_output = subagent_tool.execute(
+                    agent=agent_name,
+                    task=subagent_task,
+                    effort=subagent_effort_override,
+                    max_steps=effective_task.max_steps,
+                )
+                (run_dir / "output.txt").write_text(subagent_output, encoding="utf-8")
+                finish_reason = self._parse_subagent_finish_reason(exit_code, subagent_output)
+
+            if prev_guard is not None and isinstance(env, GuardedEnvironment):
+                env.mode, env.confirm_handler = prev_guard
+                prev_guard = None
+
+            metrics = self._collect_run_metrics(
+                env=env,
+                tracer=tracer,
+                subagent_tool=subagent_tool,
+                start_cost=start_cost,
+                start_rl_wait=start_rl_wait,
+                duration_s=time.time() - run_start,
+                finish_reason=finish_reason,
+            )
+            if not is_parent and metrics.subagent_steps > 0:
+                total_steps_override = metrics.subagent_steps
+
+            return finalize_run_result(
+                task=effective_task,
+                env=env,
+                tracer=tracer,
+                run_dir=run_dir,
+                duration_s=time.time() - run_start,
+                finish_reason=metrics.finish_reason,
+                eval_result=metrics.eval_result,
+                patch_diff=metrics.patch_diff,
+                attribution=metrics.attribution,
+                cache_stats=metrics.cache_stats,
+                start_cost=metrics.start_cost,
+                subagent_steps=metrics.subagent_steps,
+                rate_limit_wait_s=metrics.rate_limit_wait_s,
+                effective_max_cost=effective_max_cost,
+                verbose=self.verbose,
+                snapshot_workspace=self.checkpoint_workspace_snapshot,
+                total_steps_override=total_steps_override,
+            )
+        finally:
+            if prev_guard is not None and isinstance(env, GuardedEnvironment):
+                env.mode, env.confirm_handler = prev_guard
             self._cleanup_task_run(subagent_tool=subagent_tool, env=env)
 
     def _make_router(
