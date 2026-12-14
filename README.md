@@ -467,9 +467,14 @@ uvx --from datacurve-pier pier run -p datasets/deep-swe/tasks/aiomonitor-task-sn
   --agent-import-path benchmarks.pier_agent:MicroharnessAgent --env docker
 ```
 
-### Experiment Tracking (`microharness experiments`)
-Benchmark runs automatically upsert run summaries (`~/.microharness/experiments.csv`) and per-task outcomes (`~/.microharness/experiments_tasks.csv`), recording `harness_version`, `git_commit`, active `preset`, `subagents`, `max_cost_usd`, scores, token/cache telemetry, and provider-reported USD cost with parent/subagent attribution (`total_cost_usd`, `parent_cost_usd`, `subagent_cost_usd`, `subagent_steps`):
+### Experiment Tracking (`microharness experiments`) & Checkpoint Replay (`--from-run`)
+Benchmark runs automatically upsert run summaries (`~/.microharness/experiments.csv`) and per-task outcomes (`~/.microharness/experiments_tasks.csv`), recording `harness_version`, `git_commit`, active `preset`, `subagents`, `max_cost_usd`, checkpoint lineage (`checkpoint_source`, `checkpoint_step`, `replay_agent`, `checkpoint_source_passed`, `checkpoint_workspace_source`), scores, token/cache telemetry, and provider-reported USD cost with parent/subagent attribution (`total_cost_usd`, `parent_cost_usd`, `subagent_cost_usd`, `subagent_steps`):
 ```bash
+# Branch failed suite runs from step 18 with a swapped model/preset and auto-evaluate in Docker
+uv run microharness --from-run runs/deepswe_baseline --only-failed --from-step 18 \
+  --model openrouter/deepseek/deepseek-chat --preset skilled-solo \
+  --harbor-suite datasets/deep-swe/tasks --docker-network none --jobs 2
+
 # List recent benchmark runs
 uv run microharness experiments list --limit 20
 

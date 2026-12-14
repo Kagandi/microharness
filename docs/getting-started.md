@@ -199,3 +199,6 @@ uv run microharness --demo greeting
 | `--jobs N` | Run benchmark trials concurrently across `N` workers (`benchmark_jobs`, default `1`) |
 | `--repeat K` | Repeat each benchmark task `K` times to compute `pass@k` and `pass^k` (`benchmark_repeat`, default `1`) |
 | `--demo {calculator,greeting}` | Run a built-in educational demo |
+| `--from-run RUN_OR_SUITE_DIR` | Generalized checkpoint replay from a single run or suite directory (supports `--from-step`, `--mid-run-workspace`, `--subagent`, `--variant-model`, `--only-failed`, `--harbor-suite`, `--eval-cmd`, `--eval`/`--no-eval`, `--replay-out`) |
+| `--review-from-run RUN_DIR` | Run standalone blind `review-fix` variants from a finished run (`--reviewer-model`, `--reviewer-effort`, `--reviewer-max-cost-usd`, `--reviewer-max-steps`, `--reviewer-out`, `--harbor-task`) |
+| `--checkpoint-workspace-snapshot` | Copy the exact finished workspace into `<run_dir>/workspace_snapshot` at run end (`checkpoint_workspace_snapshot`, default `false`) |

@@ -386,6 +386,7 @@ class Tracer:
         self.finish_reason: str = "running"
         self.patch_diff: str | None = None
         self.telemetry: dict[str, Any] = {}
+        self.checkpoint_metadata: dict[str, Any] | None = None
         self._suppress_next_text: bool = False
 
     def log(self, text: str) -> None:
@@ -550,7 +551,7 @@ class Tracer:
         return [sanitize_message_for_trace(m) for m in reconstructed]
 
     def _export_json(self, path: Path) -> None:
-        data = {
+        data: dict[str, Any] = {
             "task": {
                 "id": self.task.id,
                 "instruction": self.task.instruction,
@@ -571,6 +572,8 @@ class Tracer:
             "messages": self._reconstruct_final_messages(),
             "steps": [_step_record(s) for s in self.steps],
         }
+        if self.checkpoint_metadata:
+            data["checkpoint"] = dict(self.checkpoint_metadata)
         path.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
 
     def _export_markdown(self, path: Path) -> None:

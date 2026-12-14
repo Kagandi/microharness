@@ -277,9 +277,11 @@ def finalize_run_result(
     effective_max_cost: float | None = None,
     verbose: bool = True,
     snapshot_workspace: bool = False,
+    total_steps_override: int | None = None,
 ) -> RunResult:
     """Writes patch/trace artifacts and constructs the final ``RunResult``."""
     total_steps = len(tracer.steps)
+    reported_steps = total_steps if total_steps_override is None else total_steps_override
     patch_path = write_run_patch(patch_diff, run_dir, verbose=verbose)
     if snapshot_workspace:
         # Durable checkpoint of the workspace exactly as the run left it
@@ -320,7 +322,7 @@ def finalize_run_result(
         task_id=task.id,
         passed=passed,
         score=score,
-        total_steps=total_steps,
+        total_steps=reported_steps,
         duration_s=duration_s,
         finish_reason=finish_reason,
         trace_path=str(json_trace_path),

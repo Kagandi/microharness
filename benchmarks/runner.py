@@ -108,6 +108,11 @@ class TaskReport:
     escalation_reason: str | None = None
     escalated_from: str | None = None
     escalated_to: str | None = None
+    checkpoint_source: str | None = None
+    checkpoint_step: str | None = None
+    replay_agent: str | None = None
+    checkpoint_source_passed: bool | None = None
+    checkpoint_workspace_source: str | None = None
 
 
 @dataclass
@@ -477,10 +482,14 @@ def _execute_trial(
     harness_factory: Callable[[Evaluator], Harness],
     task: Task,
     evaluator: Evaluator,
+    trial_executor: Callable[[Callable[[Evaluator], Harness], Task, Evaluator], RunResult]
+    | None = None,
 ) -> tuple[RunResult, str | None]:
     """Runs a single benchmark trial with an isolated Task copy, capturing interrupts and errors."""
     isolated_task = replace(task, initial_files=dict(task.initial_files))
     try:
+        if trial_executor is not None:
+            return trial_executor(harness_factory, isolated_task, evaluator), None
         harness = harness_factory(evaluator)
         return harness.run(isolated_task), None
     except KeyboardInterrupt:
@@ -601,6 +610,15 @@ def _task_report_from_dict(raw: Mapping[str, Any]) -> TaskReport:
         escalation_reason=raw.get("escalation_reason"),
         escalated_from=raw.get("escalated_from"),
         escalated_to=raw.get("escalated_to"),
+        checkpoint_source=raw.get("checkpoint_source"),
+        checkpoint_step=raw.get("checkpoint_step"),
+        replay_agent=raw.get("replay_agent"),
+        checkpoint_source_passed=(
+            bool(raw["checkpoint_source_passed"])
+            if raw.get("checkpoint_source_passed") is not None
+            else None
+        ),
+        checkpoint_workspace_source=raw.get("checkpoint_workspace_source"),
     )
 
 
@@ -701,8 +719,11 @@ def _record_trial_result(
     results: dict[int, TaskReport],
     state_lock: threading.Lock,
     on_progress: Callable[[list[TaskReport]], None] | None,
+    task_report_enricher: Callable[[TrialSpec, TaskReport], TaskReport] | None = None,
 ) -> tuple[TaskReport, str | None]:
     report_item = _task_report_from_run_result(spec.task.id, run_result, attempt=spec.attempt)
+    if task_report_enricher is not None:
+        report_item = task_report_enricher(spec, report_item)
     with state_lock:
         results[spec.slot] = report_item
         if on_progress is not None:
@@ -760,13 +781,18 @@ def _run_sequential_trials(
     results: dict[int, TaskReport],
     state_lock: threading.Lock,
     on_progress: Callable[[list[TaskReport]], None] | None,
+    trial_executor: Callable[[Callable[[Evaluator], Harness], Task, Evaluator], RunResult]
+    | None = None,
+    task_report_enricher: Callable[[TrialSpec, TaskReport], TaskReport] | None = None,
 ) -> tuple[str, str | None] | None:
     for spec in pending:
         if verbose:
             att_str = _format_attempt_suffix(spec.attempt, repeat)
             print(f"\n[{spec.slot + 1}/{total_trials}] Running Task: {spec.task.id}{att_str}")
 
-        run_result, halt_reason = _execute_trial(harness_factory, spec.task, spec.evaluator)
+        run_result, halt_reason = _execute_trial(
+            harness_factory, spec.task, spec.evaluator, trial_executor=trial_executor
+        )
         _, effective_halt = _record_trial_result(
             spec,
             run_result,
@@ -774,6 +800,7 @@ def _run_sequential_trials(
             results=results,
             state_lock=state_lock,
             on_progress=on_progress,
+            task_report_enricher=task_report_enricher,
         )
         if effective_halt is not None:
             return (spec.task.id, effective_halt)
@@ -791,6 +818,9 @@ def _run_parallel_trials(
     results: dict[int, TaskReport],
     state_lock: threading.Lock,
     on_progress: Callable[[list[TaskReport]], None] | None,
+    trial_executor: Callable[[Callable[[Evaluator], Harness], Task, Evaluator], RunResult]
+    | None = None,
+    task_report_enricher: Callable[[TrialSpec, TaskReport], TaskReport] | None = None,
 ) -> tuple[str, str | None] | None:
     io_lock = threading.Lock()
     stop_event = threading.Event()
@@ -804,7 +834,9 @@ def _run_parallel_trials(
             att_str = _format_attempt_suffix(spec.attempt, repeat)
             with io_lock:
                 print(f"[{spec.slot + 1}/{total_trials}] ▶️ Started: {spec.task.id}{att_str}")
-        return _execute_trial(harness_factory, spec.task, spec.evaluator)
+        return _execute_trial(
+            harness_factory, spec.task, spec.evaluator, trial_executor=trial_executor
+        )
 
     with ThreadPoolExecutor(max_workers=worker_count) as pool:
         future_to_spec: dict[Future[tuple[RunResult, str | None]], TrialSpec] = {}
@@ -840,6 +872,7 @@ def _run_parallel_trials(
                         results=results,
                         state_lock=state_lock,
                         on_progress=on_progress,
+                        task_report_enricher=task_report_enricher,
                     )
                     if verbose:
                         _print_parallel_trial_result(
@@ -874,6 +907,9 @@ def _execute_pending_trials(
     verbose: bool = True,
     initial_results: Mapping[int, TaskReport] | None = None,
     on_progress: Callable[[list[TaskReport]], None] | None = None,
+    trial_executor: Callable[[Callable[[Evaluator], Harness], Task, Evaluator], RunResult]
+    | None = None,
+    task_report_enricher: Callable[[TrialSpec, TaskReport], TaskReport] | None = None,
 ) -> dict[int, TaskReport]:
     """Executes pending trials sequentially or via a thread pool, returning slot-indexed results."""
     jobs = _validate_positive_int(jobs, "jobs")
@@ -894,6 +930,8 @@ def _execute_pending_trials(
             results=results,
             state_lock=state_lock,
             on_progress=on_progress,
+            trial_executor=trial_executor,
+            task_report_enricher=task_report_enricher,
         )
     else:
         halt_info = _run_parallel_trials(
@@ -906,6 +944,8 @@ def _execute_pending_trials(
             results=results,
             state_lock=state_lock,
             on_progress=on_progress,
+            trial_executor=trial_executor,
+            task_report_enricher=task_report_enricher,
         )
 
     if halt_info is not None and verbose:
@@ -971,6 +1011,9 @@ def run_benchmark_suite(
     tracker: ExperimentTracker | None = None,
     jobs: int = DEFAULT_BENCHMARK_JOBS,
     repeat: int = DEFAULT_BENCHMARK_REPEAT,
+    trial_executor: Callable[[Callable[[Evaluator], Harness], Task, Evaluator], RunResult]
+    | None = None,
+    task_report_enricher: Callable[[TrialSpec, TaskReport], TaskReport] | None = None,
 ) -> BenchmarkReport:
     """Executes `(Task, Evaluator)` pairs across optional concurrency (`jobs`) and repeats (`repeat`)."""
     jobs = _validate_positive_int(jobs, "jobs")
@@ -1030,6 +1073,8 @@ def run_benchmark_suite(
         on_progress=_persist_snapshot
         if (out_dir_path is not None or tracker is not None)
         else None,
+        trial_executor=trial_executor,
+        task_report_enricher=task_report_enricher,
     )
 
     task_reports = [results_by_slot[idx] for idx in sorted(results_by_slot)]
