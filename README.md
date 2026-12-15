@@ -257,7 +257,7 @@ tools = [ToolOne(), ToolTwo()]
 
 ```jsonc
 {
-  "mcp_mode": "progressive", // "progressive" (default), "direct", or "code_mode"
+  "mcp_mode": "progressive", // "progressive" (default), "direct", "code_mode", or "auto"
   "mcp_servers": {
     "github": {
       "command": "npx",
@@ -273,7 +273,7 @@ tools = [ToolOne(), ToolTwo()]
 }
 ```
 
-  * **Progressive & Code Mode by Design**: `"progressive"` injects only a 1-line-per-server index and exposes `mcp_search` + `mcp_call`. `--mcp-mode code_mode` (or standalone `--code-mode`) exposes Python `code_mode` backed by an authenticated `stdio` JSON-RPC bridge in `--docker`/`--sandbox` (or local `127.0.0.1` bridge on host) and defers `mcp_call` so the model can batch/filter `tools.call(...)` and `mcp.search(...)`/`mcp.call(...)` calls in one script without JS/Wasm dependencies. Pass `--mcp-mode direct` (or `"mode": "direct"` per server) to register `mcp__<server>__<tool>` directly.
+  * **Progressive, Code Mode & Auto by Design**: `"progressive"` injects only a 1-line-per-server index and exposes `mcp_search` + `mcp_call`. `--mcp-mode code_mode` (or standalone `--code-mode`) exposes Python `code_mode` backed by an authenticated `stdio` JSON-RPC bridge in `--docker`/`--sandbox` (or local `127.0.0.1` bridge on host) and defers `mcp_call` so the model can batch/filter `tools.call(...)` and `mcp.search(...)`/`mcp.call(...)` calls in one script without JS/Wasm dependencies. `--mcp-mode auto` routes each connected server automatically (`<= mcp_auto_direct_max_tools`, default `6` tools -> `direct`; larger catalogs -> `code_mode` when writable and preset-allowed, falling back to `progressive` in `read-only` mode). Pass `--mcp-mode direct` (or `"mode": "direct"` per server) to register `mcp__<server>__<tool>` directly.
   * **Optional & Swappable**: Never imported unless `mcp_servers` is configured. Disable with `--no-mcp` / `enable_mcp=False`, or pass custom `ToolProvider` instances via `Harness(tool_providers=[...])`.
   * **Trust, Sandbox & Permissions**: Non-global MCP servers (e.g. `.microharness/config.json` or path presets) require `--trust-project-tools` (or `"trust_project_tools": true` in `~/.microharness/config.json`); workspace-local/sandbox-configured `stdio` servers run isolated under `--sandbox` (`sandbox-exec`/`bwrap`) and `--docker`; remote HTTP/SSE servers respect `--no-network-tools` and `allowed_hosts`; and mutating tools (`readOnlyHint != true`) obey `ask` / `read-only` permission modes.
 * **Background Shell Processes ([`plugins/background_shell/`](plugins/background_shell/)):** Exposes `bg_start`, `bg_status`, `bg_write`, and `bg_kill` (plus `bg.*` helpers in `code_mode`) to run long-lived servers/daemons with bounded log spillover, `read-only` / `ask` / `--docker` / `--sandbox` isolation, and guaranteed `SIGTERM -> SIGKILL` process-group teardown on exit (`--no-background-shell` disables per run).

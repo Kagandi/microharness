@@ -50,7 +50,11 @@ from core.types import (
     build_image_part_from_base64,
     describe_image_part,
 )
-from plugins.mcp.config import get_mcp_default, normalize_mcp_mode
+from plugins.mcp.config import (
+    get_mcp_default,
+    normalize_mcp_auto_direct_max_tools,
+    normalize_mcp_mode,
+)
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_MCP_STARTUP_TIMEOUT: float = float(get_mcp_default("mcp_startup_timeout"))
@@ -58,6 +62,9 @@ DEFAULT_MCP_CALL_TIMEOUT: float = float(get_mcp_default("mcp_call_timeout"))
 DEFAULT_MCP_TEARDOWN_TIMEOUT: float = float(get_mcp_default("mcp_teardown_timeout"))
 DEFAULT_MCP_CANCEL_POLL_INTERVAL: float = float(get_mcp_default("mcp_cancel_poll_interval"))
 DEFAULT_MCP_MAX_SEARCH_RESULTS: int = int(get_mcp_default("mcp_max_search_results"))
+DEFAULT_MCP_AUTO_DIRECT_MAX_TOOLS: int = normalize_mcp_auto_direct_max_tools(
+    get_mcp_default("mcp_auto_direct_max_tools")
+)
 DEFAULT_MCP_SANDBOX_MODE: str = str(get_mcp_default("mcp_sandbox_mode"))
 DEFAULT_MCP_SANDBOX_FILESYSTEM: str = str(get_mcp_default("mcp_sandbox_filesystem"))
 DEFAULT_MCP_SANDBOX_NETWORK: str = str(get_mcp_default("mcp_sandbox_network"))
@@ -1407,6 +1414,8 @@ class McpToolProvider:
         sandboxed: bool = False,
         docker: bool = False,
         max_search_results: int = DEFAULT_MCP_MAX_SEARCH_RESULTS,
+        auto_direct_max_tools: int = DEFAULT_MCP_AUTO_DIRECT_MAX_TOOLS,
+        code_mode_capable: bool = True,
     ):
         self.mode = normalize_mcp_mode(mode)
         self.trust_project_tools = bool(trust_project_tools)
@@ -1414,10 +1423,33 @@ class McpToolProvider:
         self.sandboxed = bool(sandboxed)
         self.docker = bool(docker)
         self.max_search_results = max_search_results
+        self.auto_direct_max_tools = normalize_mcp_auto_direct_max_tools(auto_direct_max_tools)
+        self.code_mode_capable = bool(code_mode_capable)
         self._raw_servers = {str(k): dict(v) for k, v in servers.items()}
         self.connections: dict[str, _McpServerConnection] = {}
         self._env: Environment | None = None
         self._cancel_probe: Callable[[], bool] | None = None
+
+    def _code_mode_usable(self) -> bool:
+        """Returns whether ``code_mode`` can run safely in the active environment and preset."""
+        return self.code_mode_capable and not is_read_only_environment(self._env)
+
+    def _effective_server_mode(self, conn: _McpServerConnection) -> str:
+        """Resolves a connected server's exposure mode (``'direct'``, ``'progressive'``, or ``'code_mode'``)."""
+        raw_mode = conn.config.mode or self.mode
+        if raw_mode == "auto":
+            if len(conn.tools) <= self.auto_direct_max_tools:
+                return "direct"
+            return "code_mode" if self._code_mode_usable() else "progressive"
+        if raw_mode == "code_mode":
+            return "code_mode" if self._code_mode_usable() else "progressive"
+        return raw_mode
+
+    def wants_code_mode(self) -> bool:
+        """Returns ``True`` when at least one connected server resolves to ``'code_mode'``."""
+        return any(
+            self._effective_server_mode(conn) == "code_mode" for conn in self.connections.values()
+        )
 
     def set_cancel_probe(self, probe: Callable[[], bool] | None) -> None:
         """Installs or clears a cooperative cancellation probe across active MCP servers."""
@@ -1570,7 +1602,7 @@ class McpToolProvider:
         has_progressive = False
         has_code_mode = False
         for conn in self.connections.values():
-            server_mode = conn.config.mode or self.mode
+            server_mode = self._effective_server_mode(conn)
             if server_mode == "direct":
                 for descriptor in conn.tools.values():
                     base_name = (
@@ -1608,19 +1640,31 @@ class McpToolProvider:
         return tools
 
     def prompt_summary(self) -> str:
+        resolved_modes = {
+            name: self._effective_server_mode(conn) for name, conn in self.connections.items()
+        }
         search_conns = [
             conn
-            for conn in self.connections.values()
-            if (conn.config.mode or self.mode) in ("progressive", "code_mode")
+            for name, conn in self.connections.items()
+            if resolved_modes[name] in ("progressive", "code_mode")
         ]
         if not search_conns:
             return ""
-        all_code_mode = all((conn.config.mode or self.mode) == "code_mode" for conn in search_conns)
-        guidance = (
-            "use `mcp_search` to inspect tool schemas, then `code_mode` (`mcp.call(...)`) to execute"
-            if all_code_mode
-            else "use `mcp_search` to inspect tool schemas, then `mcp_call` to invoke"
+        all_code_mode = all(
+            resolved_modes[conn.config.name] == "code_mode" for conn in search_conns
         )
+        any_code_mode = any(
+            resolved_modes[conn.config.name] == "code_mode" for conn in search_conns
+        )
+        if all_code_mode:
+            guidance = "use `mcp_search` to inspect tool schemas, then `code_mode` (`mcp.call(...)`) to execute"
+        elif any_code_mode:
+            guidance = (
+                "use `mcp_search` to inspect tool schemas, then `mcp_call` or `code_mode` "
+                "(`mcp.call(...)`) to invoke"
+            )
+        else:
+            guidance = "use `mcp_search` to inspect tool schemas, then `mcp_call` to invoke"
         lines = [f"Available MCP servers ({guidance}):"]
         for conn in search_conns:
             desc = (
@@ -1771,6 +1815,8 @@ def create_mcp_provider(
     allow_network_tools: bool = True,
     sandboxed: bool = False,
     docker: bool = False,
+    auto_direct_max_tools: int = DEFAULT_MCP_AUTO_DIRECT_MAX_TOOLS,
+    code_mode_capable: bool = True,
 ) -> McpToolProvider:
     """Factory creating a configured :class:`McpToolProvider`."""
     return McpToolProvider(
@@ -1780,4 +1826,6 @@ def create_mcp_provider(
         allow_network_tools=allow_network_tools,
         sandboxed=sandboxed,
         docker=docker,
+        auto_direct_max_tools=auto_direct_max_tools,
+        code_mode_capable=code_mode_capable,
     )

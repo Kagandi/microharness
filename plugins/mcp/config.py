@@ -11,7 +11,7 @@ from typing import Any
 from core.config import ConfigLayers, _coerce_bool
 
 MCP_DEFAULTS_PATH = Path(__file__).parent / "defaults.json"
-MCP_MODES: frozenset[str] = frozenset({"progressive", "direct", "code_mode"})
+MCP_MODES: frozenset[str] = frozenset({"progressive", "direct", "code_mode", "auto"})
 
 
 @functools.lru_cache(maxsize=1)
@@ -29,15 +29,38 @@ def get_mcp_default(key: str) -> Any:
 
 
 def normalize_mcp_mode(mode: str | None) -> str:
-    """Normalizes an MCP exposure mode to ``'progressive'``, ``'direct'``, or ``'code_mode'``."""
+    """Normalizes an MCP exposure mode to ``'progressive'``, ``'direct'``, ``'code_mode'``, or ``'auto'``."""
     if mode is None:
         return str(get_mcp_default("mcp_mode"))
     val = str(mode).strip().lower()
     if val in MCP_MODES:
         return val
     raise ValueError(
-        f"Unsupported MCP mode: '{mode}'. Valid options: 'progressive', 'direct', or 'code_mode'."
+        f"Unsupported MCP mode: '{mode}'. Valid options: 'progressive', 'direct', 'code_mode', or 'auto'."
     )
+
+
+def normalize_mcp_auto_direct_max_tools(value: Any) -> int:
+    """Validates and returns the max tool count for auto-selecting ``'direct'`` MCP mode."""
+    if value is None:
+        return int(get_mcp_default("mcp_auto_direct_max_tools"))
+    if isinstance(value, bool):
+        raise ValueError(
+            "Unsupported mcp_auto_direct_max_tools: expected a non-negative integer, got bool."
+        )
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str) and value.strip().lstrip("+-").isdigit():
+        parsed = int(value.strip())
+    else:
+        raise ValueError(
+            f"Unsupported mcp_auto_direct_max_tools: {value!r}. Expected a non-negative integer."
+        )
+    if parsed < 0:
+        raise ValueError(
+            f"Unsupported mcp_auto_direct_max_tools: {parsed}. Must be non-negative (>= 0)."
+        )
+    return parsed
 
 
 def _extract_mcp_servers_layer(config: Mapping[str, Any], scope: str) -> Any:
