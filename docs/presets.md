@@ -65,7 +65,7 @@ harness = Harness(
 | `reasoning_effort` (`effort`, `thinking`, `reasoning`) | string | `low`, `medium`, `high`, `xhigh`, `max`, numeric token budget, or `off` |
 | `cache_ttl` | string | `5m`, `1h`, or `off` |
 | `permission_mode` | string | `auto`, `ask`, or `read-only` |
-| `enable_mcp`, `mcp_mode` | bool / string | Enable MCP (`true`) or set exposure mode (`progressive`, `direct`, `code_mode`) |
+| `enable_mcp`, `mcp_mode`, `mcp_auto_direct_max_tools` | bool / string / int | Enable MCP (`true`), set exposure mode (`progressive`, `direct`, `code_mode`, `auto`), or tune auto direct tool threshold |
 | `tools` | list / CSV | Tool allow-list (`read`/`write`/`edit` aliases supported; `[]` disables all tools; `*`/`all` or omitted allows all) |
 | `disable_default_tools` | bool | Skip registering built-in coding tools (`bash`, `read_file`, etc.) |
 | `auto_discover_tools`, `allow_network_tools` | bool | Control plugin auto-discovery and network tool filtering |

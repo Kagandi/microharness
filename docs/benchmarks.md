@@ -65,6 +65,7 @@ To measure when Code Mode saves tokens and turns versus Direct and Progressive t
 
 ```bash
 # Compare MCP exposure modes against the local stdio benchmark server (zero-Docker)
+uv run microharness --benchmark mcp-mode --mcp-mode auto --runs-dir ~/.microharness/runs/mcp-auto
 uv run microharness --benchmark mcp-mode --mcp-mode direct --runs-dir ~/.microharness/runs/mcp-direct
 uv run microharness --benchmark mcp-mode --mcp-mode progressive --runs-dir ~/.microharness/runs/mcp-progressive
 uv run microharness --benchmark mcp-mode --mcp-mode code_mode --runs-dir ~/.microharness/runs/mcp-code-mode
@@ -84,6 +85,7 @@ uv run microharness --benchmark mcp-mode --mcp-mode progressive --code-mode --ru
 
 | Arm (`low` reasoning) | Pass Rate | pass@3 / pass^3 | Steps | Duration | Prompt / Output | Cache Hit | Actual Cost |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Auto (`auto`)** | **12/12 (100.00%)** | `100.00%` / `100.00%` | **`62` (`5.2`/trial)** | **`105.0s`** | `371.1k` / `11.0k` (**`72.1k` uncached**) | **`80.6%`** | `$0.0000` |
 | **Code Mode (`code_mode`)** | **12/12 (100.00%)** | `100.00%` / `100.00%` | `64` (`5.3`/trial) | `121.9s` | **`362.4k` / `10.8k`** (`80.2k` uncached) | `77.9%` | `$0.0000` |
 | **Hybrid (`progressive` + `--code-mode`)** | **12/12 (100.00%)** | `100.00%` / `100.00%` | `65` (`5.4`/trial) | **`107.5s`** | `372.7k` / `11.6k` (**`79.1k` uncached**) | **`78.8%`** | `$0.0000` |
 | **Progressive (`progressive`)** | **12/12 (100.00%)** | `100.00%` / `100.00%` | `77` (`6.4`/trial) | `188.7s` | `1.06M` / `28.2k` (`420.4k` uncached) | `60.4%` | `$0.0000` |
@@ -98,14 +100,19 @@ uv run microharness --benchmark mcp-mode --mcp-mode progressive --code-mode --ru
 
 Simulated from the observed `high` (`low`) `(uncached_input, cached_input, output)` totals above using Vercel AI Gateway / provider per-1M rates:
 
-| Model Tier (`in / cache / out` per 1M) | `hybrid` (`high` / `low`) | `code_mode` (`high` / `low`) | `direct` (`high` / `low`) | `progressive` (`high` / `low`) |
-| :--- | :---: | :---: | :---: | :---: |
-| **`tencent/hy4-flash`** (`$0.070 / $0.003 / $0.281`) | **$0.0108 / $0.0097** | $0.0115 / $0.0094 | $0.0374 / $0.0388 | $0.0437 / $0.0393 |
-| **`meta/muse-spark-1.3-contributor`** (`$0.10 / $0.002 / $0.20`) | **$0.0122 / $0.0108** | $0.0126 / $0.0107 | $0.0457 / $0.0489 | $0.0529 / $0.0489 |
-| **`deepseek-v4.1-flash-1214`** (off-peak `$0.15 / $0.003 / $0.60`) | **$0.0221 / $0.0197** | $0.0233 / $0.0194 | $0.0773 / $0.0804 | $0.0897 / $0.0819 |
-| **`google/gemini-3.5-flash`** (`$1.50 / $0.15 / $9.00`) | **$0.2957 / $0.2666** | $0.3207 / $0.2600 | $0.9556 / $0.9703 | $1.1396 / $0.9799 |
-| **`openai/gpt-5.4`** (`$2.50 / $0.25 / $15.00`) | **$0.4928 / $0.4444** | $0.5344 / $0.4333 | $1.5926 / $1.6172 | $1.8993 / $1.6332 |
-| **`anthropic/claude-sonnet-4.6`** (`$3.00 / $0.30 / $15.00`) | **$0.5531 / $0.4988** | $0.5979 / $0.4875 | $1.8237 / $1.8706 | $2.1749 / $1.8756 |
+| Model Tier (`in / cache / out` per 1M) | `auto` (`low`) | `hybrid` (`high` / `low`) | `code_mode` (`high` / `low`) | `direct` (`high` / `low`) | `progressive` (`high` / `low`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`tencent/hy4-flash`** (`$0.070 / $0.003 / $0.281`) | **`$0.0090`** | `$0.0108 / $0.0097` | `$0.0115 / $0.0094` | `$0.0374 / $0.0388` | `$0.0437 / $0.0393` |
+| **`meta/muse-spark-1.3-contributor`** (`$0.10 / $0.002 / $0.20`) | **`$0.0100`** | `$0.0122 / $0.0108` | `$0.0126 / $0.0107` | `$0.0457 / $0.0489` | `$0.0529 / $0.0489` |
+| **`deepseek-v4.1-flash-1214`** (off-peak `$0.15 / $0.003 / $0.60`) | **`$0.0183`** | `$0.0221 / $0.0197` | `$0.0233 / $0.0194` | `$0.0773 / $0.0804` | `$0.0897 / $0.0819` |
+| **`google/gemini-3.5-flash`** (`$1.50 / $0.15 / $9.00`) | **`$0.2518`** | `$0.2957 / $0.2666` | `$0.3207 / $0.2600` | `$0.9556 / $0.9703` | `$1.1396 / $0.9799` |
+| **`openai/gpt-5.4`** (`$2.50 / $0.25 / $15.00`) | **`$0.4197`** | `$0.4928 / $0.4444` | `$0.5344 / $0.4333` | `$1.5926 / $1.6172` | `$1.8993 / $1.6332` |
+| **`anthropic/claude-sonnet-4.6`** (`$3.00 / $0.30 / $15.00`) | **`$0.4707`** | `$0.5531 / $0.4988` | `$0.5979 / $0.4875` | `$1.8237 / $1.8706` | `$2.1749 / $1.8756` |
+
+- **Adaptive routing (`--mcp-mode auto`):** With `mcp_auto_direct_max_tools = 6`, `auto` routes `mcp_small_catalog_1shot` (`4` tools) to `direct` (`4.0` steps, `15.70k` mean input) and Suites B/C/D (`40` tools) to `code_mode`, achieving the lowest uncached input (`72.1k`), highest cache hit (`80.6%`), fewest steps (`62`), fastest duration (`105.0s`), and lowest counterfactual API cost across all `low`-reasoning arms (`$0.0090` on `hy4-flash` / `$0.4707` on Sonnet 4.6).
+- **Real-world MCP & zero-MCP Docker validation (`meta/muse-ember-1.1`, `high`):**
+  - On real `stdio` servers (`chrome-devtools-mcp` `37` tools, `uvx mcp-server-git` `14` tools), `--mcp-mode auto` selected `code_mode` (`mcp_call` deferred) on both and passed `2/2` (`1.00`): `chrome-devtools-mcp` finished in `6` steps / `13.6s` / `51,376` in (`12,280` uncached, `-72.6%` vs `direct` `187,657`), and `mcp-server-git` finished in `9` steps / `36.0s` / `127,366` in (`37,362` uncached, `-66.4%` vs `progressive` `378,600` and `-67.2%` vs `direct` `387,754`).
+  - On Docker `DeepSWE-mini` (`ofetch,textual` under `--docker --docker-network none`), where host MCP servers are skipped (`0` connected servers), `--mcp-mode auto` suppressed `code_mode` and kept only the standard coding tools (`8.94M` prompt tokens vs `9.21M` with standalone `--code-mode`, `94.4%` cache hit, `$0.0000`, `ofetch` passed `1.00`, `textual` partial `0.9875`).
 
 ---
 

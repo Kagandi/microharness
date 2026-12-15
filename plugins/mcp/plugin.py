@@ -8,7 +8,12 @@ from typing import Any
 from core.config import _coerce_bool
 from core.plugins import PluginContext, PluginContribution
 from plugins.mcp import MCP_CODE_MODE_HELPER, create_mcp_provider
-from plugins.mcp.config import get_mcp_default, normalize_mcp_mode, resolve_mcp_server_configs
+from plugins.mcp.config import (
+    get_mcp_default,
+    normalize_mcp_auto_direct_max_tools,
+    normalize_mcp_mode,
+    resolve_mcp_server_configs,
+)
 
 
 def _resolve_mcp_setting(
@@ -33,6 +38,9 @@ def create_mcp_plugin(ctx: PluginContext) -> PluginContribution:
     defaults = ctx.plugin.defaults or {}
     default_enable = bool(defaults.get("enable_mcp", get_mcp_default("enable_mcp")))
     default_mode = str(defaults.get("mcp_mode", get_mcp_default("mcp_mode")))
+    default_auto_direct_max = normalize_mcp_auto_direct_max_tools(
+        defaults.get("mcp_auto_direct_max_tools", get_mcp_default("mcp_auto_direct_max_tools"))
+    )
 
     raw_enable = _resolve_mcp_setting("enable_mcp", ctx, default_enable)
     enable_mcp = _coerce_bool(raw_enable)
@@ -41,6 +49,11 @@ def create_mcp_plugin(ctx: PluginContext) -> PluginContribution:
     if isinstance(raw_mode, str) and not raw_mode.strip():
         raw_mode = default_mode
     mcp_mode = normalize_mcp_mode(str(raw_mode) if raw_mode is not None else None)
+
+    raw_auto_direct_max = _resolve_mcp_setting(
+        "mcp_auto_direct_max_tools", ctx, default_auto_direct_max
+    )
+    auto_direct_max_tools = normalize_mcp_auto_direct_max_tools(raw_auto_direct_max)
 
     explicit_servers = ctx.explicit_config.get("mcp_servers")
     servers = resolve_mcp_server_configs(
@@ -73,6 +86,8 @@ def create_mcp_plugin(ctx: PluginContext) -> PluginContribution:
                 allow_network_tools=ctx.allow_network_tools,
                 sandboxed=ctx.sandboxed,
                 docker=ctx.docker,
+                auto_direct_max_tools=auto_direct_max_tools,
+                code_mode_capable=can_enable_code_mode,
             )
         )
 

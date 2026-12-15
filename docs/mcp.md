@@ -89,7 +89,7 @@ Both `"env"` (for `stdio`) and `"headers"` (for HTTP/SSE) support reading secret
 | `transport` | string | auto | `"http"` (`"streamable-http"`) or `"sse"` (`"type"` alias accepted; auto-detects `"sse"` when URL path ends with `/sse`) |
 | `headers` | object | `{}` | HTTP request headers (`env:VAR` and `Bearer env:VAR` supported) |
 | `description` | string | `""` | Short summary shown in the system prompt index (falls back to server `instructions`) |
-| `mode` | string | inherits `mcp_mode` | Per-server override: `"progressive"`, `"direct"`, or `"code_mode"` (`"direct": true` also accepted) |
+| `mode` | string | inherits `mcp_mode` | Per-server override: `"progressive"`, `"direct"`, `"code_mode"`, or `"auto"` (`"direct": true` also accepted) |
 | `enabled` | bool | `true` | Set `false` in a higher layer (e.g. `.microharness/config.json`) to suppress an inherited server |
 | `required` | bool | `false` | If `true`, startup fails fast if the server errors; default `false` warns to `stderr` and continues |
 | `allow_in_sandbox` | bool | `false` | Legacy bypass: allow unsandboxed host `stdio` in `--sandbox` / `--docker`, or host HTTP in `--docker` without `sandbox.allowed_hosts` |
@@ -139,13 +139,15 @@ Each server entry in `mcp_servers` accepts an optional `sandbox` policy (boolean
 | `"progressive"` *(default)* | `mcp_search`, `mcp_call` | • 1-line-per-server prompt index (`~20` tokens/server)<br>• Works in `--docker`, `--permission-mode read-only`, and `worker` subagents<br>• Per-tool `readOnlyHint` enforcement in `ask` / `read-only` mode<br>• Reliable typed JSON args even on smaller models | • +1 discovery step (`mcp_search`) before calling an unfamiliar tool<br>• Multi-step loops require 1 LLM turn per tool call; large outputs enter `Memory` (up to `max_tool_tokens`) |
 | `"direct"` | `mcp__<server>__<tool>` | • Zero `mcp_search` discovery overhead<br>• Native `modifies_files` / `parallel_safe` flags per tool in `ToolRegistry` | • Injects every tool's full JSON schema into every prompt turn (can add 5k–15k+ tokens for 30+ tool servers like `chrome-devtools-mcp`) |
 | `"code_mode"` | `mcp_search`, `code_mode` (`mcp_call` deferred) | • Batch loops, pagination, and joins inside a single Python turn<br>• Filter/distill huge outputs (e.g. DOM/API responses) in Python before printing to `Memory`<br>• Runs inside `--docker` (including `--docker-network none`) and OS `--sandbox` over the `stdio` JSON-RPC bridge<br>• Also works standalone without `mcp_servers` for batching local tools (`read_file`, `grep`, etc.) | • Disabled in `read-only` and child subagents; always prompts in `ask` mode<br>• Collapses individual tool traces behind `● CodeMode (N lines)`<br>• Weaker models can hit script/syntax errors on simple 1-call tasks |
+| `"auto"` | Per-server (`mcp__*` for small; `mcp_search` + `code_mode` or `mcp_call` for large) | • Automatically skips `mcp_search` round-trips on small servers (`<= mcp_auto_direct_max_tools`, default `6` tools)<br>• Automatically activates `code_mode` (`mcp_call` deferred) for larger catalogs (`> 6` tools) in writable runs without leaking unused `code_mode` when no large server connects<br>• Falls back cleanly to `"progressive"` in `read-only` mode or when a preset omits `"code_mode"`<br>• Can be mixed with per-server `"mode"` overrides | • Resolves per server once connected (after `startup(env)` / `tools/list`), so dynamic `code_mode` activation is suppressed in `read-only` mode |
 
 *(Note: Under `--docker` and OS `--sandbox`, `code_mode` executes inside the container or OS sandbox over newline-delimited JSON-RPC `stdio`; on unsandboxed host runs it uses the local authenticated `127.0.0.1` bridge — see [Security and Environment Boundaries](#security-and-environment-boundaries).)*
 
 Top-level config keys (also configurable via CLI flags or `agent.md` frontmatter):
 
 - `"enable_mcp"`: `true` (default) or `false` (`--no-mcp`)
-- `"mcp_mode"`: `"progressive"` (default), `"direct"`, or `"code_mode"` (`--mcp-mode <mode>`) — `"code_mode"` enables the `code_mode` Python batching tool (works both with MCP and standalone for local tools)
+- `"mcp_mode"`: `"progressive"` (default), `"direct"`, `"code_mode"`, or `"auto"` (`--mcp-mode <mode>`) — `"code_mode"` enables the `code_mode` Python batching tool (works both with MCP and standalone for local tools); `"auto"` routes small servers (`<= 6` tools) directly and larger servers to `"code_mode"` (or `"progressive"` in `read-only` / preset-restricted runs)
+- `"mcp_auto_direct_max_tools"`: `6` (default in `plugins/mcp/defaults.json`; also valid in preset frontmatter / `plugin_options`) — max connected tool count for `"auto"` to expose a server directly as `mcp__<server>__<tool>` instead of `"code_mode"` / `"progressive"`
 - `"code_mode_bridge"` / `"code_mode_sandbox"`: Optional top-level overrides (defaults in `core/defaults.json`: `"auto"` bridge and `{mode: "auto", filesystem: "workspace", network: "none"}` sandbox; project-level overrides require `--trust-project-tools`). Explicit `"code_mode_sandbox"` policies fail closed if the requested sandbox backend is unavailable.
 
 When `"mcp_mode": "code_mode"` is active, scripts execute via Python in the active environment (container `docker exec -i` or OS sandbox over `stdio` JSON-RPC, or host subprocess over `127.0.0.1` loopback HTTP) with pre-injected helpers backed by `ToolRegistry.dispatch()`:
@@ -193,9 +195,10 @@ uv run microharness "List open issues using GitHub MCP"
 # Trust repo-local .microharness/config.json MCP servers
 uv run microharness --trust-project-tools "Query project MCP"
 
-# Override exposure mode (direct or code_mode)
+# Override exposure mode (direct, code_mode, or auto)
 uv run microharness --mcp-mode direct "Run a direct MCP tool"
 uv run microharness --mcp-mode code_mode "Batch and summarize MCP results"
+uv run microharness --mcp-mode auto "Route small servers directly and batch large catalogs"
 
 # Disable all MCP connections for a run
 uv run microharness --no-mcp "Work strictly offline"
@@ -207,7 +210,7 @@ from microharness import Harness
 harness = Harness(
     model=my_model,
     workspace_dir=".",
-    mcp_mode="progressive",  # "progressive" | "direct" | "code_mode"
+    mcp_mode="progressive",  # "progressive" | "direct" | "code_mode" | "auto"
     mcp_servers={
         "memory": {"url": "http://127.0.0.1:8000/sse"},
     },

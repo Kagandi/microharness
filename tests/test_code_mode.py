@@ -1073,6 +1073,241 @@ class TestCodeMode(unittest.TestCase):
             finally:
                 provider.teardown()
 
+    def test_mcp_mode_auto_routes_by_catalog_size_and_environment(self) -> None:
+        from core.presets import AgentPreset
+        from main import _build_arg_parser
+
+        parsed = _build_arg_parser().parse_args(["--mcp-mode", "auto"])
+        self.assertEqual(parsed.mcp_mode, "auto")
+
+        small_srv = {
+            "command": sys.executable,
+            "args": ["-m", "benchmarks.mcp_bench_server", "--catalog", "small"],
+        }
+        large_srv = {
+            "command": sys.executable,
+            "args": ["-m", "benchmarks.mcp_bench_server", "--catalog", "large"],
+        }
+
+        class _CaptureSchemaModel:
+            def __init__(self, script: list[tuple[str, list[ToolCall]]] | None = None):
+                self.script = list(script or [])
+                self.step = 0
+                self.seen_schemas: list[list[str]] = []
+
+            def generate(self, messages, tools):
+                self.seen_schemas.append([t["function"]["name"] for t in tools])
+                if self.step < len(self.script):
+                    out = self.script[self.step]
+                    self.step += 1
+                    return out
+                return "Done.", []
+
+        # 1. Small catalog (4 tools <= 6): auto chooses direct (no mcp_search/mcp_call/code_mode)
+        small_model = _CaptureSchemaModel()
+        h_small = Harness(
+            model=small_model,
+            workspace_dir=self.env.workspace_dir,
+            global_dir=self.temp_dir / "g_small",
+            runs_dir=self.temp_dir / "r_small",
+            auto_discover_tools=False,
+            mcp_mode="auto",
+            mcp_servers={"small": small_srv},
+            verbose=False,
+        )
+        res_small = h_small.run(Task(id="auto_small", instruction="Check small", max_steps=2))
+        self.assertTrue(res_small.passed)
+        self.assertIn("mcp__small__lookup_service_owner", small_model.seen_schemas[0])
+        self.assertNotIn("mcp_search", small_model.seen_schemas[0])
+        self.assertNotIn("mcp_call", small_model.seen_schemas[0])
+        self.assertNotIn("code_mode", small_model.seen_schemas[0])
+        trace_small = json.loads(Path(res_small.trace_path).read_text(encoding="utf-8"))
+        self.assertNotIn(
+            "Available MCP servers", trace_small["steps"][0]["prompt_messages"][0]["content"]
+        )
+
+        # 2. Boundary threshold: mcp_auto_direct_max_tools=3 flips 4-tool server to code_mode
+        thresh_model = _CaptureSchemaModel()
+        h_thresh = Harness(
+            model=thresh_model,
+            workspace_dir=self.env.workspace_dir,
+            global_dir=self.temp_dir / "g_thresh",
+            runs_dir=self.temp_dir / "r_thresh",
+            auto_discover_tools=False,
+            mcp_mode="auto",
+            plugin_options={"mcp_auto_direct_max_tools": 3},
+            mcp_servers={"small": small_srv},
+            verbose=False,
+        )
+        res_thresh = h_thresh.run(Task(id="auto_thresh", instruction="Check thresh", max_steps=2))
+        self.assertTrue(res_thresh.passed)
+        self.assertIn("mcp_search", thresh_model.seen_schemas[0])
+        self.assertIn("code_mode", thresh_model.seen_schemas[0])
+        self.assertNotIn("mcp_call", thresh_model.seen_schemas[0])
+        self.assertNotIn("mcp__small__lookup_service_owner", thresh_model.seen_schemas[0])
+
+        # 3. Large catalog (40 tools > 6): auto chooses code_mode and batches via mcp.call(...)
+        large_model = _CaptureSchemaModel(
+            script=[
+                (
+                    "Batch via auto-selected code_mode",
+                    [
+                        ToolCall(
+                            id="cm1",
+                            name="code_mode",
+                            arguments={
+                                "code": "print(mcp.call_json('large', 'lookup_service_owner', service_id='checkout-api')['owner_team'])"
+                            },
+                        )
+                    ],
+                )
+            ]
+        )
+        h_large = Harness(
+            model=large_model,
+            workspace_dir=self.env.workspace_dir,
+            global_dir=self.temp_dir / "g_large",
+            runs_dir=self.temp_dir / "r_large",
+            auto_discover_tools=False,
+            mcp_mode="auto",
+            mcp_servers={"large": large_srv},
+            verbose=False,
+        )
+        res_large = h_large.run(Task(id="auto_large", instruction="Batch large", max_steps=4))
+        self.assertTrue(res_large.passed)
+        self.assertIn("mcp_search", large_model.seen_schemas[0])
+        self.assertIn("code_mode", large_model.seen_schemas[0])
+        self.assertNotIn("mcp_call", large_model.seen_schemas[0])
+        trace_large = json.loads(Path(res_large.trace_path).read_text(encoding="utf-8"))
+        self.assertEqual(trace_large["steps"][0]["tool_results"][0]["exit_code"], 0)
+        self.assertEqual(trace_large["steps"][0]["tool_results"][0]["output"], "payments-core")
+
+        # 4. Read-only mode and preset without code_mode downgrade large server to progressive
+        ro_model = _CaptureSchemaModel()
+        h_ro = Harness(
+            model=ro_model,
+            workspace_dir=self.env.workspace_dir,
+            global_dir=self.temp_dir / "g_ro",
+            runs_dir=self.temp_dir / "r_ro",
+            auto_discover_tools=False,
+            permission_mode="read-only",
+            mcp_mode="auto",
+            mcp_servers={"large": large_srv},
+            verbose=False,
+        )
+        res_ro = h_ro.run(Task(id="auto_ro", instruction="Read-only large", max_steps=2))
+        self.assertTrue(res_ro.passed)
+        self.assertIn("mcp_search", ro_model.seen_schemas[0])
+        self.assertIn("mcp_call", ro_model.seen_schemas[0])
+        self.assertNotIn("code_mode", ro_model.seen_schemas[0])
+
+        no_cm_preset = AgentPreset(
+            id="mcp-prog-only",
+            name="mcp-prog-only",
+            description="No code_mode",
+            path=self.temp_dir,
+            scope="global",
+            tools=("read_file", "mcp_search", "mcp_call"),
+        )
+        preset_model = _CaptureSchemaModel()
+        h_preset = Harness(
+            model=preset_model,
+            workspace_dir=self.env.workspace_dir,
+            global_dir=self.temp_dir / "g_preset",
+            runs_dir=self.temp_dir / "r_preset",
+            auto_discover_tools=False,
+            preset=no_cm_preset,
+            mcp_mode="auto",
+            mcp_servers={"large": large_srv},
+            verbose=False,
+        )
+        res_preset = h_preset.run(Task(id="auto_preset", instruction="Preset large", max_steps=2))
+        self.assertTrue(res_preset.passed)
+        self.assertIn("mcp_search", preset_model.seen_schemas[0])
+        self.assertIn("mcp_call", preset_model.seen_schemas[0])
+        self.assertNotIn("code_mode", preset_model.seen_schemas[0])
+
+        # 5. Mixed small + large servers under auto (and per-server progressive override)
+        mixed_model = _CaptureSchemaModel()
+        h_mixed = Harness(
+            model=mixed_model,
+            workspace_dir=self.env.workspace_dir,
+            global_dir=self.temp_dir / "g_mixed",
+            runs_dir=self.temp_dir / "r_mixed",
+            auto_discover_tools=False,
+            mcp_mode="auto",
+            mcp_servers={
+                "small": small_srv,
+                "large": large_srv,
+            },
+            verbose=False,
+        )
+        res_mixed = h_mixed.run(Task(id="auto_mixed", instruction="Mixed auto", max_steps=2))
+        self.assertTrue(res_mixed.passed)
+        self.assertIn("mcp__small__lookup_service_owner", mixed_model.seen_schemas[0])
+        self.assertIn("mcp_search", mixed_model.seen_schemas[0])
+        self.assertIn("code_mode", mixed_model.seen_schemas[0])
+        self.assertNotIn("mcp_call", mixed_model.seen_schemas[0])
+        trace_mixed = json.loads(Path(res_mixed.trace_path).read_text(encoding="utf-8"))
+        mixed_prompt = trace_mixed["steps"][0]["prompt_messages"][0]["content"]
+        self.assertIn("- large (40 tools)", mixed_prompt)
+        self.assertNotIn("- small (4 tools)", mixed_prompt)
+
+        # 6. Per-server mode="auto" under default global mcp_mode="progressive" activates code_mode
+        per_srv_model = _CaptureSchemaModel()
+        h_per_srv = Harness(
+            model=per_srv_model,
+            workspace_dir=self.env.workspace_dir,
+            global_dir=self.temp_dir / "g_persrv",
+            runs_dir=self.temp_dir / "r_persrv",
+            auto_discover_tools=False,
+            mcp_servers={"large": {**large_srv, "mode": "auto"}},
+            verbose=False,
+        )
+        res_per_srv = h_per_srv.run(
+            Task(id="auto_persrv", instruction="Per server auto", max_steps=2)
+        )
+        self.assertTrue(res_per_srv.passed)
+        self.assertIn("mcp_search", per_srv_model.seen_schemas[0])
+        self.assertIn("code_mode", per_srv_model.seen_schemas[0])
+        self.assertNotIn("mcp_call", per_srv_model.seen_schemas[0])
+
+        # 7. Auto with 0 MCP servers does not inject standalone code_mode, and per-server
+        # mode="progressive" overrides auto cleanly without starting code_mode.
+        no_srv_model = _CaptureSchemaModel()
+        h_no_srv = Harness(
+            model=no_srv_model,
+            workspace_dir=self.env.workspace_dir,
+            global_dir=self.temp_dir / "g_nosrv",
+            runs_dir=self.temp_dir / "r_nosrv",
+            auto_discover_tools=False,
+            mcp_mode="auto",
+            mcp_servers={},
+            verbose=False,
+        )
+        res_no_srv = h_no_srv.run(Task(id="auto_nosrv", instruction="No servers", max_steps=2))
+        self.assertTrue(res_no_srv.passed)
+        self.assertNotIn("code_mode", no_srv_model.seen_schemas[0])
+
+        override_model = _CaptureSchemaModel()
+        h_override = Harness(
+            model=override_model,
+            workspace_dir=self.env.workspace_dir,
+            global_dir=self.temp_dir / "g_override",
+            runs_dir=self.temp_dir / "r_override",
+            auto_discover_tools=False,
+            mcp_mode="auto",
+            mcp_servers={"large": {**large_srv, "mode": "progressive"}},
+            verbose=False,
+        )
+        res_override = h_override.run(
+            Task(id="auto_override", instruction="Override progressive", max_steps=2)
+        )
+        self.assertTrue(res_override.passed)
+        self.assertIn("mcp_search", override_model.seen_schemas[0])
+        self.assertIn("mcp_call", override_model.seen_schemas[0])
+        self.assertNotIn("code_mode", override_model.seen_schemas[0])
+
 
 if __name__ == "__main__":
     unittest.main()

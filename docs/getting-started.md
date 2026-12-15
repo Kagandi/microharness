@@ -193,7 +193,7 @@ uv run microharness --demo greeting
 | `--finish-review-gate`, `--no-finish-review-gate` | Require one blind `review-fix` subagent pass after edits before `finish` (`finish_review_gate`, default `false`) |
 | `--finish-review-gate-model MODEL`, `--finish-review-gate-effort LEVEL` | Model/effort the review gate asks the agent to use for `review-fix` (asymmetric cross-model review; default: inherit parent model) |
 | `--code-mode` | Enable standalone Python `code_mode` for batching local and plugin tools |
-| `--no-mcp`, `--mcp-mode {progressive,direct,code_mode}` | Disable MCP or choose MCP/Code Mode exposure |
+| `--no-mcp`, `--mcp-mode {progressive,direct,code_mode,auto}` | Disable MCP or choose MCP/Code Mode exposure |
 | `--background-shell`, `--no-background-shell` | Enable or disable background shell process tools (`bg_start`, `bg_status`, `bg_write`, `bg_kill`) |
 | `--benchmark {mini-swe,compaction-stress,mcp-mode,calculator,all,deepswe-mini}` | Run a benchmark suite (`--task` filters by comma-separated ID or `!exclude`) |
 | `--jobs N` | Run benchmark trials concurrently across `N` workers (`benchmark_jobs`, default `1`) |

@@ -8,7 +8,8 @@
   "activate_on_config_keys": ["mcp_servers", "mcpServers", "mcp_mode"],
   "frontmatter_keys": {
     "enable_mcp": "bool",
-    "mcp_mode": "str"
+    "mcp_mode": "str",
+    "mcp_auto_direct_max_tools": "int"
   },
   "cli": [
     {
@@ -23,11 +24,11 @@
     {
       "flags": ["--mcp-mode"],
       "dest": "mcp_mode",
-      "choices": ["progressive", "direct", "code_mode"],
+      "choices": ["progressive", "direct", "code_mode", "auto"],
       "default": null,
       "config_key": "mcp_mode",
       "group": "sandbox",
-      "help": "MCP tool exposure mode: 'progressive' (default), 'direct', or 'code_mode'"
+      "help": "MCP tool exposure mode: 'progressive' (default), 'direct', 'code_mode', or 'auto'"
     }
   ]
 }

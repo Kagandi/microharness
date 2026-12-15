@@ -652,6 +652,7 @@ class TestDeclarativeDefaults(unittest.TestCase):
             DEFAULT_SANDBOX_TEARDOWN_TIMEOUT,
         )
         from plugins.mcp import (
+            DEFAULT_MCP_AUTO_DIRECT_MAX_TOOLS,
             DEFAULT_MCP_CALL_TIMEOUT,
             DEFAULT_MCP_MAX_SEARCH_RESULTS,
             DEFAULT_MCP_SANDBOX_FILESYSTEM,
@@ -684,6 +685,7 @@ class TestDeclarativeDefaults(unittest.TestCase):
         self.assertEqual(DEFAULT_MCP_CALL_TIMEOUT, mcp_raw["mcp_call_timeout"])
         self.assertEqual(DEFAULT_MCP_TEARDOWN_TIMEOUT, mcp_raw["mcp_teardown_timeout"])
         self.assertEqual(DEFAULT_MCP_MAX_SEARCH_RESULTS, mcp_raw["mcp_max_search_results"])
+        self.assertEqual(DEFAULT_MCP_AUTO_DIRECT_MAX_TOOLS, mcp_raw["mcp_auto_direct_max_tools"])
         self.assertEqual(DEFAULT_MCP_SANDBOX_MODE, mcp_raw["mcp_sandbox_mode"])
         self.assertEqual(DEFAULT_MCP_SANDBOX_FILESYSTEM, mcp_raw["mcp_sandbox_filesystem"])
         self.assertEqual(DEFAULT_MCP_SANDBOX_NETWORK, mcp_raw["mcp_sandbox_network"])
@@ -703,7 +705,11 @@ class TestDeclarativeDefaults(unittest.TestCase):
 
     def test_plugin_config_layering_and_mcp_plugin_config_resolution(self):
         from core.config import ConfigLayers, HarnessConfig
-        from plugins.mcp.config import normalize_mcp_mode, resolve_mcp_server_configs
+        from plugins.mcp.config import (
+            normalize_mcp_auto_direct_max_tools,
+            normalize_mcp_mode,
+            resolve_mcp_server_configs,
+        )
 
         # Generic plugin config layering and disabled_plugins merging in core/config.py
         plugin_layers = ConfigLayers.of(
@@ -746,8 +752,16 @@ class TestDeclarativeDefaults(unittest.TestCase):
 
         self.assertEqual(normalize_mcp_mode("DIRECT"), "direct")
         self.assertEqual(normalize_mcp_mode("code_mode"), "code_mode")
+        self.assertEqual(normalize_mcp_mode("AUTO"), "auto")
         with self.assertRaises(ValueError):
             normalize_mcp_mode("invalid_mode")
+
+        self.assertEqual(normalize_mcp_auto_direct_max_tools(None), 6)
+        self.assertEqual(normalize_mcp_auto_direct_max_tools(0), 0)
+        self.assertEqual(normalize_mcp_auto_direct_max_tools("4"), 4)
+        for bad in (True, -1, "abc", 1.5):
+            with self.assertRaises(ValueError):
+                normalize_mcp_auto_direct_max_tools(bad)
 
         # Cross-transport override cleanly drops previous transport fields
         cross_layers = ConfigLayers.of(

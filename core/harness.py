@@ -43,7 +43,12 @@ from core.config import (
     resolve_project_tool_trust,
 )
 from core.discovery import discover_workspace_files
-from core.environment import DockerEnvironment, Environment, GuardedEnvironment
+from core.environment import (
+    DockerEnvironment,
+    Environment,
+    GuardedEnvironment,
+    is_read_only_environment,
+)
 from core.evaluator import Evaluator
 from core.finalization import (
     RunMetrics,
@@ -694,6 +699,7 @@ class Harness:
         self.active_env: Environment | None = None
         self._active_tool_providers: list[ToolProvider] = []
         self._provider_deferrals: dict[int, tuple[bool, frozenset[str]]] = {}
+        self._pending_code_mode_helpers: list[Any] = []
         self._initial_git_head: str | None = None
         self.checkpoint_manager: CheckpointManager | None = None
 
@@ -1599,6 +1605,7 @@ class Harness:
             if self.explicit_workspace_dir
             else None
         )
+        self._pending_code_mode_helpers = []
         wants_code_mode, extra_helpers = self._collect_plugin_tool_providers(
             config_ws=config_ws,
             providers=providers,
@@ -1621,7 +1628,46 @@ class Harness:
                     registry_getter=registry_getter,
                 )
             )
+        else:
+            self._pending_code_mode_helpers = list(extra_helpers)
         return providers
+
+    def _maybe_start_post_startup_code_mode(
+        self,
+        *,
+        env: Environment,
+        started_providers: list[ToolProvider],
+        allow_network_tools: bool,
+        sandboxed: bool,
+        docker: bool,
+        registry_getter: Callable[[], ToolRegistry | None] | None,
+    ) -> None:
+        """Starts ``CodeModeToolProvider`` after provider startup when dynamic modes (e.g. MCP ``auto``) require it."""
+        if registry_getter is None or is_read_only_environment(env):
+            return
+        preset_allows_code_mode = (
+            self.preset is None or self.preset.tools is None or "code_mode" in self.preset.tools
+        )
+        if not preset_allows_code_mode:
+            return
+        if any(getattr(p, "name", "") == "code_mode" for p in started_providers):
+            return
+        wants_dynamic = any(
+            callable(fn := getattr(p, "wants_code_mode", None)) and bool(fn())
+            for p in started_providers
+        )
+        if not wants_dynamic:
+            return
+        cm_provider = self._build_code_mode_provider(
+            providers=started_providers,
+            extra_helpers=self._pending_code_mode_helpers,
+            sandboxed=sandboxed,
+            docker=docker,
+            allow_network_tools=allow_network_tools,
+            registry_getter=registry_getter,
+        )
+        cm_provider.startup(env)
+        started_providers.append(cm_provider)
 
     def _teardown_tool_providers(self) -> None:
         providers = list(self._active_tool_providers)
@@ -1977,17 +2023,29 @@ class Harness:
         self._teardown_tool_providers()
         active_docker = self.docker or bool(docker_image)
         registry_holder: list[ToolRegistry] = []
+
+        def _registry_getter() -> ToolRegistry | None:
+            return registry_holder[0] if registry_holder else None
+
         active_providers = self._build_tool_providers(
             allow_network_tools=effective_allow_network,
             sandboxed=use_sandbox or active_docker,
             docker=active_docker,
-            registry_getter=lambda: registry_holder[0] if registry_holder else None,
+            registry_getter=_registry_getter,
         )
         started_providers: list[ToolProvider] = []
         try:
             for provider in active_providers:
                 provider.startup(env)
                 started_providers.append(provider)
+            self._maybe_start_post_startup_code_mode(
+                env=env,
+                started_providers=started_providers,
+                allow_network_tools=effective_allow_network,
+                sandboxed=use_sandbox or active_docker,
+                docker=active_docker,
+                registry_getter=_registry_getter,
+            )
             self._active_tool_providers = started_providers
             self._initial_git_head = env.get_git_head()
             if restore_checkpoint_state is not None:
