@@ -373,6 +373,7 @@ class _ToolBridgeDispatcher:
             res = registry.dispatch(
                 ToolCall(id=f"cm_{call_num}", name=clean_name, arguments=args_dict),
                 step_index=call_num,
+                truncate_output=False,
             )
             return 200, {"exit_code": res.exit_code, "output": res.output}
 

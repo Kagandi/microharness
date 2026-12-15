@@ -173,6 +173,8 @@ def _benchmark_metadata(
         "docker": context.use_docker if docker is None else docker,
         "task_filter": task_filter,
         "preset": context.preset.id if context.preset else None,
+        "mcp_mode": context.mcp_mode,
+        "code_mode": context.enable_code_mode,
         "subagents": collect_subagents_summary(
             global_dir=context.global_dir,
             target_dir=context.target_dir,
@@ -211,24 +213,62 @@ def _resolve_benchmark_jobs_and_repeat(context: CliContext) -> tuple[int, int]:
     )
 
 
+def _isolate_benchmark_mcp_servers(
+    config: dict[str, Any],
+    benchmark_servers: dict[str, Any],
+) -> dict[str, Any]:
+    """Disables unrelated global/project MCP servers so benchmark catalogs stay hermetic."""
+    extra_names: set[str] = set()
+    sources: list[Any] = [config]
+    plugins_block = config.get("plugins")
+    if isinstance(plugins_block, dict) and isinstance(plugins_block.get("mcp"), dict):
+        sources.append(plugins_block["mcp"])
+    for src in sources:
+        for key in ("mcp_servers", "mcpServers"):
+            raw = src.get(key)
+            if isinstance(raw, dict):
+                extra_names.update(
+                    str(name).strip() for name in raw if isinstance(name, str) and name.strip()
+                )
+    isolated = {name: {"enabled": False} for name in extra_names if name not in benchmark_servers}
+    isolated.update(benchmark_servers)
+    return isolated
+
+
 def _make_benchmark_harness_factory(
     context: CliContext,
     *,
     jobs: int,
 ) -> Callable[[Evaluator], Harness]:
-    if jobs > 1:
-        if context.model_spec is None:
-            print(
-                "⚠️ Warning: Model isolation requires model_spec; sharing context.model across concurrent workers.",
-                file=sys.stderr,
+    def _factory(evaluator: Evaluator) -> Harness:
+        effective_ctx = context
+        extra_mcp_servers = getattr(evaluator, "mcp_servers", None)
+        if isinstance(extra_mcp_servers, dict) and extra_mcp_servers:
+            isolated_servers = _isolate_benchmark_mcp_servers(context.config, extra_mcp_servers)
+            effective_ctx = replace(
+                context,
+                plugin_args={
+                    **context.plugin_args,
+                    "enable_mcp": True,
+                    "mcp_servers": isolated_servers,
+                },
+                trust_project_tools=True,
             )
-        return lambda evaluator: context.harness(
-            evaluator,
-            include_workspace=False,
-            isolate_model=True,
-            verbose_override=False,
+        if jobs > 1:
+            return effective_ctx.harness(
+                evaluator,
+                include_workspace=False,
+                isolate_model=True,
+                verbose_override=False,
+            )
+        return effective_ctx.harness(evaluator, include_workspace=False)
+
+    if jobs > 1 and context.model_spec is None:
+        print(
+            "⚠️ Warning: Model isolation requires model_spec; sharing context.model across concurrent workers.",
+            file=sys.stderr,
         )
-    return lambda evaluator: context.harness(evaluator, include_workspace=False)
+    return _factory
 
 
 def _run_python_benchmark_suite(
@@ -322,6 +362,17 @@ def _run_compaction_stress(context: CliContext) -> None:
     )
 
 
+def _run_mcp_mode(context: CliContext) -> None:
+    """Runs the deterministic local stdio MCP exposure-mode benchmark suite."""
+    from benchmarks.mcp_mode import get_mcp_mode_suite
+
+    _run_python_benchmark_suite(
+        context,
+        suite_getter=lambda task_filter: get_mcp_mode_suite(task_filter=task_filter),
+        suite_name="MCP-Mode",
+    )
+
+
 def _run_deepswe_mini(
     context: CliContext,
     *,
@@ -403,6 +454,7 @@ def _run_demo(context: CliContext, name: str) -> None:
 BENCHMARK_RUNNERS: dict[str, Callable[[CliContext], None]] = {
     "mini-swe": _run_mini_swe,
     "compaction-stress": _run_compaction_stress,
+    "mcp-mode": _run_mcp_mode,
     "all": _run_mini_swe,
     "deepswe-mini": _run_deepswe_mini,
     "calculator": lambda ctx: _run_demo(ctx, "calculator"),

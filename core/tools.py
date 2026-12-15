@@ -968,7 +968,13 @@ class ToolRegistry:
         """Exposes the owning loop's ``Memory`` to pre_tool/post_tool hooks (read-only by convention)."""
         self._hook_memory = memory
 
-    def dispatch(self, tool_call: ToolCall, step_index: int = 0) -> ToolResult:
+    def dispatch(
+        self,
+        tool_call: ToolCall,
+        step_index: int = 0,
+        *,
+        truncate_output: bool = True,
+    ) -> ToolResult:
         hook_state = self._hook_state
         tool = self._tools.get(tool_call.name)
         if not tool:
@@ -1083,6 +1089,16 @@ class ToolRegistry:
         if post_outcome.messages:
             hook_text = post_outcome.combined_message
             raw_output_str = f"{raw_output_str}\n\n{hook_text}" if raw_output_str else hook_text
+
+        if not truncate_output:
+            return ToolResult(
+                call_id=tool_call.id,
+                output=raw_output_str,
+                exit_code=exit_code,
+                was_truncated=False,
+                raw_log_path=None,
+                images=validated_images,
+            )
 
         try:
             raw_agent_logs_dir = getattr(self.env, "agent_logs_dir", None)
