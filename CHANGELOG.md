@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 ### Added
+- **Deterministic local stdio MCP exposure-mode benchmark (`benchmarks/mcp_bench_server.py`, `benchmarks/mcp_mode.py`, `benchmarks/cli.py`, `benchmarks/experiments.py`, `benchmarks/checkpoint_replay.py`, `main.py`, `docs/`, `tests/test_mcp_benchmarks.py`):** Added `--benchmark mcp-mode` (`MCP-Mode` suite) backed by a pure-stdlib deterministic `stdio` MCP server exposing `small` (`4` tools) and `large` (`40` overlapping tools) catalogs across 4 workloads (`mcp_small_catalog_1shot`, `mcp_large_catalog_1shot`, `mcp_paginated_search_filter`, `mcp_cross_resource_fanout_join`) graded by `McpAnswerEvaluator`, enabling zero-Docker A/B benchmarking of `--mcp-mode {direct,progressive,code_mode}` and hybrid (`--mcp-mode progressive --code-mode`) (#66).
 - **Generalized checkpoint replay & mid-run branching (`core/checkpoint_replay.py`, `core/review_runner.py`, `core/harness.py`, `core/tracer.py`, `core/finalization.py`, `core/defaults.json`, `benchmarks/checkpoint_replay.py`, `benchmarks/runner.py`, `benchmarks/experiments.py`, `main.py`, `docs/`, `tests/test_checkpoint_replay.py`):**
   - Added `--from-run RUN_OR_SUITE_DIR` supporting both single run directories (completed `trace.json` or crashed `trajectory.jsonl`-only runs) and full suite run directories (`*_report.json` or child run folders), with `--task` and `--only-failed` filtering.
   - Added mid-run branching via `--from-step N` and `--mid-run-workspace {auto,replay-edits,end,base}`: slices conversation history from `trajectory.jsonl` at step `N`, proves exact workspace reconstruction when steps `1..N` only used deterministic `write_file`/`edit_file` + read-only `bash` or when steps `N+1..end` made no mutations, and requires explicit policy selection when ambiguous `bash`/subagent mutations exist.
@@ -22,6 +23,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Removed
 - **Task-boundary escalation:** Task-boundary escalation (`escalate_model`, `escalate_reasoning_effort`, `escalate_on`, `escalate_clean_workspace`, `escalate_max_handoff_diff_chars`, `escalate_max_handoff_output_chars` and `--escalate-*` flags) was removed; historical `experiments.csv` / `trace.json` rows that recorded escalation still load.
+
+### Fixed
+- **Untruncated in-sandbox tool payloads inside `code_mode` (`core/tools.py`, `core/code_mode.py`, `docs/mcp.md`, `tests/test_code_mode.py`):** Added `truncate_output: bool = True` to `ToolRegistry.dispatch()` and set `truncate_output=False` in `_ToolBridgeDispatcher.dispatch_action()` so Python scripts running inside `code_mode` receive complete tool/MCP outputs to filter or aggregate instead of receiving 32 KB spillover-truncated strings, while `max_tool_output_chars` continues to bound `code_mode`'s own stdout returning to LLM `Memory`.
 
 ## [0.7.1] - 2026-12-11
 

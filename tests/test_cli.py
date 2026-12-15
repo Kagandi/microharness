@@ -34,11 +34,27 @@ class TestCliRefactorArchitecture(unittest.TestCase):
         )
         self.assertEqual(
             set(cli_main.BENCHMARK_RUNNERS),
-            {"mini-swe", "compaction-stress", "all", "deepswe-mini", "calculator", "greeting"},
+            {
+                "mini-swe",
+                "compaction-stress",
+                "mcp-mode",
+                "all",
+                "deepswe-mini",
+                "calculator",
+                "greeting",
+            },
         )
         self.assertEqual(
             set(benchmarks_cli.BENCHMARK_RUNNERS),
-            {"mini-swe", "compaction-stress", "all", "deepswe-mini", "calculator", "greeting"},
+            {
+                "mini-swe",
+                "compaction-stress",
+                "mcp-mode",
+                "all",
+                "deepswe-mini",
+                "calculator",
+                "greeting",
+            },
         )
 
     def test_extracted_modules_do_not_import_main_at_module_scope(self):

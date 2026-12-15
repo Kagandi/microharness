@@ -880,6 +880,8 @@ def _report_from_standalone_trace(trace_file: Path, tr: dict[str, Any]) -> Bench
         suite_name = "Mini-SWE"
     elif task_id.startswith("compaction_stress_"):
         suite_name = "Compaction-Stress"
+    elif task_id.startswith("mcp_"):
+        suite_name = "MCP-Mode"
     elif "Harbor/DeepSWE" in feedback or "-" in task_id:
         suite_name = "DeepSWE-mini"
     else:

@@ -121,4 +121,4 @@ Command hooks and Python hook objects can also be configured in `config.json` (p
 - **`core/cli/auth.py`**: `microharness auth` (`login`, `list`, `logout`) credential management CLI (`run_auth_cli`).
 - **`core/cli/plugin.py`**: `microharness plugin` (`install`, `list`, `enable`, `disable`, `update`, `remove`) lifecycle CLI (`run_plugin_cli`).
 - **`core/cli/acp.py`**: `microharness acp` / `--acp` JSON-RPC 2.0 stdio server entrypoint (`run_acp_cli`, `serve_acp`).
-- **`benchmarks/cli.py`**: Benchmark suite dispatch (`dispatch_benchmark`, `BENCHMARK_RUNNERS`, built-in demos, Mini-SWE, Compaction-Stress, DeepSWE-mini) and `microharness experiments` (`backfill`, `list`, `export`) CLI (`run_experiments_cli`).
+- **`benchmarks/cli.py`**: Benchmark suite dispatch (`dispatch_benchmark`, `BENCHMARK_RUNNERS`, built-in demos, Mini-SWE, Compaction-Stress, MCP-Mode, DeepSWE-mini) and `microharness experiments` (`backfill`, `list`, `export`) CLI (`run_experiments_cli`).

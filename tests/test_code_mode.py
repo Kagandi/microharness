@@ -414,7 +414,8 @@ class TestCodeMode(unittest.TestCase):
                         "    'names': names,\n"
                         "    'searched': searched,\n"
                         "    'a': a,\n"
-                        "    'big_truncated': 'Truncated' in big and 'Full raw output saved to' in big,\n"
+                        "    'big_lines': len(big.splitlines()),\n"
+                        "    'big_truncated': 'Truncated' in big,\n"
                         "    'blk': [c_blk, o_blk],\n"
                         "    'ask': [c_ask, o_ask],\n"
                         "    'env_secret': os.environ.get('MICROHARNESS_TEST_SECRET_KEY', 'MISSING'),\n"
@@ -432,7 +433,8 @@ class TestCodeMode(unittest.TestCase):
             self.assertEqual(payload["names"], ["read_file", "write_file"])
             self.assertEqual(payload["searched"], ["write_file"])
             self.assertEqual(payload["a"], "1 | alpha")
-            self.assertTrue(payload["big_truncated"])
+            self.assertEqual(payload["big_lines"], 200)
+            self.assertFalse(payload["big_truncated"])
             self.assertEqual(payload["blk"], [1, "Hook blocked b.txt"])
             self.assertEqual(payload["ask"][0], 1)
             self.assertIn("denied by user", payload["ask"][1].lower())
@@ -1009,6 +1011,67 @@ class TestCodeMode(unittest.TestCase):
             session.close()
         finally:
             provider.teardown()
+
+    def test_code_mode_bridge_delivers_untruncated_large_tool_outputs(self) -> None:
+        from core.code_mode import CodeModeTool, CodeModeToolProvider
+
+        marker = "TARGET_TAIL_SENTINEL_998877"
+        big_payload = ("A" * 45_000) + "\n" + marker
+
+        class _BigPayloadTool:
+            name = "big_payload"
+            description = "Returns a >45KB payload"
+            parameters = {"type": "object", "properties": {}}
+            modifies_files = False
+            parallel_safe = True
+
+            def execute(self) -> tuple[int, str]:
+                return 0, big_payload
+
+        reg = ToolRegistry(self.env, max_tool_tokens=1_000)
+        reg.register(_BigPayloadTool())
+
+        # Direct dispatch truncates at max_tool_tokens and omits the tail sentinel.
+        direct_res = reg.dispatch(ToolCall(id="d1", name="big_payload", arguments={}), step_index=1)
+        self.assertTrue(direct_res.was_truncated)
+        self.assertIsNotNone(direct_res.raw_log_path)
+
+        # Bridge dispatch_action passes truncate_output=False so Python sees the full payload,
+        # while code_mode's own oversized stdout is still truncated by ToolRegistry.dispatch.
+        for bridge_mode in ("stdio", "http"):
+            bridge_reg = ToolRegistry(self.env, max_tool_tokens=1_000)
+            bridge_reg.register(_BigPayloadTool())
+            provider = CodeModeToolProvider(lambda r=bridge_reg: r, bridge=bridge_mode)
+            provider.startup(self.env)
+            try:
+                cm_tool = CodeModeTool(provider, self.env)
+                bridge_reg.register(cm_tool)
+                code = (
+                    "out = tools.call('big_payload')\n"
+                    f"found = {marker!r} in out\n"
+                    "print(f'len={len(out)} found={found}')\n"
+                )
+                cm_res = bridge_reg.dispatch(
+                    ToolCall(id=f"cm_{bridge_mode}", name="code_mode", arguments={"code": code}),
+                    step_index=2,
+                )
+                self.assertEqual(cm_res.exit_code, 0, cm_res.output)
+                self.assertFalse(cm_res.was_truncated)
+                self.assertIn(f"len={len(big_payload)} found=True", cm_res.output)
+
+                noisy_res = bridge_reg.dispatch(
+                    ToolCall(
+                        id=f"cm_noisy_{bridge_mode}",
+                        name="code_mode",
+                        arguments={"code": "print('Z' * 12_000)"},
+                    ),
+                    step_index=3,
+                )
+                self.assertEqual(noisy_res.exit_code, 0, noisy_res.output)
+                self.assertTrue(noisy_res.was_truncated)
+                self.assertIsNotNone(noisy_res.raw_log_path)
+            finally:
+                provider.teardown()
 
 
 if __name__ == "__main__":

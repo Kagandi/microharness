@@ -535,9 +535,16 @@ def _add_benchmark_arguments(parser: argparse.ArgumentParser) -> None:
     """Benchmark suites and built-in demos."""
     parser.add_argument(
         "--benchmark",
-        choices=["mini-swe", "compaction-stress", "calculator", "all", "deepswe-mini"],
+        choices=[
+            "mini-swe",
+            "compaction-stress",
+            "mcp-mode",
+            "calculator",
+            "all",
+            "deepswe-mini",
+        ],
         default=None,
-        help="Run a benchmark suite (e.g. 'mini-swe', 'compaction-stress', 'deepswe-mini')",
+        help="Run a benchmark suite (e.g. 'mini-swe', 'compaction-stress', 'mcp-mode', 'deepswe-mini')",
     )
     parser.add_argument(
         "--task",

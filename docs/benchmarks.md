@@ -54,6 +54,61 @@ Verified baseline (`meta/muse-ember-1.1`, `high`, `--jobs 3`): **3/3 passed (100
 
 ---
 
+## MCP Exposure-Mode Benchmark (`mcp-mode`)
+
+To measure when Code Mode saves tokens and turns versus Direct and Progressive tool disclosure ([#66](https://github.com/Kagandi/microharness/issues/66)), **`MCP-Mode`** (`benchmarks/mcp_mode.py`) pairs a deterministic pure-stdlib local `stdio` MCP server (`benchmarks/mcp_bench_server.py`) with 4 zero-Docker workloads graded by `McpAnswerEvaluator`:
+
+1. `mcp_small_catalog_1shot`: **4 tools**, 1–2 targeted lookups (`checkout-api` owner & error budget).
+2. `mcp_large_catalog_1shot`: **40 overlapping tools**, 1–2 targeted lookups (`checkout_v2_routing` flag & prod overrides).
+3. `mcp_paginated_search_filter`: **40 tools**, scan 20 paginated audit-event pages (500 events) and filter by multi-field predicate.
+4. `mcp_cross_resource_fanout_join`: **40 tools**, list 20 prod services and join per-service SLO + incident summaries (`41` MCP calls).
+
+```bash
+# Compare MCP exposure modes against the local stdio benchmark server (zero-Docker)
+uv run microharness --benchmark mcp-mode --mcp-mode direct --runs-dir ~/.microharness/runs/mcp-direct
+uv run microharness --benchmark mcp-mode --mcp-mode progressive --runs-dir ~/.microharness/runs/mcp-progressive
+uv run microharness --benchmark mcp-mode --mcp-mode code_mode --runs-dir ~/.microharness/runs/mcp-code-mode
+
+# Optional hybrid arm (non-deferred mcp_call alongside code_mode)
+uv run microharness --benchmark mcp-mode --mcp-mode progressive --code-mode --runs-dir ~/.microharness/runs/mcp-hybrid
+```
+
+### Verified Results (`meta/muse-ember-1.1`, `high` & `low`, `--repeat 3`, `--jobs 1`)
+
+| Arm (`high` reasoning) | Pass Rate | pass@3 / pass^3 | Steps | Duration | Prompt / Output | Cache Hit | Actual Cost |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Hybrid (`progressive` + `--code-mode`)** | **12/12 (100.00%)** | `100.00%` / `100.00%` | `66` (`5.5`/trial) | `83.5s` | **`396.1k` / `12.7k`** (`90.1k` uncached) | `77.3%` | `$0.0000` |
+| **Code Mode (`code_mode`)** | **12/12 (100.00%)** | `100.00%` / `100.00%` | `76` (`6.3`/trial) | `84.0s` | `462.3k` / `14.5k` (**`89.7k` uncached**) | **`80.6%`** | `$0.0000` |
+| **Direct (`direct`)** | **12/12 (100.00%)** | `100.00%` / `100.00%` | `64` (`5.3`/trial) | `108.0s` | `1.17M` / `29.1k` (`383.1k` uncached) | `67.4%` | `$0.0000` |
+| **Progressive (`progressive`)** | **12/12 (100.00%)** | `100.00%` / `100.00%` | `95` (`7.9`/trial) | `229.2s` | `1.59M` / `34.7k` (`436.0k` uncached) | `72.6%` | `$0.0000` |
+
+| Arm (`low` reasoning) | Pass Rate | pass@3 / pass^3 | Steps | Duration | Prompt / Output | Cache Hit | Actual Cost |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Code Mode (`code_mode`)** | **12/12 (100.00%)** | `100.00%` / `100.00%` | `64` (`5.3`/trial) | `121.9s` | **`362.4k` / `10.8k`** (`80.2k` uncached) | `77.9%` | `$0.0000` |
+| **Hybrid (`progressive` + `--code-mode`)** | **12/12 (100.00%)** | `100.00%` / `100.00%` | `65` (`5.4`/trial) | **`107.5s`** | `372.7k` / `11.6k` (**`79.1k` uncached**) | **`78.8%`** | `$0.0000` |
+| **Progressive (`progressive`)** | **12/12 (100.00%)** | `100.00%` / `100.00%` | `77` (`6.4`/trial) | `188.7s` | `1.06M` / `28.2k` (`420.4k` uncached) | `60.4%` | `$0.0000` |
+| **Direct (`direct`)** | **12/12 (100.00%)** | `100.00%` / `100.00%` | `66` (`5.5`/trial) | `153.4s` | `1.23M` / `23.4k` (`426.2k` uncached) | `65.4%` | `$0.0000` |
+
+- **Small-catalog 1-shot (4 tools):** `direct` is fastest/lightest in both `high` (`4.0` steps, `15.97k` mean input) and `low` (`4.0` steps, `15.70k` mean input).
+- **Large-catalog 1-shot (40 tools):** `progressive` (`26.1k` `high`, `23.0k` `low`) and `code_mode` (`26.6k` `high`, `22.6k` `low`) avoid shipping all 40 schemas on every turn (`direct`: `43.6k` mean input).
+- **Paginated filter (20 pages) & fan-out join (20 services × 2 calls):** `hybrid` and `code_mode` filter/aggregate in-sandbox and cut total input tokens by **`66%–75%` (`high`) / `65%–70%` (`low`)** (**`~10×–13×` on pagination**), cutting uncached input tokens by **`~77%–81%`** and output tokens by **`~50%–62%`**.
+- **Behavior across all `96` trials (`48` `high` + `48` `low`, `96/96` identical ground-truth `answer.json`):** At both `high` and `low` reasoning, `hybrid` spontaneously chose `mcp_call` for 1-shot lookups and `code_mode` for pagination and fan-out joins with **zero tool errors** (`code_mode`-only had `1` runtime traceback retry at `high`, `0` at `low`). At `low`, skipping long reasoning chains even trimmed `code_mode` / `hybrid` tokens slightly (`362.4k` / `372.7k` vs `462.3k` / `396.1k`).
+
+#### Counterfactual API Cost Across Model Tiers (`high` / `low`, `N=3`, 12 trials/arm)
+
+Simulated from the observed `high` (`low`) `(uncached_input, cached_input, output)` totals above using Vercel AI Gateway / provider per-1M rates:
+
+| Model Tier (`in / cache / out` per 1M) | `hybrid` (`high` / `low`) | `code_mode` (`high` / `low`) | `direct` (`high` / `low`) | `progressive` (`high` / `low`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`tencent/hy4-flash`** (`$0.070 / $0.003 / $0.281`) | **$0.0108 / $0.0097** | $0.0115 / $0.0094 | $0.0374 / $0.0388 | $0.0437 / $0.0393 |
+| **`meta/muse-spark-1.3-contributor`** (`$0.10 / $0.002 / $0.20`) | **$0.0122 / $0.0108** | $0.0126 / $0.0107 | $0.0457 / $0.0489 | $0.0529 / $0.0489 |
+| **`deepseek-v4.1-flash-1214`** (off-peak `$0.15 / $0.003 / $0.60`) | **$0.0221 / $0.0197** | $0.0233 / $0.0194 | $0.0773 / $0.0804 | $0.0897 / $0.0819 |
+| **`google/gemini-3.5-flash`** (`$1.50 / $0.15 / $9.00`) | **$0.2957 / $0.2666** | $0.3207 / $0.2600 | $0.9556 / $0.9703 | $1.1396 / $0.9799 |
+| **`openai/gpt-5.4`** (`$2.50 / $0.25 / $15.00`) | **$0.4928 / $0.4444** | $0.5344 / $0.4333 | $1.5926 / $1.6172 | $1.8993 / $1.6332 |
+| **`anthropic/claude-sonnet-4.6`** (`$3.00 / $0.30 / $15.00`) | **$0.5531 / $0.4988** | $0.5979 / $0.4875 | $1.8237 / $1.8706 | $2.1749 / $1.8756 |
+
+---
+
 ## DeepSWE-mini (Harbor Format & Docker)
 
 `microharness` natively supports **DeepSWE-mini** (16 curated real-world repositories across Python, Go, and TypeScript):

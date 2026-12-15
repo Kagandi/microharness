@@ -83,6 +83,8 @@ def _infer_suite_name(checkpoints: Sequence[RunCheckpoint]) -> str:
         return "Mini-SWE"
     if all(tid.startswith("compaction_stress_") for tid in tids):
         return "Compaction-Stress"
+    if all(tid.startswith("mcp_") for tid in tids):
+        return "MCP-Mode"
     if any(tid in DEEPSWE_MINI_TASKS for tid in tids):
         return "DeepSWE-mini"
     return "Checkpoint-Replay"
