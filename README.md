@@ -170,7 +170,7 @@ Check for:
 
 ### 5. Subagents (`.microharness/agents/*.md`, Presets & Parallel Delegation)
 Delegate isolated subtasks to child agents with a clean `Memory` (zero parent context bias) and scoped tools:
-* **Built-in Presets**: `explore` (read-only `read_file`, `grep`, `glob`, `git_read`), `reviewer` (unbiased read-only code review), `worker` (full file + bash tools, excluding recursive `subagent` calls), and `review-fix` (blind, writable adversarial reviewer that runs edge-case tests and fixes gaps in place from a clean context; pass the original task verbatim). The opt-in `finish_review_gate` (`--finish-review-gate`) blocks `finish` after edits until `review-fix` has run — only when the agent itself calls `finish`, never on other stops.
+* **Built-in Presets**: `explore` (read-only `read_file`, `grep`, `glob`, `git_read`), `reviewer` (adversarial read-only code review with requirement-by-requirement coverage matrix, boundary/parity audit, `VERDICT: CLEAN|ISSUES_FOUND` report, and missing verification probes), `worker` (full file + bash tools, excluding recursive `subagent` calls), and `review-fix` (blind, writable adversarial reviewer that runs edge-case tests and fixes gaps in place from a clean context; pass the original task verbatim). The opt-in `finish_review_gate` (`--finish-review-gate`) blocks `finish` after edits until `review-fix` has run — only when the agent itself calls `finish`, never on other stops.
 * **Custom Agent Files**: Place Markdown definitions with optional YAML frontmatter in `~/.microharness/agents/*.md` (`[global]`) or `.microharness/agents/*.md` (`[project]`, shadowing global and built-in presets):
   ```markdown
   ---

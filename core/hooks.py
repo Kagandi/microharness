@@ -19,6 +19,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,10 +50,15 @@ PYTHON_SYNTAX_HOOK_NAME = "python_syntax_diagnostics"
 DOOM_LOOP_HOOK_NAME = "doom_loop_detection"
 FINISH_VERIFICATION_HOOK_NAME = "finish_verification_gate"
 FINISH_REVIEW_HOOK_NAME = "finish_review_gate"
+REVIEW_LOOP_GUARD_HOOK_NAME = "review_loop_guard"
 DEFAULT_DOOM_LOOP_THRESHOLD: int = int(_DEFAULTS["doom_loop_threshold"])
 DEFAULT_DOOM_LOOP_THRASH_THRESHOLD: int = int(_DEFAULTS["doom_loop_thrash_threshold"])
 DEFAULT_DOOM_LOOP_REPEAT_THRESHOLD: int = int(_DEFAULTS["doom_loop_repeat_threshold"])
 DEFAULT_DOOM_LOOP_MAX_NUDGES: int = int(_DEFAULTS["doom_loop_max_nudges"])
+DEFAULT_REVIEW_LOOP_MAX_PER_TURN: int = int(_DEFAULTS["review_loop_max_per_turn"])
+DEFAULT_REVIEW_LOOP_AGENTS: tuple[str, ...] = tuple(
+    str(a).strip().lower() for a in _DEFAULTS["review_loop_agents"] if str(a).strip()
+)
 DEFAULT_FINISH_GATE_MAX_BLOCKS: int = int(_DEFAULTS["finish_gate_max_blocks"])
 DEFAULT_FINISH_REVIEW_GATE_AGENT: str = str(_DEFAULTS["finish_review_gate_agent"])
 DEFAULT_FINISH_REVIEW_GATE_MAX_BLOCKS: int = int(_DEFAULTS["finish_review_gate_max_blocks"])
@@ -1275,6 +1281,104 @@ def make_finish_review_hook(
     return Hook(name=name, event=PRE_TOOL, events=(PRE_TOOL, POST_TOOL), fn=_run)
 
 
+def _genuine_user_turn_signature(memory: Memory | None) -> tuple[int, str] | None:
+    """Returns ``(genuine_turn_count, last_genuine_user_text)`` or ``None`` without memory."""
+    if memory is None:
+        return None
+    count = 0
+    last_text = ""
+    for message in memory.messages:
+        if message.role != "user":
+            continue
+        text = render_content_text(message.content).strip()
+        if not text or text.startswith("["):
+            continue
+        count += 1
+        last_text = text
+    return (count, last_text)
+
+
+def make_review_loop_guard_hook(
+    max_per_turn: int = DEFAULT_REVIEW_LOOP_MAX_PER_TURN,
+    *,
+    agents: Sequence[str] = DEFAULT_REVIEW_LOOP_AGENTS,
+    name: str = REVIEW_LOOP_GUARD_HOOK_NAME,
+) -> Hook:
+    """Caps review subagent passes per genuine user turn so reviews cannot spin indefinitely.
+
+    The counter resets on every ``pre_turn`` and whenever a new genuine user message
+    appears in ``Memory``, so long multi-turn interactive sessions can run fresh reviews
+    on subsequent user requests without ever hitting a session-wide ceiling.
+    """
+    if isinstance(max_per_turn, bool) or not isinstance(max_per_turn, int) or max_per_turn < 0:
+        raise ValueError(f"Unsupported review-loop max_per_turn: {max_per_turn!r}. Must be >= 0.")
+    if isinstance(agents, (str, bytes)) or not isinstance(agents, Sequence):
+        raise ValueError(f"Unsupported review-loop agents: {agents!r}. Expected sequence of names.")
+    normalized_agents: list[str] = []
+    for raw in agents:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(
+                f"Unsupported review-loop agent entry: {raw!r}. Must be a non-empty string."
+            )
+        token = raw.strip().lower()
+        if token not in normalized_agents:
+            normalized_agents.append(token)
+    if not normalized_agents:
+        raise ValueError("review-loop agents must contain at least one subagent name.")
+    target_agents = tuple(normalized_agents)
+
+    def _run(ctx: HookContext) -> HookDecision | None:
+        state = ctx.state.setdefault(
+            name,
+            {
+                "reviews_in_turn": 0,
+                "turn_sig": None,
+                "lock": threading.Lock(),
+            },
+        )
+        lock: threading.Lock = state["lock"]
+        with lock:
+            if ctx.event == PRE_TURN:
+                state["reviews_in_turn"] = 0
+                state["turn_sig"] = _genuine_user_turn_signature(ctx.memory)
+                return None
+
+            if ctx.tool_name != "subagent" or not any(
+                _invokes_review_agent(ctx.tool_args, agent_name) for agent_name in target_agents
+            ):
+                return None
+
+            sig = _genuine_user_turn_signature(ctx.memory)
+            if sig is not None:
+                if state["turn_sig"] is not None and sig != state["turn_sig"]:
+                    state["reviews_in_turn"] = 0
+                state["turn_sig"] = sig
+
+            if ctx.event == POST_TOOL:
+                code = 0 if ctx.exit_code is None else int(ctx.exit_code)
+                if code == 0:
+                    state["reviews_in_turn"] += 1
+                return None
+
+            if (
+                ctx.event == PRE_TOOL
+                and max_per_turn > 0
+                and state["reviews_in_turn"] >= max_per_turn
+            ):
+                return HookDecision(
+                    block=True,
+                    message=(
+                        f"[Review loop guard] Already completed {state['reviews_in_turn']} review "
+                        f"pass(es) in the current user turn (limit: {max_per_turn}). Do not "
+                        "re-invoke the review subagent again this turn; resolve any remaining "
+                        "valid issues directly, verify with tests/checks, and finish or respond."
+                    ),
+                )
+            return None
+
+    return Hook(name=name, event=PRE_TOOL, events=(PRE_TURN, PRE_TOOL, POST_TOOL), fn=_run)
+
+
 def build_default_hooks() -> list[Hook]:
     """Returns built-in default hooks registered on new harnesses and registries."""
     return [
@@ -1287,6 +1391,7 @@ def build_default_hooks() -> list[Hook]:
             only_on_success=True,
         ),
         make_doom_loop_hook(),
+        make_review_loop_guard_hook(),
     ]
 
 
@@ -1507,6 +1612,15 @@ def build_hook_registry(
                     model=spec.get("model", DEFAULT_FINISH_REVIEW_GATE_MODEL),
                     effort=spec.get("effort", DEFAULT_FINISH_REVIEW_GATE_EFFORT),
                     max_cost_usd=spec.get("max_cost_usd", DEFAULT_FINISH_REVIEW_GATE_MAX_COST_USD),
+                )
+            )
+            return
+
+        if name == REVIEW_LOOP_GUARD_HOOK_NAME and "command" not in spec and "fn" not in spec:
+            registry.register(
+                make_review_loop_guard_hook(
+                    max_per_turn=spec.get("max_per_turn", DEFAULT_REVIEW_LOOP_MAX_PER_TURN),
+                    agents=spec.get("agents", DEFAULT_REVIEW_LOOP_AGENTS),
                 )
             )
             return

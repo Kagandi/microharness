@@ -190,6 +190,20 @@ class TestSubagentParsingAndDiscovery(unittest.TestCase):
             self.assertEqual(agents["explore"].scope, "builtin")
             self.assertEqual(agents["worker"].scope, "builtin")
             self.assertEqual(agents["review-fix"].scope, "builtin")
+            self.assertTrue(BUILTIN_SUBAGENTS["reviewer"].read_only)
+            self.assertEqual(
+                BUILTIN_SUBAGENTS["reviewer"].tools, ("read_file", "grep", "glob", "git_read")
+            )
+            self.assertIn(
+                "Requirement-by-Requirement Coverage Matrix",
+                BUILTIN_SUBAGENTS["reviewer"].system_prompt,
+            )
+            self.assertIn("VERDICT: CLEAN", BUILTIN_SUBAGENTS["reviewer"].system_prompt)
+            self.assertIn("VERDICT: ISSUES_FOUND", BUILTIN_SUBAGENTS["reviewer"].system_prompt)
+            self.assertIn("Do NOT modify any files", BUILTIN_SUBAGENTS["reviewer"].system_prompt)
+            self.assertIn(
+                "Missing Verification Probes", BUILTIN_SUBAGENTS["reviewer"].system_prompt
+            )
             self.assertFalse(agents["review-fix"].read_only)
             self.assertEqual(
                 agents["review-fix"].tools,
