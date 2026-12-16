@@ -696,7 +696,7 @@ Fast dev prompt.
             "plan-explore-workers": ({"explore", "worker"}, set()),
             "single-agent": (set(), set()),
             "skilled-solo": (
-                {"review-fix"},
+                set(),
                 {"adversarial-tests", "self-review", "spec-contract"},
             ),
         }
@@ -712,23 +712,36 @@ Fast dev prompt.
             self.assertEqual(subagents, expected_subagents)
             self.assertEqual(skills, expected_skills)
 
+        main_reviewer = load_preset(examples_dir / "main-reviewer", scope="path")
+        preset_reviewer = discover_preset_subagents(main_reviewer)["reviewer"]
+        from core.subagents import REVIEWER_SYSTEM_PROMPT
+
+        self.assertEqual(preset_reviewer.system_prompt, REVIEWER_SYSTEM_PROMPT)
+        self.assertTrue(preset_reviewer.read_only)
+        self.assertEqual(preset_reviewer.tools, ("read_file", "grep", "glob", "git_read"))
+        self.assertIn("verbatim", main_reviewer.system_prompt.lower())
+
         skilled_solo = load_preset(examples_dir / "skilled-solo", scope="path")
         self.assertNotIn("model", skilled_solo.config)
         self.assertTrue(skilled_solo.config["finish_verification_gate"])
         self.assertTrue(skilled_solo.config["finish_gate_require_unfiltered"])
         self.assertFalse(skilled_solo.config.get("finish_review_gate", False))
-        self.assertEqual(
-            skilled_solo.tools, ("bash", "read_file", "write_file", "edit_file", "subagent")
+        self.assertEqual(skilled_solo.tools, ("bash", "read_file", "write_file", "edit_file"))
+        hy4_skilled = load_preset(examples_dir / "hy4-skilled", scope="path")
+        skilled_solo_skills = discover_preset_skills(skilled_solo)
+        hy4_skilled_skills = discover_preset_skills(hy4_skilled)
+        for skill_name in ("spec-contract", "adversarial-tests", "self-review"):
+            self.assertEqual(
+                skilled_solo_skills[skill_name].content,
+                hy4_skilled_skills[skill_name].content,
+            )
+        self.assertIn(
+            "Clause-by-Clause Coverage Matrix", skilled_solo_skills["spec-contract"].content
         )
-        review_fix = discover_preset_subagents(skilled_solo)["review-fix"]
-        from core.subagents import REVIEW_FIX_SYSTEM_PROMPT
-
-        self.assertEqual(review_fix.system_prompt, REVIEW_FIX_SYSTEM_PROMPT)
-        self.assertFalse(review_fix.read_only)
-        self.assertEqual(
-            review_fix.tools,
-            ("read_file", "write_file", "edit_file", "bash", "grep", "glob", "git_read"),
-        )
+        self.assertIn("limit+1", skilled_solo_skills["adversarial-tests"].content)
+        self.assertIn("zero-width", skilled_solo_skills["adversarial-tests"].content.lower())
+        self.assertIn("Non-Colliding", skilled_solo_skills["adversarial-tests"].content)
+        self.assertIn("Coverage-Matrix Spec Audit", skilled_solo_skills["self-review"].content)
         skilled_harness = Harness(
             model=MockModel([("ok", [])]),
             workspace_dir=self.workspace,
@@ -743,11 +756,9 @@ Fast dev prompt.
         skilled_tools = skilled_harness._init_tools(skilled_env)
         self.assertEqual(
             set(skilled_tools._tools.keys()),
-            {"bash", "read_file", "write_file", "edit_file", "subagent"},
+            {"bash", "read_file", "write_file", "edit_file"},
         )
-        subagent_tool = skilled_tools.get("subagent")
-        self.assertIsNotNone(subagent_tool)
-        self.assertEqual(set(subagent_tool.subagents.keys()), {"review-fix"})  # type: ignore[union-attr]
+        self.assertIsNone(skilled_tools.get("subagent"))
 
         strict_override_dir = self.global_dir / "presets" / "unfiltered-override"
         _write(

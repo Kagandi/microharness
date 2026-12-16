@@ -1520,6 +1520,180 @@ class TestGenericHooks(unittest.TestCase):
         self.assertEqual(cli_harness.finish_review_gate_max_cost_usd, 0.5)
         self.assertEqual(cli_harness.finish_review_gate_model, "cli/model")
 
+    def test_review_loop_guard_caps_per_turn_and_resets_across_interactive_turns(self):
+        """Invariant: review_loop_guard allows up to max_per_turn successful review passes
+        within one user turn, ignores failed calls and non-review subagents, resets cleanly on
+        new user turns (both via PRE_TURN and Memory turn changes in long sessions), and
+        supports config overrides, disabling, and validation."""
+        from core.hooks import (
+            REVIEW_LOOP_GUARD_HOOK_NAME,
+            HookContext,
+            build_hook_registry,
+            make_review_loop_guard_hook,
+        )
+        from core.types import Message
+
+        # Registered by default in HookRegistry.with_defaults()
+        default_reg = HookRegistry.with_defaults()
+        self.assertIn(REVIEW_LOOP_GUARD_HOOK_NAME, default_reg)
+
+        # Validation rejects invalid max_per_turn and empty/invalid agents
+        for bad_limit in (-1, True, "2"):
+            with self.assertRaises(ValueError):
+                make_review_loop_guard_hook(max_per_turn=bad_limit)  # type: ignore[arg-type]
+        for bad_agents in ([], [""], "reviewer", [123]):
+            with self.assertRaises(ValueError):
+                make_review_loop_guard_hook(agents=bad_agents)  # type: ignore[arg-type]
+
+        hook = make_review_loop_guard_hook(max_per_turn=2)
+        mem = Memory(system_prompt="sys", user_prompt="Turn 1: implement feature A")
+        state: dict = {}
+
+        # Start Turn 1
+        self.assertIsNone(hook.fn(HookContext(event=PRE_TURN, memory=mem, state=state)))
+
+        # Non-review subagent (explore) is never blocked
+        for _ in range(4):
+            self.assertIsNone(
+                hook.fn(
+                    HookContext(
+                        event=PRE_TOOL,
+                        tool_name="subagent",
+                        tool_args={"agent": "explore", "task": "find files"},
+                        memory=mem,
+                        state=state,
+                    )
+                )
+            )
+            self.assertIsNone(
+                hook.fn(
+                    HookContext(
+                        event=POST_TOOL,
+                        tool_name="subagent",
+                        tool_args={"agent": "explore", "task": "find files"},
+                        exit_code=0,
+                        memory=mem,
+                        state=state,
+                    )
+                )
+            )
+
+        # Failed reviewer call (exit_code=1) does not consume the budget
+        self.assertIsNone(
+            hook.fn(
+                HookContext(
+                    event=PRE_TOOL,
+                    tool_name="subagent",
+                    tool_args={"agent": "reviewer", "task": "spec"},
+                    memory=mem,
+                    state=state,
+                )
+            )
+        )
+        self.assertIsNone(
+            hook.fn(
+                HookContext(
+                    event=POST_TOOL,
+                    tool_name="subagent",
+                    tool_args={"agent": "reviewer", "task": "spec"},
+                    exit_code=1,
+                    memory=mem,
+                    state=state,
+                )
+            )
+        )
+
+        # Pass 1 and Pass 2 succeed (Pass 2 via tasks batch form)
+        for args in (
+            {"agent": "reviewer", "task": "spec"},
+            {"tasks": [{"agent": "review-fix", "task": "spec"}]},
+        ):
+            self.assertIsNone(
+                hook.fn(
+                    HookContext(
+                        event=PRE_TOOL,
+                        tool_name="subagent",
+                        tool_args=args,
+                        memory=mem,
+                        state=state,
+                    )
+                )
+            )
+            self.assertIsNone(
+                hook.fn(
+                    HookContext(
+                        event=POST_TOOL,
+                        tool_name="subagent",
+                        tool_args=args,
+                        exit_code=0,
+                        memory=mem,
+                        state=state,
+                    )
+                )
+            )
+
+        # Harness nudge (bracket-prefixed user message) does NOT reset the turn counter
+        mem.messages.append(Message(role="user", content="[Verification gate] Run tests"))
+        blocked = hook.fn(
+            HookContext(
+                event=PRE_TOOL,
+                tool_name="subagent",
+                tool_args={"agent": "reviewer", "task": "spec"},
+                memory=mem,
+                state=state,
+            )
+        )
+        self.assertIsNotNone(blocked)
+        assert blocked is not None
+        self.assertTrue(blocked.block)
+        self.assertIn("2 review pass(es)", blocked.message)
+
+        # New genuine user turn in a long session resets counter even via Memory alone
+        mem.add_user("Turn 2: now implement feature B")
+        self.assertIsNone(
+            hook.fn(
+                HookContext(
+                    event=PRE_TOOL,
+                    tool_name="subagent",
+                    tool_args={"agent": "reviewer", "task": "spec B"},
+                    memory=mem,
+                    state=state,
+                )
+            )
+        )
+        self.assertIsNone(
+            hook.fn(
+                HookContext(
+                    event=POST_TOOL,
+                    tool_name="subagent",
+                    tool_args={"agent": "reviewer", "task": "spec B"},
+                    exit_code=0,
+                    memory=mem,
+                    state=state,
+                )
+            )
+        )
+
+        # PRE_TURN also resets counter cleanly (even if memory wasn't mutated directly)
+        self.assertIsNone(hook.fn(HookContext(event=PRE_TURN, memory=mem, state=state)))
+        self.assertEqual(state[REVIEW_LOOP_GUARD_HOOK_NAME]["reviews_in_turn"], 0)
+
+        # Spec override & disabled_hooks wiring
+        custom_reg = build_hook_registry(
+            hook_specs=[
+                {
+                    "event": PRE_TOOL,
+                    "name": REVIEW_LOOP_GUARD_HOOK_NAME,
+                    "max_per_turn": 1,
+                    "agents": ["auditor"],
+                }
+            ]
+        )
+        custom_hook = custom_reg.get(REVIEW_LOOP_GUARD_HOOK_NAME)
+        self.assertIsNotNone(custom_hook)
+        disabled_reg = build_hook_registry(disabled_hooks=[REVIEW_LOOP_GUARD_HOOK_NAME])
+        self.assertNotIn(REVIEW_LOOP_GUARD_HOOK_NAME, disabled_reg)
+
 
 if __name__ == "__main__":
     unittest.main()
