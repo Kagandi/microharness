@@ -176,33 +176,39 @@ Recorded runs from `~/.microharness/experiments.csv` under Docker sandboxing (`-
 <!-- BENCHMARK_RESULTS:START -->
 | Run | Version | Model | Preset | Pass Rate | pass@k / pass^k | Mean Score | Steps | Duration | Cache Hit | Cost |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `exp-hy4-skilled-v0123` | `0.1.23` | `tencent/hy4-flash` (`high`) | `hy4-skilled` | **12/15 (80.00%)** | — | `0.9955` | `1236` | 4.26h (15346s) | `97.6%` | — |
-| `exp-hy4-solo-v0123` | `0.1.23` | `tencent/hy4-flash` (`high`) | `hy4-solo` | **10/15 (66.67%)** | — | `0.9918` | `1500` | 3.18h (11437s) | `97.6%` | — |
 | `deepseek-flash-suite` | pre-`0.1.22` | `deepseek-flash` (`high`) | — | **11/16 (68.75%)** | — | `0.8683` | `1868` | 4.36h (15687s) | `98.1%` | — |
+| `hy4-v0.1.20` | pre-`0.1.22` | `tencent/hy4-flash` (`high`) | — | **9/15 (60.00%)** | — | `0.9818` | `1730` | 6.57h (23665s) | `96.5%` | — |
+| `deepseek-v4.1-v0.1.20` | pre-`0.1.22` | `deepseek/deepseek-v4.1-flash` (`high`) | — | **10/15 (66.67%)** | — | `0.9309` | `2178` | 5.85h (21057s) | `99.0%` | — |
+| `hy4-skilled-v0.1.22` | `0.1.22` | `tencent/hy4-flash` (`high`) | `hy4-skilled` | **7/15 (46.67%)** | — | `0.9773` | `1238` | 3.93h (14154s) | `97.4%` | — |
+| `exp-hy4-solo-v0123` | `0.1.23` | `tencent/hy4-flash` (`high`) | `hy4-solo` | **10/15 (66.67%)** | — | `0.9918` | `1500` | 3.18h (11437s) | `97.6%` | — |
+| `exp-hy4-skilled-v0123` | `0.1.23` | `tencent/hy4-flash` (`high`) | `hy4-skilled` | **12/15 (80.00%)** | — | `0.9955` | `1236` | 4.26h (15346s) | `97.6%` | — |
 | `muse-ember-1.1-deepswe-mini` | `0.5.0` | `meta/muse-ember-1.1` (`high`) | — | **11/15 (73.33%)** | — | `0.9967` | `1100` | 3.23h (11645s) | `80.4%` | `$0.0000` |
 | `muse-ember-1.1-skilled-solo-deepswe-mini` | `0.6.0` | `meta/muse-ember-1.1` (`high`) | `skilled-solo` | **12/15 (80.00%)** | — | `0.9981` | `1126` | 1467.0s | `85.6%` | `$0.0000` |
 | `muse-ember-1.1-skilled-solo-repeat3` | `0.6.0` | `meta/muse-ember-1.1` (`high`) | `skilled-solo` | **33/45 (73.33%)** | `80.00%` / `60.00%` | `0.9967` | `3438` | 5.41h (19463s) | `83.8%` | `$0.0000` |
+| `muse-ember-1.1-skilled-solo-v071` | `0.7.1` | `meta/muse-ember-1.1` (`high`) | `skilled-solo` | **11/15 (73.33%)** | — | `0.9986` | `1193` | 1.06h (3815s) | `96.4%` | `$0.0000` |
+| `muse-ember-1.1-skilled-solo-issue15` | `0.7.1` | `meta/muse-ember-1.1` (`high`) | `skilled-solo` | **11/15 (73.33%)** | — | `0.9972` | `1097` | 4.72h (16984s) | `95.9%` | `$0.4082` |
+| `muse-ember-1.1-main-reviewer` | `0.7.1` | `meta/muse-ember-1.1` (`high`) | `main-reviewer` | **10/15 (66.67%)** | — | `0.9308` | `1233` | 2454.0s | `96.4%` | `$0.2551` |
 
 ### Per-Task Breakdown
 
-| Task | `exp-hy4-skilled-v0123` | `exp-hy4-solo-v0123` | `deepseek-flash-suite` | `muse-ember-1.1-deepswe-mini` | `muse-ember-1.1-skilled-solo-deepswe-mini` | `muse-ember-1.1-skilled-solo-repeat3` |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `aiomonitor-task-snapshots-diff` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS |
-| `bandit-structured-nosec-directives` | PASS (1.00) | FAIL (0.99) | FAIL (1.00) | FAIL (1.00) | FAIL (0.99) | 0/3 PASS |
-| `dasel-html-document-format` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS |
-| `dynamodb-toolbox-lazy-recursive-schemas` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS |
-| `expr-try-catch-errors` | PASS (1.00) | FAIL (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 2/3 PASS |
-| `ipython-session-bundle-replay` | PASS (1.00) | FAIL (0.98) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS |
-| `koota-composite-trait-aspects` | FAIL (0.99) | PASS (1.00) | FAIL (0.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS |
-| `narwhals-rolling-window-suite` | — | — | FAIL (0.00) | — | — | — |
-| `ofetch-per-origin-circuit-breaker` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS |
-| `prometheus-transactional-reload-status` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 2/3 PASS |
-| `prometheus-typed-label-sorting` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS |
-| `scc-bounded-memory-spilling` | PASS (1.00) | PASS (1.00) | PASS (1.00) | FAIL (0.99) | FAIL (0.99) | 0/3 PASS |
-| `termenv-preserve-ansi-resets` | FAIL (0.97) | FAIL (0.99) | PASS (1.00) | FAIL (0.98) | FAIL (0.99) | 0/3 PASS |
-| `textual-kitty-key-phases` | FAIL (0.97) | FAIL (0.91) | FAIL (0.94) | FAIL (0.99) | PASS (1.00) | 2/3 PASS |
-| `valibot-recursive-schema-composition` | PASS (1.00) | PASS (1.00) | FAIL (0.96) | PASS (1.00) | PASS (1.00) | 3/3 PASS |
-| `yaegi-go-embed-directives` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS |
+| Task | `deepseek-flash-suite` | `hy4-v0.1.20` | `deepseek-v4.1-v0.1.20` | `hy4-skilled-v0.1.22` | `exp-hy4-solo-v0123` | `exp-hy4-skilled-v0123` | `muse-ember-1.1-deepswe-mini` | `muse-ember-1.1-skilled-solo-deepswe-mini` | `muse-ember-1.1-skilled-solo-repeat3` | `muse-ember-1.1-skilled-solo-v071` | `muse-ember-1.1-skilled-solo-issue15` | `muse-ember-1.1-main-reviewer` |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `aiomonitor-task-snapshots-diff` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS | PASS (1.00) | PASS (1.00) | PASS (1.00) |
+| `bandit-structured-nosec-directives` | FAIL (1.00) | FAIL (0.99) | FAIL (1.00) | FAIL (1.00) | FAIL (0.99) | PASS (1.00) | FAIL (1.00) | FAIL (0.99) | 0/3 PASS | FAIL (1.00) | FAIL (0.99) | FAIL (0.99) |
+| `dasel-html-document-format` | PASS (1.00) | PASS (1.00) | PASS (1.00) | FAIL (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS | PASS (1.00) | PASS (1.00) | PASS (1.00) |
+| `dynamodb-toolbox-lazy-recursive-schemas` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS | PASS (1.00) | PASS (1.00) | PASS (1.00) |
+| `expr-try-catch-errors` | PASS (1.00) | FAIL (1.00) | FAIL (1.00) | PASS (1.00) | FAIL (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 2/3 PASS | FAIL (1.00) | PASS (1.00) | FAIL (1.00) |
+| `ipython-session-bundle-replay` | PASS (1.00) | FAIL (0.93) | PASS (1.00) | PASS (1.00) | FAIL (0.98) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS | PASS (1.00) | PASS (1.00) | PASS (1.00) |
+| `koota-composite-trait-aspects` | FAIL (0.00) | PASS (1.00) | PASS (1.00) | FAIL (0.98) | PASS (1.00) | FAIL (0.99) | PASS (1.00) | PASS (1.00) | 3/3 PASS | PASS (1.00) | PASS (1.00) | PASS (1.00) |
+| `narwhals-rolling-window-suite` | FAIL (0.00) | — | — | — | — | — | — | — | — | — | — | — |
+| `ofetch-per-origin-circuit-breaker` | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS | PASS (1.00) | PASS (1.00) | PASS (1.00) |
+| `prometheus-transactional-reload-status` | PASS (1.00) | FAIL (0.82) | PASS (1.00) | FAIL (0.82) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 2/3 PASS | PASS (1.00) | PASS (1.00) | PASS (1.00) |
+| `prometheus-typed-label-sorting` | PASS (1.00) | PASS (1.00) | PASS (1.00) | FAIL (0.96) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS | PASS (1.00) | PASS (1.00) | PASS (1.00) |
+| `scc-bounded-memory-spilling` | PASS (1.00) | PASS (1.00) | FAIL (0.99) | PASS (1.00) | PASS (1.00) | PASS (1.00) | FAIL (0.99) | FAIL (0.99) | 0/3 PASS | FAIL (0.99) | FAIL (0.99) | FAIL (0.99) |
+| `termenv-preserve-ansi-resets` | PASS (1.00) | FAIL (0.99) | FAIL (0.98) | FAIL (0.93) | FAIL (0.99) | FAIL (0.97) | FAIL (0.98) | FAIL (0.99) | 0/3 PASS | FAIL (0.99) | FAIL (0.99) | FAIL (0.98) |
+| `textual-kitty-key-phases` | FAIL (0.94) | FAIL (0.99) | PASS (1.00) | FAIL (0.99) | FAIL (0.91) | FAIL (0.97) | FAIL (0.99) | PASS (1.00) | 2/3 PASS | PASS (1.00) | FAIL (0.99) | PASS (1.00) |
+| `valibot-recursive-schema-composition` | FAIL (0.96) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS | PASS (1.00) | PASS (1.00) | PASS (1.00) |
+| `yaegi-go-embed-directives` | PASS (1.00) | PASS (1.00) | FAIL (0.00) | FAIL (0.98) | PASS (1.00) | PASS (1.00) | PASS (1.00) | PASS (1.00) | 3/3 PASS | PASS (1.00) | PASS (1.00) | FAIL (0.00) |
 <!-- BENCHMARK_RESULTS:END -->
 
 ### Cost & Token Economics
@@ -215,6 +221,8 @@ Published `DeepSWE-mini` runs prioritize affordable fast models over flagship pr
 - **`muse-ember-1.1-deepswe-mini`** (`meta/muse-ember-1.1`, bare default, Vercel AI Gateway `$0/$0`): **`$0.0000` actual** (`$4.4323` counterfactual at `meta/muse-ember` rates `$0.10/$0.004/$0.50`) across 15 tasks (`11/15`, `139.18M` prompt tokens, `80.4%` cached, `2.52M` completion tokens, `1,100` steps).
 - **`muse-ember-1.1-skilled-solo-deepswe-mini`** (`meta/muse-ember-1.1`, [`skilled-solo`](presets.md#reference-benchmark-presets-examplespresets) on `main` `f5d35e4`, `--jobs 2`, Vercel AI Gateway `$0/$0`): **`$0.0000` actual** (`$2.5899` counterfactual at `$0.10/$0.004/$0.50`, `-41.6%` vs. bare) across 15 tasks, lifting pass rate to **`12/15 (80.00%)`** with the highest mean score (`0.9981`), cutting completion tokens by **`65.8%`** (`2.52M -> 863.1k`, including `1.71M -> 63.2k` with `0` compactions on `yaegi-go-embed-directives`), and lifting cache hit rate from `80.4%` to **`85.6%`** (`120.81M` prompt tokens, `1,126` steps). *(Table duration `1467.0s` reflects the final `--resume` pass for the last 2 tasks; cumulative per-task execution time across all 15 tasks was `11,352s` under `--jobs 2`.)*
 - **`muse-ember-1.1-skilled-solo-repeat3`** (`meta/muse-ember-1.1`, [`skilled-solo`](presets.md#reference-benchmark-presets-examplespresets) on `main` `0251ff2`, `--jobs 2 --repeat 3`, Vercel AI Gateway `$0/$0`): **`$0.0000` actual** (`$2.7108` counterfactual per 15-task sweep, `-38.8%` vs. bare) across 45 trials (`15 tasks × 3`), averaging **`11.00/15 (73.33%)`** per sweep (**`33/45`**, **`pass@3: 80.00%`**, **`pass^3: 60.00%`**, `0.9967` mean score; individual sweeps `12/15`, `10/15`, `11/15`) at **`1,146.0` steps**, **`116.28M` prompt tokens**, **`83.8%` cache hit**, and **`874.3k` completion tokens** per sweep (`-65.4%` output tokens vs. `0.5.0` bare). Across repeats, `9/15` tasks passed `3/3`, `3/15` passed `2/3` (`expr-try-catch-errors`, `prometheus-transactional-reload-status`, `textual-kitty-key-phases`), and `3/15` failed `0/3` (`bandit-structured-nosec-directives`, `scc-bounded-memory-spilling`, `termenv-preserve-ansi-resets`).
+- **`muse-ember-1.1-skilled-solo-v071` & `muse-ember-1.1-skilled-solo-issue15`** (`meta/muse-ember-1.1`, `v0.7.1` `skilled-solo` + `review-fix`): both 15-task sweeps averaged **`11/15 (73.33%)`** (`0.9986` / `0.9972` mean score; `1,193` parent + `659` subagent steps, `179.89M` prompt / `1.38M` completion tokens, `96.4%` cache hit, `$0.0000` promo in `v071`; `1,097` parent + `531` subagent steps, `155.61M` prompt / `1.29M` completion tokens, `95.9%` cache hit, `$0.4082` in `issue15` after Vercel transitioned `muse-ember-1.1` to paid pricing mid-cohort).
+- **`muse-ember-1.1-main-reviewer`** (`meta/muse-ember-1.1` bare main + `tencent/hy4-flash` `reviewer`, `v0.7.1`): **`10/15 (66.67%)`** (`0.9308` mean score, `1,233` parent + `407` subagent steps, `152.04M` prompt / `1.33M` completion tokens, `96.4%` cache hit, `$0.2551` actual `hy4-flash` spend; see the [Issue #15 Case Study](#issue-15-case-study-req-by-req-verification-skills-vs-same-model-vs-cross-model) below).
 
 ### Issue #15 Case Study: Req-by-Req Verification (Skills vs. Same-Model vs. Cross-Model)
 
@@ -270,16 +278,6 @@ After completing a new benchmark sweep, regenerate the summary/per-task tables a
 ```bash
 uv run microharness experiments export \
   --suite DeepSWE-mini \
-  --run exp-hy4-skilled-v0123 \
-  --run exp-hy4-solo-v0123 \
-  --run deepseek-flash-suite \
-  --run muse-ember-1.1-deepswe-mini \
-  --run muse-ember-1.1-skilled-solo-deepswe-mini \
-  --run muse-ember-1.1-skilled-solo-repeat3 \
-  --write docs/benchmarks.md
-
-uv run microharness experiments export \
-  --suite DeepSWE-mini \
   --min-tasks 15 \
   --run deepseek-flash-suite \
   --run "hy4-v0.1.20=batch1-v0.1.20-hy4-deepseek,batch2-v0.1.20-hy4-deepseek,batch3-v0.1.20-hy4-deepseek" \
@@ -290,6 +288,10 @@ uv run microharness experiments export \
   --run muse-ember-1.1-deepswe-mini \
   --run muse-ember-1.1-skilled-solo-deepswe-mini \
   --run muse-ember-1.1-skilled-solo-repeat3 \
+  --run muse-ember-1.1-skilled-solo-v071 \
+  --run "muse-ember-1.1-skilled-solo-issue15=muse-ember-1.1-skilled-solo-issue15,muse-ember-1.1-skilled-solo-issue15-rest" \
+  --run muse-ember-1.1-main-reviewer \
+  --write docs/benchmarks.md \
   --write-svg docs/assets/deepswe_progression.svg
 ```
 
