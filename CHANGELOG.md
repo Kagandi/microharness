@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-16
+
 ### Changed
 - **Requirement-by-requirement verification in `reviewer`, `skilled-solo` / `hy4-skilled` skills, & per-turn `review_loop_guard` (`core/subagents.py`, `core/hooks.py`, `core/defaults.json`, `examples/presets/main-reviewer/`, `examples/presets/skilled-solo/`, `examples/presets/hy4-skilled/`, `docs/`, `tests/`):**
   - Updated `REVIEWER_SYSTEM_PROMPT` and `examples/presets/main-reviewer/` (`subagents/reviewer.md` and `agent.md`, #15) to decompose specifications into a sentence-by-sentence coverage matrix (`VERIFIED` / `DEFECT` / `UNTESTED`), inspect committed branch diffs alongside working-tree changes via `git_read`, audit numeric/zero-width boundaries, early-return/fast-path resets, typed error identity, sibling/baseline parity, and test name collisions, emit `VERDICT: CLEAN|ISSUES_FOUND` with concrete missing verification probes (without failing `VERDICT` solely on uncommitted git state), pass the original task verbatim, and avoid unbounded re-review loops.
