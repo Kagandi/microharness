@@ -695,6 +695,7 @@ Fast dev prompt.
             "main-reviewer": ({"reviewer"}, set()),
             "plan-explore-workers": ({"explore", "worker"}, set()),
             "single-agent": (set(), set()),
+            "solo": (set(), set()),
             "skilled-solo": (
                 set(),
                 {"adversarial-tests", "self-review", "spec-contract"},
@@ -720,6 +721,16 @@ Fast dev prompt.
         self.assertTrue(preset_reviewer.read_only)
         self.assertEqual(preset_reviewer.tools, ("read_file", "grep", "glob", "git_read"))
         self.assertIn("verbatim", main_reviewer.system_prompt.lower())
+
+        solo = load_preset(examples_dir / "solo", scope="path")
+        self.assertNotIn("model", solo.config)
+        self.assertFalse(solo.config.get("finish_verification_gate", False))
+        self.assertFalse(solo.config.get("finish_review_gate", False))
+        self.assertFalse(solo.include_builtin_subagents)
+        self.assertFalse(solo.inherit_global)
+        self.assertFalse(solo.inherit_project)
+        self.assertEqual(solo.tools, ("bash", "read_file", "write_file", "edit_file"))
+        self.assertIsNone(solo.system_prompt)
 
         skilled_solo = load_preset(examples_dir / "skilled-solo", scope="path")
         self.assertNotIn("model", skilled_solo.config)

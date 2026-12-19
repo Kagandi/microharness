@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Model-agnostic `solo` preset (`examples/presets/solo/`, `benchmarks/experiments.py`, `docs/presets.md`, `README.md`, `tests/`):** Added `examples/presets/solo/agent.md` as the clean model-agnostic isolated solo baseline (no hardcoded `model:`, no skills, no subagents, no finish gate, `tools: [bash, read_file, write_file, edit_file]`, `include_tool_docs: false`), and updated chart label formatting in `benchmarks/experiments.py` to treat `solo` alongside legacy `hy4-solo`.
+
 ## [0.8.0] - 2026-12-16
 
 ### Changed
