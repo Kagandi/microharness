@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from core.auth_store import AUTH_TYPE_OAUTH, get_auth_record, save_auth_record
+from core.defaults import load_defaults
 from core.plugins import PluginContext, PluginContribution
 from core.protocols import ModelCancelledError, StreamCallback
 from core.providers import PROVIDER_ALIASES, Connection
@@ -37,6 +38,57 @@ from core.types import (
 from core.usage import UsageTelemetry
 
 _EMPTY_TOOL_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}}
+_UNCACHEABLE_BLOCK_TYPES: frozenset[str] = frozenset({"thinking", "redacted_thinking"})
+
+
+def _strict_non_negative_int(value: Any) -> int | None:
+    """Returns ``value`` only when it is a genuine non-negative int (never bool/float/str)."""
+    return value if type(value) is int and value >= 0 else None
+
+
+def _last_cacheable_block_index(blocks: Any) -> int | None:
+    """Returns the index of the last Anthropic content block eligible for ``cache_control``."""
+    if not isinstance(blocks, list):
+        return None
+    for idx in range(len(blocks) - 1, -1, -1):
+        block = blocks[idx]
+        if not isinstance(block, dict):
+            continue
+        block_type = block.get("type")
+        if block_type in _UNCACHEABLE_BLOCK_TYPES:
+            continue
+        if block_type == "text":
+            text = block.get("text")
+            if not isinstance(text, str) or not text:
+                continue
+        return idx
+    return None
+
+
+def _select_rolling_anthropic_indices(
+    built_messages: list[dict[str, Any]],
+    budget: int,
+) -> list[tuple[int, int]]:
+    """Selects up to ``budget`` ``(message_idx, block_idx)`` pairs for rolling breakpoints.
+
+    Marks the last cacheable block of recent ``user`` turns (which carry user
+    prompts and merged ``tool_result`` batches). If the conversation ends on a
+    cacheable ``assistant`` turn, that trailing turn is also included.
+    """
+    if budget <= 0 or not built_messages:
+        return []
+    candidates: list[tuple[int, int]] = []
+    for idx, msg in enumerate(built_messages):
+        if msg.get("role") != "user":
+            continue
+        block_idx = _last_cacheable_block_index(msg.get("content"))
+        if block_idx is not None:
+            candidates.append((idx, block_idx))
+    if built_messages[-1].get("role") == "assistant":
+        tail_block_idx = _last_cacheable_block_index(built_messages[-1].get("content"))
+        if tail_block_idx is not None:
+            candidates.append((len(built_messages) - 1, tail_block_idx))
+    return candidates[-budget:]
 
 
 def _post_json(
@@ -632,6 +684,29 @@ class ClaudeMessagesModel(UsageTelemetry):
         )
         self._record: dict[str, Any] = dict(connection.auth_record or {})
         self._init_cache_telemetry(cache_ttl)
+        core_defaults = load_defaults()
+        raw_max_bp = self._settings.get("claude_cache_max_breakpoints")
+        if raw_max_bp is None:
+            self.cache_max_breakpoints: int = int(core_defaults["cache_max_breakpoints"])
+        else:
+            parsed_max_bp = _strict_non_negative_int(raw_max_bp)
+            if parsed_max_bp is None:
+                raise ValueError(
+                    f"Unsupported claude_cache_max_breakpoints: {raw_max_bp!r}. "
+                    "Must be an integer >= 0."
+                )
+            self.cache_max_breakpoints = parsed_max_bp
+        raw_rolling_bp = self._settings.get("claude_cache_rolling_breakpoints")
+        if raw_rolling_bp is None:
+            self.cache_rolling_breakpoints: int = int(core_defaults["cache_rolling_breakpoints"])
+        else:
+            parsed_rolling_bp = _strict_non_negative_int(raw_rolling_bp)
+            if parsed_rolling_bp is None:
+                raise ValueError(
+                    f"Unsupported claude_cache_rolling_breakpoints: {raw_rolling_bp!r}. "
+                    "Must be an integer >= 0."
+                )
+            self.cache_rolling_breakpoints = parsed_rolling_bp
         self._reasoning_effort = reasoning_effort
         self._deadline: float | None = None
         self._cancel_probe: Callable[[], bool] | None = None
@@ -707,6 +782,7 @@ class ClaudeMessagesModel(UsageTelemetry):
     def _build_payload(
         self, messages: list[Message], tools: list[dict[str, Any]]
     ) -> dict[str, Any]:
+        used_breakpoints = 0
         system_blocks: list[dict[str, Any]] = []
         spoof = str(self._settings.get("claude_system_spoof") or "").strip()
         if spoof:
@@ -719,22 +795,44 @@ class ClaudeMessagesModel(UsageTelemetry):
                     system_chunks.append(text)
         if system_chunks:
             system_blocks.append({"type": "text", "text": "\n\n".join(system_chunks)})
-        if self.cache_ttl and len(system_blocks) > 1:
+        if self.cache_ttl and system_chunks and used_breakpoints < self.cache_max_breakpoints:
             system_blocks[-1]["cache_control"] = _cache_control(self.cache_ttl)
+            used_breakpoints += 1
+
+        converted_tools = _convert_tools(tools)
+        if converted_tools and self.cache_ttl and used_breakpoints < self.cache_max_breakpoints:
+            converted_tools[-1]["cache_control"] = _cache_control(self.cache_ttl)
+            used_breakpoints += 1
+
+        built_messages = _build_messages(messages, supports_vision=self.supports_vision)
+        if (
+            self.cache_ttl
+            and built_messages
+            and self.cache_rolling_breakpoints > 0
+            and used_breakpoints < self.cache_max_breakpoints
+        ):
+            rolling_budget = min(
+                self.cache_rolling_breakpoints,
+                self.cache_max_breakpoints - used_breakpoints,
+            )
+            for msg_idx, block_idx in _select_rolling_anthropic_indices(
+                built_messages, rolling_budget
+            ):
+                built_messages[msg_idx]["content"][block_idx]["cache_control"] = _cache_control(
+                    self.cache_ttl
+                )
+                used_breakpoints += 1
 
         payload: dict[str, Any] = {
             "model": self.model,
             "max_tokens": int(self._settings["claude_max_tokens"]),
-            "messages": _build_messages(messages, supports_vision=self.supports_vision)
+            "messages": built_messages
             or [{"role": "user", "content": [{"type": "text", "text": "Continue."}]}],
             "stream": True,
         }
         if system_blocks:
             payload["system"] = system_blocks
-        converted_tools = _convert_tools(tools)
         if converted_tools:
-            if self.cache_ttl:
-                converted_tools[-1]["cache_control"] = _cache_control(self.cache_ttl)
             payload["tools"] = converted_tools
             payload["tool_choice"] = {"type": "auto"}
         if self._supports_adaptive_thinking():

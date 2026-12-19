@@ -180,6 +180,11 @@ strip_json_comments = config.strip_json_comments
 
 _MODEL_METADATA_TIMEOUT_S: float = float(_DEFAULTS["model_metadata_timeout"])
 DEFAULT_MODEL_TIMEOUT_S: float = float(_DEFAULTS["model_timeout"])
+DEFAULT_CACHE_MAX_BREAKPOINTS: int = int(_DEFAULTS["cache_max_breakpoints"])
+DEFAULT_CACHE_ROLLING_BREAKPOINTS: int = int(_DEFAULTS["cache_rolling_breakpoints"])
+DEFAULT_OPENAI_BREAKPOINT_ROLLING_BREAKPOINTS: int = int(
+    _DEFAULTS["openai_breakpoint_rolling_breakpoints"]
+)
 DEFAULT_STREAM_NO_TOOL_MAX_CHARS: int = int(_DEFAULTS["stream_no_tool_max_chars"])
 DEFAULT_STREAM_REPETITION_MIN_CHARS: int = int(_DEFAULTS["stream_repetition_min_chars"])
 DEFAULT_STREAM_REPETITION_WINDOW_CHARS: int = int(_DEFAULTS["stream_repetition_window_chars"])
@@ -203,6 +208,123 @@ _CONTEXT_WINDOW_KEYS: tuple[str, ...] = (
 def _strict_positive_int(value: Any) -> int | None:
     """Returns ``value`` only when it is a genuine positive int (never bool/float/str)."""
     return value if type(value) is int and value > 0 else None
+
+
+def _strict_non_negative_int(value: Any) -> int | None:
+    """Returns ``value`` only when it is a genuine non-negative int (never bool/float/str)."""
+    return value if type(value) is int and value >= 0 else None
+
+
+def _anthropic_cache_control(cache_ttl: str) -> dict[str, Any]:
+    """Builds an Anthropic ephemeral ``cache_control`` block for ``cache_ttl``."""
+    ctrl: dict[str, Any] = {"type": "ephemeral"}
+    if cache_ttl == "1h":
+        ctrl["ttl"] = "1h"
+    return ctrl
+
+
+def _is_openai_message_cacheable(msg_dict: dict[str, Any]) -> bool:
+    """True when ``msg_dict`` contains a non-empty text block eligible for a cache marker."""
+    content = msg_dict.get("content")
+    if isinstance(content, str):
+        return bool(content)
+    if isinstance(content, list):
+        return any(
+            isinstance(part, dict)
+            and part.get("type", "text") == "text"
+            and isinstance(part.get("text"), str)
+            and bool(part["text"])
+            for part in content
+        )
+    return False
+
+
+def _apply_openai_message_cache_marker(
+    msg_dict: dict[str, Any],
+    marker_key: str,
+    marker_value: dict[str, Any],
+    *,
+    allow_list_content: bool = True,
+) -> bool:
+    """Attaches a prompt-cache marker to the last non-empty text block of ``msg_dict``.
+
+    Returns True when a marker was placed, False if no eligible text block exists.
+    Always copies list content so caller-owned structures are never mutated.
+    """
+    curr_content = msg_dict.get("content")
+    if isinstance(curr_content, str):
+        if not curr_content:
+            return False
+        msg_dict["content"] = [
+            {
+                "type": "text",
+                "text": curr_content,
+                marker_key: dict(marker_value),
+            }
+        ]
+        return True
+    if allow_list_content and isinstance(curr_content, list) and curr_content:
+        target_idx: int | None = None
+        for idx in range(len(curr_content) - 1, -1, -1):
+            part = curr_content[idx]
+            if (
+                isinstance(part, dict)
+                and part.get("type", "text") == "text"
+                and isinstance(part.get("text"), str)
+                and part["text"]
+            ):
+                target_idx = idx
+                break
+        if target_idx is None:
+            return False
+        cached_parts = copy.deepcopy(curr_content)
+        cached_parts[target_idx][marker_key] = dict(marker_value)
+        msg_dict["content"] = cached_parts
+        return True
+    return False
+
+
+def _select_rolling_message_indices(
+    formatted_messages: list[dict[str, Any]],
+    budget: int,
+    *,
+    is_cacheable: Callable[[dict[str, Any]], bool],
+) -> list[int]:
+    """Selects up to ``budget`` rolling conversation breakpoint indices.
+
+    Each contiguous non-assistant input run (``user``/``tool`` messages,
+    excluding ``system``) contributes its last cacheable message as a turn
+    boundary. If the conversation ends on a cacheable ``assistant`` message,
+    that tail is also included. Returns at most the last ``budget`` indices
+    in ascending order.
+    """
+    if budget <= 0 or not formatted_messages:
+        return []
+
+    candidates: list[int] = []
+    run_last_cacheable: int | None = None
+    in_input_run = False
+
+    for idx, msg in enumerate(formatted_messages):
+        role = msg.get("role")
+        if role == "system":
+            continue
+        if role == "assistant":
+            if in_input_run and run_last_cacheable is not None:
+                candidates.append(run_last_cacheable)
+            run_last_cacheable = None
+            in_input_run = False
+        else:
+            in_input_run = True
+            if is_cacheable(msg):
+                run_last_cacheable = idx
+
+    if in_input_run and run_last_cacheable is not None:
+        candidates.append(run_last_cacheable)
+    elif formatted_messages[-1].get("role") == "assistant" and is_cacheable(formatted_messages[-1]):
+        candidates.append(len(formatted_messages) - 1)
+
+    return candidates[-budget:]
 
 
 def _extract_context_window(entry: Any) -> int | None:
@@ -498,6 +620,8 @@ class HttpChatModel(UsageTelemetry):
         reasoning_effort: str | None = None,
         reasoning_format: str | None = None,
         cache_strategy: str | None = None,
+        cache_max_breakpoints: int | None = None,
+        cache_rolling_breakpoints: int | None = None,
         session_affinity_header: str | None = None,
         session_id: str | None = None,
         provider_options: dict[str, Any] | None = None,
@@ -554,6 +678,44 @@ class HttpChatModel(UsageTelemetry):
         self.reasoning_effort = normalize_reasoning_effort(reasoning_effort)
         self.reasoning_format = (reasoning_format or default_reasoning_format).lower()
         self.cache_strategy = (cache_strategy or default_cache_strategy).lower()
+        strategy_matches_profile = (
+            cache_strategy is None or self.cache_strategy == str(default_cache_strategy).lower()
+        )
+        raw_max_bp = (
+            cache_max_breakpoints
+            if cache_max_breakpoints is not None
+            else (profile.get("cache_max_breakpoints") if strategy_matches_profile else None)
+        )
+        if raw_max_bp is None:
+            self.cache_max_breakpoints: int = DEFAULT_CACHE_MAX_BREAKPOINTS
+        else:
+            parsed_max_bp = _strict_non_negative_int(raw_max_bp)
+            if parsed_max_bp is None:
+                raise ValueError(
+                    f"Unsupported cache_max_breakpoints: {raw_max_bp!r}. Must be an integer >= 0."
+                )
+            self.cache_max_breakpoints = parsed_max_bp
+
+        raw_rolling_bp = (
+            cache_rolling_breakpoints
+            if cache_rolling_breakpoints is not None
+            else (profile.get("cache_rolling_breakpoints") if strategy_matches_profile else None)
+        )
+        if raw_rolling_bp is None:
+            if self.cache_strategy == "anthropic_block":
+                self.cache_rolling_breakpoints: int = DEFAULT_CACHE_ROLLING_BREAKPOINTS
+            elif self.cache_strategy == "openai_breakpoint":
+                self.cache_rolling_breakpoints = DEFAULT_OPENAI_BREAKPOINT_ROLLING_BREAKPOINTS
+            else:
+                self.cache_rolling_breakpoints = 0
+        else:
+            parsed_rolling_bp = _strict_non_negative_int(raw_rolling_bp)
+            if parsed_rolling_bp is None:
+                raise ValueError(
+                    f"Unsupported cache_rolling_breakpoints: {raw_rolling_bp!r}. "
+                    "Must be an integer >= 0."
+                )
+            self.cache_rolling_breakpoints = parsed_rolling_bp
         raw_affinity = (
             session_affinity_header
             if session_affinity_header is not None
@@ -798,7 +960,9 @@ class HttpChatModel(UsageTelemetry):
     ) -> dict[str, Any]:
         formatted_messages: list[dict[str, Any]] = []
         system_cached = False
+        used_breakpoints = 0
         supports_cache_ctrl = self.cache_strategy == "anthropic_block"
+        supports_openai_bp = self.cache_strategy == "openai_breakpoint"
         pending_tool_images: list[ContentPart] = []
 
         def _flush_pending_tool_images() -> None:
@@ -841,38 +1005,78 @@ class HttpChatModel(UsageTelemetry):
                     else:
                         msg_dict["content"] = normalized_parts
 
-            if self.cache_ttl and msg.role == "system" and not system_cached:
+            if (
+                self.cache_ttl
+                and msg.role == "system"
+                and not system_cached
+                and used_breakpoints < self.cache_max_breakpoints
+            ):
                 if supports_cache_ctrl:
-                    cache_ctrl: dict[str, Any] = {"type": "ephemeral"}
-                    if self.cache_ttl == "1h":
-                        cache_ctrl["ttl"] = "1h"
-                    curr_content = msg_dict.get("content")
-                    if isinstance(curr_content, list) and curr_content:
-                        cached_parts = copy.deepcopy(curr_content)
-                        if isinstance(cached_parts[-1], dict):
-                            cached_parts[-1]["cache_control"] = cache_ctrl
-                        msg_dict["content"] = cached_parts
-                    else:
-                        msg_dict["content"] = [
-                            {
-                                "type": "text",
-                                "text": curr_content or "" if isinstance(curr_content, str) else "",
-                                "cache_control": cache_ctrl,
-                            }
-                        ]
-                    system_cached = True
-                elif self.cache_strategy == "openai_breakpoint" and isinstance(msg.content, str):
-                    msg_dict["content"] = [
-                        {
-                            "type": "text",
-                            "text": msg.content,
-                            "prompt_cache_breakpoint": {"mode": "explicit"},
-                        }
-                    ]
-                    system_cached = True
+                    if _apply_openai_message_cache_marker(
+                        msg_dict,
+                        "cache_control",
+                        _anthropic_cache_control(self.cache_ttl),
+                        allow_list_content=True,
+                    ):
+                        system_cached = True
+                        used_breakpoints += 1
+                elif supports_openai_bp and isinstance(msg.content, str):
+                    if _apply_openai_message_cache_marker(
+                        msg_dict,
+                        "prompt_cache_breakpoint",
+                        {"mode": "explicit"},
+                        allow_list_content=False,
+                    ):
+                        system_cached = True
+                        used_breakpoints += 1
             formatted_messages.append(msg_dict)
 
         _flush_pending_tool_images()
+
+        tools_payload: list[dict[str, Any]] | None = None
+        if tools:
+            if (
+                self.cache_ttl
+                and supports_cache_ctrl
+                and used_breakpoints < self.cache_max_breakpoints
+            ):
+                tools_payload = [dict(t) for t in tools]
+                tools_payload[-1] = {
+                    **tools_payload[-1],
+                    "cache_control": _anthropic_cache_control(self.cache_ttl),
+                }
+                used_breakpoints += 1
+            else:
+                tools_payload = tools
+
+        if (
+            self.cache_ttl
+            and (supports_cache_ctrl or supports_openai_bp)
+            and self.cache_rolling_breakpoints > 0
+            and used_breakpoints < self.cache_max_breakpoints
+        ):
+            rolling_budget = min(
+                self.cache_rolling_breakpoints,
+                self.cache_max_breakpoints - used_breakpoints,
+            )
+            marker_key = "cache_control" if supports_cache_ctrl else "prompt_cache_breakpoint"
+            marker_value = (
+                _anthropic_cache_control(self.cache_ttl)
+                if supports_cache_ctrl
+                else {"mode": "explicit"}
+            )
+            for idx in _select_rolling_message_indices(
+                formatted_messages,
+                rolling_budget,
+                is_cacheable=_is_openai_message_cacheable,
+            ):
+                if _apply_openai_message_cache_marker(
+                    formatted_messages[idx],
+                    marker_key,
+                    marker_value,
+                    allow_list_content=True,
+                ):
+                    used_breakpoints += 1
 
         payload: dict[str, Any] = {
             "model": self.model,
@@ -905,16 +1109,8 @@ class HttpChatModel(UsageTelemetry):
                 if standard_effort in ("low", "medium", "high"):
                     payload["reasoning_effort"] = standard_effort
 
-        if tools:
-            if self.cache_ttl and supports_cache_ctrl:
-                cache_ctrl = {"type": "ephemeral"}
-                if self.cache_ttl == "1h":
-                    cache_ctrl["ttl"] = "1h"
-                tools_payload = [dict(t) for t in tools]
-                tools_payload[-1] = {**tools_payload[-1], "cache_control": cache_ctrl}
-                payload["tools"] = tools_payload
-            else:
-                payload["tools"] = tools
+        if tools_payload is not None:
+            payload["tools"] = tools_payload
             payload["tool_choice"] = "auto"
 
         if self.max_completion_tokens is not None:
