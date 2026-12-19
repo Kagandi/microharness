@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 - **Model-agnostic `solo` preset (`examples/presets/solo/`, `benchmarks/experiments.py`, `docs/presets.md`, `README.md`, `tests/`):** Added `examples/presets/solo/agent.md` as the clean model-agnostic isolated solo baseline (no hardcoded `model:`, no skills, no subagents, no finish gate, `tools: [bash, read_file, write_file, edit_file]`, `include_tool_docs: false`), and updated chart label formatting in `benchmarks/experiments.py` to treat `solo` alongside legacy `hy4-solo`.
+- **`v0.8.0` DeepSWE-mini benchmark sweeps (`docs/benchmarks.md`, `docs/assets/deepswe_progression.svg`):** Published 15-task sweeps for `mistralai/mistral-5-flash` (`13/15`, `86.67%`, `$1.7971`), `mistralai/mistral-5-nano` (`8/15`, `53.33%`, `$1.6126`), `deepseek/deepseek-v4.1-flash-1214` `skilled-solo` (`7/15`, `46.67%`, `$0.9567`), and `deepseek/deepseek-v4.1-flash-1214` `solo` (`9/15`, `60.00%`, `0.9971` mean, `$0.5674`), plus summary notes for the `solo` vs. `single-agent` vs. `skilled-solo` ablation and the `1017` vs. `1214` `hard5` A/B.
 
 ## [0.8.0] - 2026-12-16
 
