@@ -601,7 +601,7 @@ class TestDeclarativeDefaults(unittest.TestCase):
         """Invariant: core modules read their built-in defaults from core/defaults.json."""
         from core.checkpoints import DEFAULT_MAX_SNAPSHOT_BYTES, DEFAULT_MAX_SNAPSHOT_FILES
         from core.defaults import DEFAULTS_PATH, get_default, load_defaults
-        from core.discovery import DEFAULT_MAX_DISCOVERY_FILES
+        from core.discovery import DEFAULT_GIT_IGNORE_TIMEOUT, DEFAULT_MAX_DISCOVERY_FILES
         from core.hooks import (
             DEFAULT_DOOM_LOOP_MAX_NUDGES,
             DEFAULT_DOOM_LOOP_THRESHOLD,
@@ -611,7 +611,12 @@ class TestDeclarativeDefaults(unittest.TestCase):
         from core.memory import Memory
         from core.model import HttpChatModel
         from core.session import DEFAULT_MAX_EMPTY_NUDGES, SEARCH_LIMIT
-        from core.tools import DEFAULT_MAX_TOOL_TOKENS, DEFAULT_TOOL_SEARCH_MAX_RESULTS
+        from core.tools import (
+            DEFAULT_GREP_BINARY_SNIFF_BYTES,
+            DEFAULT_MAX_GREP_FILE_BYTES,
+            DEFAULT_MAX_TOOL_TOKENS,
+            DEFAULT_TOOL_SEARCH_MAX_RESULTS,
+        )
         from core.tui_session import DEFAULT_STREAM, STREAM_REDRAW_INTERVAL
 
         raw = json.loads(DEFAULTS_PATH.read_text(encoding="utf-8"))
@@ -625,6 +630,9 @@ class TestDeclarativeDefaults(unittest.TestCase):
         self.assertEqual(DEFAULT_MAX_SNAPSHOT_FILES, raw["max_snapshot_files"])
         self.assertEqual(DEFAULT_MAX_SNAPSHOT_BYTES, raw["max_snapshot_bytes"])
         self.assertEqual(DEFAULT_MAX_DISCOVERY_FILES, raw["max_discovery_files"])
+        self.assertEqual(DEFAULT_GIT_IGNORE_TIMEOUT, raw["git_ignore_timeout"])
+        self.assertEqual(DEFAULT_MAX_GREP_FILE_BYTES, raw["max_grep_file_bytes"])
+        self.assertEqual(DEFAULT_GREP_BINARY_SNIFF_BYTES, raw["grep_binary_sniff_bytes"])
         self.assertEqual(DEFAULT_DOOM_LOOP_THRESHOLD, raw["doom_loop_threshold"])
         self.assertEqual(DEFAULT_DOOM_LOOP_MAX_NUDGES, raw["doom_loop_max_nudges"])
         self.assertEqual(DEFAULT_HOOK_COMMAND_TIMEOUT, raw["hook_command_timeout"])

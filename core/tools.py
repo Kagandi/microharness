@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from core.defaults import get_default
-from core.discovery import discover_resources
+from core.discovery import check_git_ignored, discover_resources
 from core.environment import Environment, validate_read_only_git_args
 from core.hooks import POST_TOOL, PRE_TOOL, HookContext, HookRegistry
 from core.protocols import ModelCancelledError
@@ -43,6 +43,8 @@ DEFAULT_MAX_TOOL_TOKENS: int = int(get_default("max_tool_tokens"))
 DEFAULT_TOOL_SEARCH_MAX_RESULTS: int = int(get_default("tool_search_max_results"))
 DEFAULT_MAX_GREP_MATCHES: int = int(get_default("max_grep_matches"))
 DEFAULT_MAX_GREP_CONTEXT_LINES: int = int(get_default("max_grep_context_lines"))
+DEFAULT_MAX_GREP_FILE_BYTES: int = int(get_default("max_grep_file_bytes"))
+DEFAULT_GREP_BINARY_SNIFF_BYTES: int = int(get_default("grep_binary_sniff_bytes"))
 DEFAULT_MAX_GLOB_RESULTS: int = int(get_default("max_glob_results"))
 
 NETWORK_TOOL_NAMES: frozenset[str] = frozenset(
@@ -505,17 +507,135 @@ def _compile_glob_pattern(pattern: str) -> re.Pattern[str]:
     return re.compile(f"^{_glob_fragment_to_regex(normalized)}$")
 
 
-def _iter_searchable_files(base: Path) -> list[Path]:
-    """Collects sorted regular files under ``base``, skipping noisy VCS and cache directories."""
+def _should_respect_gitignore(base: Path, env: Environment, include_ignored: bool) -> bool:
+    """Returns True when directory search under ``base`` should apply ``.gitignore`` rules.
+
+    Applies inside ``env.workspace_dir`` unless ``include_ignored`` is set or the
+    caller explicitly targets ``env.logs_dir`` (spill logs). External
+    ``allowed_read_dirs`` always degrade to ``_SEARCH_SKIP_DIRS`` only.
+    """
+    if include_ignored:
+        return False
+    if not base.is_relative_to(env.workspace_dir):
+        return False
+    if env.logs_dir != env.workspace_dir and base.is_relative_to(env.logs_dir):
+        return False
+    return True
+
+
+def _iter_searchable_files(
+    base: Path,
+    *,
+    respect_gitignore: bool = True,
+) -> list[Path]:
+    """Collects sorted regular files under ``base``, skipping VCS/cache and gitignored entries."""
     files: list[Path] = []
-    for root, dirnames, filenames in os.walk(base):
-        dirnames[:] = sorted(d for d in dirnames if d not in _SEARCH_SKIP_DIRS)
-        root_path = Path(root)
-        for name in sorted(filenames):
-            candidate = root_path / name
-            if candidate.is_file():
-                files.append(candidate)
+    git_root = base.resolve()
+    git_active = respect_gitignore
+    frontier: list[Path] = [base]
+
+    while frontier:
+        level_dirs: list[tuple[str, Path]] = []
+        level_files: list[tuple[str, Path]] = []
+
+        for current_dir in frontier:
+            try:
+                with os.scandir(current_dir) as entries_iter:
+                    entries = list(entries_iter)
+            except OSError:
+                continue
+            for entry in entries:
+                entry_path = Path(entry.path)
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name in _SEARCH_SKIP_DIRS:
+                            continue
+                        rel = entry_path.relative_to(base).as_posix()
+                        level_dirs.append((rel, entry_path))
+                    elif entry.is_file(follow_symlinks=True):
+                        rel = entry_path.relative_to(base).as_posix()
+                        level_files.append((rel, entry_path))
+                except OSError:
+                    continue
+
+        ignored: set[str] = set()
+        if git_active and (level_dirs or level_files):
+            batch = [rel for rel, _ in level_dirs] + [rel for rel, _ in level_files]
+            ignored, git_active = check_git_ignored(git_root, batch)
+
+        for rel, file_path in level_files:
+            if rel not in ignored:
+                files.append(file_path)
+
+        frontier = [dir_path for rel, dir_path in level_dirs if rel not in ignored]
+
+    files.sort(key=lambda p: p.relative_to(base).as_posix())
     return files
+
+
+def _read_grep_text(
+    file_path: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_GREP_FILE_BYTES,
+    binary_sniff_bytes: int = DEFAULT_GREP_BINARY_SNIFF_BYTES,
+) -> tuple[str | None, str | None]:
+    """Reads a candidate text file for ``GrepTool``, returning ``(text, skip_reason)``.
+
+    Checks ``stat().st_size`` before opening so oversized files are skipped without
+    loading them into memory, and sniffs only the leading ``binary_sniff_bytes`` for
+    NUL bytes before reading the remainder of the file.
+    """
+    try:
+        st = file_path.stat()
+    except OSError:
+        return None, "error"
+    if st.st_size > max_file_bytes:
+        return None, "oversized"
+
+    try:
+        with file_path.open("rb") as fh:
+            head = fh.read(min(binary_sniff_bytes, max_file_bytes + 1))
+            if b"\x00" in head:
+                return None, "binary"
+            if len(head) > max_file_bytes:
+                return None, "oversized"
+            remaining_limit = max_file_bytes - len(head)
+            if remaining_limit == 0:
+                if fh.read(1):
+                    return None, "oversized"
+                raw_bytes = head
+            else:
+                tail = fh.read(remaining_limit + 1)
+                if len(tail) > remaining_limit:
+                    return None, "oversized"
+                raw_bytes = head + tail
+    except OSError:
+        return None, "error"
+
+    return raw_bytes.decode("utf-8", errors="replace"), None
+
+
+def _format_grep_footer(
+    *,
+    truncated: bool,
+    limit: int,
+    skipped_oversized: int,
+    max_file_bytes: int,
+) -> str:
+    """Formats optional truncation and oversized-file skip notices for ``GrepTool``."""
+    parts: list[str] = []
+    if truncated:
+        parts.append(f"reached max_matches={limit}")
+    if skipped_oversized:
+        noun = "file" if skipped_oversized == 1 else "files"
+        parts.append(
+            f"skipped {skipped_oversized} {noun} exceeding max_grep_file_bytes={max_file_bytes}"
+        )
+    if truncated:
+        parts.append("refine pattern or path")
+    if not parts:
+        return ""
+    return f"\n\n[... {'; '.join(parts)}]"
 
 
 def _display_path(target: Path, env: Environment, base: Path) -> str:
@@ -562,6 +682,11 @@ class GlobTool:
                 "type": "integer",
                 "description": f"Maximum matching file paths to return (default: {DEFAULT_MAX_GLOB_RESULTS}).",
             },
+            "include_ignored": {
+                "type": "boolean",
+                "description": "Include files normally excluded by .gitignore rules (default: false).",
+                "default": False,
+            },
         },
         "required": ["pattern"],
     }
@@ -574,9 +699,12 @@ class GlobTool:
         pattern: str,
         path: str = ".",
         max_results: int | None = None,
+        include_ignored: bool = False,
     ) -> tuple[int, str]:
         if not isinstance(pattern, str) or not pattern.strip():
             return 1, "Error: 'pattern' must be a non-empty string."
+        if not isinstance(include_ignored, bool):
+            return 1, "Error: 'include_ignored' must be a boolean."
         limit, limit_err = _validate_positive_int(
             max_results, DEFAULT_MAX_GLOB_RESULTS, "max_results"
         )
@@ -593,8 +721,9 @@ class GlobTool:
             return 1, f"Error: Path is not a directory: '{path}'"
 
         regex = _compile_glob_pattern(pattern)
+        respect_gitignore = _should_respect_gitignore(base, self.env, include_ignored)
         matches: list[str] = []
-        for file_path in _iter_searchable_files(base):
+        for file_path in _iter_searchable_files(base, respect_gitignore=respect_gitignore):
             rel = file_path.relative_to(base).as_posix()
             if regex.match(rel):
                 matches.append(_display_path(file_path, self.env, base))
@@ -649,12 +778,28 @@ class GrepTool:
                 "type": "integer",
                 "description": f"Maximum matching lines to return (default: {DEFAULT_MAX_GREP_MATCHES}).",
             },
+            "include_ignored": {
+                "type": "boolean",
+                "description": "Include files normally excluded by .gitignore rules (default: false).",
+                "default": False,
+            },
         },
         "required": ["pattern"],
     }
 
-    def __init__(self, env: Environment):
+    def __init__(
+        self,
+        env: Environment,
+        max_file_bytes: int = DEFAULT_MAX_GREP_FILE_BYTES,
+    ):
+        if (
+            isinstance(max_file_bytes, bool)
+            or not isinstance(max_file_bytes, int)
+            or max_file_bytes <= 0
+        ):
+            raise ValueError(f"max_file_bytes must be a positive integer, got {max_file_bytes!r}.")
         self.env = env
+        self.max_file_bytes = max_file_bytes
 
     def execute(
         self,
@@ -665,11 +810,14 @@ class GrepTool:
         literal: bool = False,
         context: int = 0,
         max_matches: int | None = None,
+        include_ignored: bool = False,
     ) -> tuple[int, str]:
         if not isinstance(pattern, str) or not pattern:
             return 1, "Error: 'pattern' must be a non-empty string."
         if isinstance(context, bool) or not isinstance(context, int) or context < 0:
             return 1, "Error: 'context' must be a non-negative integer."
+        if not isinstance(include_ignored, bool):
+            return 1, "Error: 'include_ignored' must be a boolean."
         limit, limit_err = _validate_positive_int(
             max_matches, DEFAULT_MAX_GREP_MATCHES, "max_matches"
         )
@@ -704,7 +852,8 @@ class GrepTool:
         else:
             candidates = []
             base = target
-            for file_path in _iter_searchable_files(target):
+            respect_gitignore = _should_respect_gitignore(target, self.env, include_ignored)
+            for file_path in _iter_searchable_files(target, respect_gitignore=respect_gitignore):
                 if include_re is not None:
                     if not include_re.match(file_path.relative_to(target).as_posix()):
                         continue
@@ -715,15 +864,18 @@ class GrepTool:
         output_lines: list[str] = []
         total_matches = 0
         truncated = False
+        skipped_oversized = 0
 
         for file_path in candidates:
-            try:
-                raw_bytes = file_path.read_bytes()
-            except OSError:
+            text, skip_reason = _read_grep_text(
+                file_path,
+                max_file_bytes=self.max_file_bytes,
+            )
+            if skip_reason == "oversized":
+                skipped_oversized += 1
                 continue
-            if b"\x00" in raw_bytes[:8192]:
+            if text is None:
                 continue
-            text = raw_bytes.decode("utf-8", errors="replace")
             lines = text.splitlines()
             matched_indices = [idx for idx, line in enumerate(lines) if compiled.search(line)]
             if not matched_indices:
@@ -753,12 +905,15 @@ class GrepTool:
             if truncated:
                 break
 
+        footer = _format_grep_footer(
+            truncated=truncated,
+            limit=limit,
+            skipped_oversized=skipped_oversized,
+            max_file_bytes=self.max_file_bytes,
+        )
         if not output_lines:
-            return 0, "No matches found."
-        body = "\n".join(output_lines)
-        if truncated:
-            return 0, f"{body}\n\n[... reached max_matches={limit}; refine pattern or path]"
-        return 0, body
+            return 0, f"No matches found.{footer}"
+        return 0, "\n".join(output_lines) + footer
 
 
 class GitReadTool:

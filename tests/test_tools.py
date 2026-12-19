@@ -1,4 +1,7 @@
 import io
+import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,6 +9,8 @@ from unittest.mock import patch
 
 from core.environment import Environment
 from core.tools import (
+    DEFAULT_GREP_BINARY_SNIFF_BYTES,
+    DEFAULT_MAX_GREP_FILE_BYTES,
     BashTool,
     EditFileTool,
     GitReadTool,
@@ -14,6 +19,7 @@ from core.tools import (
     ReadFileTool,
     ToolRegistry,
     WriteFileTool,
+    _read_grep_text,
     discover_tool_plugins,
     format_tool_output,
     load_tool_plugin,
@@ -1336,10 +1342,361 @@ class TestReadOnlyInspectionTools(unittest.TestCase):
             {"pattern": "def", "context": -1},
             {"pattern": "def", "max_matches": 0},
             {"pattern": "def", "path": "../escape"},
+            {"pattern": "def", "include_ignored": "true"},
         ):
             bad_code, bad_out = tool.execute(**bad_kwargs)
             self.assertEqual(bad_code, 1, f"expected error for {bad_kwargs!r}")
             self.assertTrue(bad_out.startswith("Error"))
+
+    @unittest.skipUnless(shutil.which("git"), "git is required for .gitignore filtering")
+    def test_glob_and_grep_respect_gitignore_nested_and_negation_rules(self):
+        """Invariant: GlobTool and GrepTool honor root/nested .gitignore, negation, tracked files, and include_ignored."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            repo_dir = Path(tmp_dir) / "repo"
+            repo_dir.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+            env = Environment(workspace_dir=repo_dir, cleanup_on_teardown=False)
+            try:
+                env.populate_files(
+                    {
+                        ".gitignore": ("build/\ndist/*\n!dist/keep.py\n*.log\n!important.log\n"),
+                        "src/app.py": "NEEDLE_TOKEN = 'src'\n",
+                        "build/out.py": "NEEDLE_TOKEN = 'build_untracked'\n",
+                        "build/tracked.py": "NEEDLE_TOKEN = 'build_tracked'\n",
+                        "dist/drop.py": "NEEDLE_TOKEN = 'dist_drop'\n",
+                        "dist/keep.py": "NEEDLE_TOKEN = 'dist_keep'\n",
+                        "debug.log": "NEEDLE_TOKEN = 'debug_log'\n",
+                        "important.log": "NEEDLE_TOKEN = 'important_log'\n",
+                        "sub/.gitignore": "*.gen.py\n!keep.gen.py\nlocal_out/\n",
+                        "sub/drop.gen.py": "NEEDLE_TOKEN = 'sub_drop'\n",
+                        "sub/keep.gen.py": "NEEDLE_TOKEN = 'sub_keep'\n",
+                        "sub/local_out/noise.py": "NEEDLE_TOKEN = 'sub_local_out'\n",
+                    }
+                )
+                subprocess.run(["git", "add", "-f", "build/tracked.py"], cwd=repo_dir, check=True)
+
+                glob_tool = GlobTool(env)
+                grep_tool = GrepTool(env)
+
+                # Default GlobTool skips ignored files/dirs while preserving negations and tracked files
+                code_glob, out_glob = glob_tool.execute(pattern="**/*")
+                self.assertEqual(code_glob, 0)
+                self.assertEqual(
+                    out_glob.splitlines(),
+                    [
+                        ".gitignore",
+                        "build/tracked.py",
+                        "dist/keep.py",
+                        "important.log",
+                        "src/app.py",
+                        "sub/.gitignore",
+                        "sub/keep.gen.py",
+                    ],
+                )
+
+                # Subdirectory search respects nested .gitignore & negation
+                code_sub, out_sub = glob_tool.execute(pattern="**/*.py", path="sub")
+                self.assertEqual(code_sub, 0)
+                self.assertEqual(out_sub, "sub/keep.gen.py")
+
+                # Default GrepTool skips ignored files while matching negations and tracked files
+                code_grep, out_grep = grep_tool.execute(pattern="NEEDLE_TOKEN")
+                self.assertEqual(code_grep, 0)
+                self.assertEqual(
+                    out_grep.splitlines(),
+                    [
+                        "build/tracked.py:1:NEEDLE_TOKEN = 'build_tracked'",
+                        "dist/keep.py:1:NEEDLE_TOKEN = 'dist_keep'",
+                        "important.log:1:NEEDLE_TOKEN = 'important_log'",
+                        "src/app.py:1:NEEDLE_TOKEN = 'src'",
+                        "sub/keep.gen.py:1:NEEDLE_TOKEN = 'sub_keep'",
+                    ],
+                )
+
+                # include_ignored=True escape hatch surfaces gitignored files in both tools
+                code_glob_ign, out_glob_ign = glob_tool.execute(
+                    pattern="**/*.py", include_ignored=True
+                )
+                self.assertEqual(code_glob_ign, 0)
+                self.assertEqual(
+                    out_glob_ign.splitlines(),
+                    [
+                        "build/out.py",
+                        "build/tracked.py",
+                        "dist/drop.py",
+                        "dist/keep.py",
+                        "src/app.py",
+                        "sub/drop.gen.py",
+                        "sub/keep.gen.py",
+                        "sub/local_out/noise.py",
+                    ],
+                )
+
+                code_grep_ign, out_grep_ign = grep_tool.execute(
+                    pattern="NEEDLE_TOKEN", include_ignored=True
+                )
+                self.assertEqual(code_grep_ign, 0)
+                self.assertEqual(
+                    out_grep_ign.splitlines(),
+                    [
+                        "build/out.py:1:NEEDLE_TOKEN = 'build_untracked'",
+                        "build/tracked.py:1:NEEDLE_TOKEN = 'build_tracked'",
+                        "debug.log:1:NEEDLE_TOKEN = 'debug_log'",
+                        "dist/drop.py:1:NEEDLE_TOKEN = 'dist_drop'",
+                        "dist/keep.py:1:NEEDLE_TOKEN = 'dist_keep'",
+                        "important.log:1:NEEDLE_TOKEN = 'important_log'",
+                        "src/app.py:1:NEEDLE_TOKEN = 'src'",
+                        "sub/drop.gen.py:1:NEEDLE_TOKEN = 'sub_drop'",
+                        "sub/keep.gen.py:1:NEEDLE_TOKEN = 'sub_keep'",
+                        "sub/local_out/noise.py:1:NEEDLE_TOKEN = 'sub_local_out'",
+                    ],
+                )
+
+                # Explicitly targeting a single ignored file in GrepTool still searches it
+                code_single, out_single = grep_tool.execute(
+                    pattern="NEEDLE_TOKEN", path="debug.log"
+                )
+                self.assertEqual(code_single, 0)
+                self.assertEqual(out_single, "debug.log:1:NEEDLE_TOKEN = 'debug_log'")
+
+                # Invalid include_ignored type rejected cleanly
+                bad_glob_code, bad_glob_out = glob_tool.execute(
+                    pattern="**/*.py",
+                    include_ignored="yes",  # type: ignore[arg-type]
+                )
+                self.assertEqual(bad_glob_code, 1)
+                self.assertEqual(bad_glob_out, "Error: 'include_ignored' must be a boolean.")
+            finally:
+                env.teardown()
+
+    @unittest.skipUnless(shutil.which("git"), "git is required for directory pruning test")
+    def test_glob_and_grep_prune_ignored_directories_without_descending(self):
+        """Invariant: gitignored directories are pruned before os.scandir descends into them."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            repo_dir = Path(tmp_dir) / "repo"
+            repo_dir.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+            env = Environment(workspace_dir=repo_dir, cleanup_on_teardown=False)
+            try:
+                env.populate_files(
+                    {
+                        ".gitignore": "huge_ignored/\n",
+                        "src/ok.py": "TOKEN = 1\n",
+                        "huge_ignored/nested/a.py": "TOKEN = 2\n",
+                    }
+                )
+                scanned: list[Path] = []
+                real_scandir = os.scandir
+
+                def spy_scandir(path="."):
+                    scanned.append(Path(path).resolve())
+                    return real_scandir(path)
+
+                with patch("core.tools.os.scandir", side_effect=spy_scandir):
+                    code, out = GlobTool(env).execute(pattern="**/*.py")
+                self.assertEqual(code, 0)
+                self.assertEqual(out, "src/ok.py")
+                self.assertNotIn((repo_dir / "huge_ignored").resolve(), scanned)
+                self.assertNotIn((repo_dir / "huge_ignored" / "nested").resolve(), scanned)
+            finally:
+                env.teardown()
+
+    def test_glob_and_grep_non_git_dir_and_external_allowed_read_dirs(self):
+        """Invariant: non-git workspaces degrade to _SEARCH_SKIP_DIRS and external spill log dirs always search cleanly."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base = Path(tmp_dir)
+            plain_ws = base / "plain_ws"
+            plain_ws.mkdir()
+            ext_logs = base / "external_logs"
+            ext_logs.mkdir()
+            (ext_logs / "step_01_bash.log").write_text("line1\nSTACKTRACE_BOOM\n", encoding="utf-8")
+            (ext_logs / "__pycache__").mkdir()
+            (ext_logs / "__pycache__" / "skip.log").write_text(
+                "STACKTRACE_BOOM\n", encoding="utf-8"
+            )
+
+            env = Environment(
+                workspace_dir=plain_ws,
+                logs_dir=ext_logs,
+                allowed_read_dirs=[ext_logs],
+                cleanup_on_teardown=False,
+            )
+            try:
+                env.populate_files(
+                    {
+                        ".gitignore": "build/\n*.log\n",
+                        "build/out.py": "HELLO_NON_GIT\n",
+                        "app.log": "HELLO_NON_GIT\n",
+                        "src/nested/main.py": "HELLO_NON_GIT\n",
+                        "__pycache__/cached.py": "HELLO_NON_GIT\n",
+                        "node_modules/pkg/index.js": "HELLO_NON_GIT\n",
+                    }
+                )
+
+                # Non-git directory: degrades cleanly to _SEARCH_SKIP_DIRS without retrying git at every level
+                from core.discovery import check_git_ignored as real_check_git_ignored
+
+                with patch("core.tools.check_git_ignored", wraps=real_check_git_ignored) as spy_git:
+                    code_glob, out_glob = GlobTool(env).execute(pattern="**/*")
+                    self.assertEqual(code_glob, 0)
+                    self.assertEqual(
+                        out_glob.splitlines(),
+                        [".gitignore", "app.log", "build/out.py", "src/nested/main.py"],
+                    )
+                    self.assertEqual(spy_git.call_count, 1)
+
+                # External allowed_read_dirs spill log directory bypasses gitignore entirely
+                with patch(
+                    "core.tools.check_git_ignored",
+                    side_effect=AssertionError("git check-ignore must not run on external dirs"),
+                ):
+                    code_log_glob, out_log_glob = GlobTool(env).execute(
+                        pattern="**/*.log", path=str(ext_logs)
+                    )
+                    self.assertEqual(code_log_glob, 0)
+                    self.assertEqual(out_log_glob, "step_01_bash.log")
+
+                    code_log_grep, out_log_grep = GrepTool(env).execute(
+                        pattern="STACKTRACE_BOOM", path=str(ext_logs)
+                    )
+                    self.assertEqual(code_log_grep, 0)
+                    self.assertEqual(out_log_grep, "step_01_bash.log:2:STACKTRACE_BOOM")
+
+                    code_file_grep, out_file_grep = GrepTool(env).execute(
+                        pattern="STACKTRACE_BOOM", path=str(ext_logs / "step_01_bash.log")
+                    )
+                    self.assertEqual(code_file_grep, 0)
+                    self.assertEqual(out_file_grep, "step_01_bash.log:2:STACKTRACE_BOOM")
+            finally:
+                env.teardown()
+
+        # Also verify in-workspace .logs directory (even when gitignored) remains searchable when targeted directly
+        if shutil.which("git"):
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                git_ws = Path(tmp_dir) / "git_ws"
+                git_ws.mkdir()
+                subprocess.run(["git", "init", "-q"], cwd=git_ws, check=True)
+                env2 = Environment(workspace_dir=git_ws, cleanup_on_teardown=False)
+                try:
+                    env2.populate_files(
+                        {
+                            ".gitignore": ".logs/\n*.log\n",
+                            "app.py": "print('ok')\n",
+                        }
+                    )
+                    (env2.logs_dir / "step_01_bash.log").write_text(
+                        "SPILL_NEEDLE\n", encoding="utf-8"
+                    )
+                    # Workspace root search skips gitignored .logs/
+                    code_root, out_root = GrepTool(env2).execute(pattern="SPILL_NEEDLE", path=".")
+                    self.assertEqual(code_root, 0)
+                    self.assertEqual(out_root, "No matches found.")
+
+                    # Direct search inside env.logs_dir succeeds
+                    code_logs, out_logs = GrepTool(env2).execute(
+                        pattern="SPILL_NEEDLE", path=str(env2.logs_dir)
+                    )
+                    self.assertEqual(code_logs, 0)
+                    self.assertEqual(out_logs, ".logs/step_01_bash.log:1:SPILL_NEEDLE")
+                finally:
+                    env2.teardown()
+
+    def test_grep_tool_skips_oversized_files_without_reading_into_ram(self):
+        """Invariant: GrepTool stats files before opening and skips files larger than max_grep_file_bytes."""
+        exact_payload = "MATCH_EXACT_" + ("a" * 52)  # 64 bytes
+        oversized_payload = "MATCH_BIG_" + ("b" * 55)  # 65 bytes
+        self.assertEqual(len(exact_payload.encode("utf-8")), 64)
+        self.assertEqual(len(oversized_payload.encode("utf-8")), 65)
+
+        exact_path = Path(self.temp_dir) / "exact.txt"
+        oversized_path = Path(self.temp_dir) / "oversized.txt"
+        exact_path.write_text(exact_payload, encoding="utf-8")
+        oversized_path.write_text(oversized_payload, encoding="utf-8")
+
+        tool = GrepTool(self.env, max_file_bytes=64)
+        opened: list[Path] = []
+        real_open = Path.open
+
+        def spy_open(path_self: Path, *args, **kwargs):
+            opened.append(path_self.resolve())
+            return real_open(path_self, *args, **kwargs)
+
+        with patch.object(Path, "open", spy_open):
+            code, out = tool.execute(pattern="MATCH_")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            out,
+            f"exact.txt:1:{exact_payload}\n\n[... skipped 1 file exceeding max_grep_file_bytes=64]",
+        )
+        # Invariant: oversized file was rejected via stat() and never opened
+        self.assertIn(exact_path.resolve(), opened)
+        self.assertNotIn(oversized_path.resolve(), opened)
+
+        # Direct single-file target that exceeds cap reports the skip notice without opening
+        opened.clear()
+        with patch.object(Path, "open", spy_open):
+            code_single, out_single = tool.execute(pattern="MATCH_", path="oversized.txt")
+        self.assertEqual(code_single, 0)
+        self.assertEqual(
+            out_single,
+            "No matches found.\n\n[... skipped 1 file exceeding max_grep_file_bytes=64]",
+        )
+        self.assertEqual(opened, [])
+
+        # Default cap comes from core/defaults.json
+        default_tool = GrepTool(self.env)
+        self.assertEqual(default_tool.max_file_bytes, DEFAULT_MAX_GREP_FILE_BYTES)
+
+        # Invalid max_file_bytes rejected at construction
+        for bad_limit in (0, -10, True, "1024"):
+            with self.assertRaises(ValueError):
+                GrepTool(self.env, max_file_bytes=bad_limit)  # type: ignore[arg-type]
+
+        # TOCTOU guard: even if stat() reports a small size, reading stops at max_file_bytes + 1
+        fake_stat = os.stat_result((0o100644, 0, 0, 1, 0, 0, 10, 0, 0, 0))
+        with patch.object(Path, "stat", return_value=fake_stat):
+            text, reason = _read_grep_text(oversized_path, max_file_bytes=64, binary_sniff_bytes=16)
+        self.assertIsNone(text)
+        self.assertEqual(reason, "oversized")
+
+    def test_grep_tool_skips_binary_files_via_leading_chunk_only(self):
+        """Invariant: GrepTool detects NUL bytes in the leading sniff chunk without reading the rest of the file."""
+        binary_path = Path(self.temp_dir) / "big_binary.dat"
+        payload = b"\x89PNG\r\n\x1a\n\x00" + (b"BINARY_NEEDLE_SECRET\n" * 4000)
+        self.assertGreater(len(payload), DEFAULT_GREP_BINARY_SNIFF_BYTES * 8)
+        self.assertLess(len(payload), DEFAULT_MAX_GREP_FILE_BYTES)
+        binary_path.write_bytes(payload)
+
+        bytes_read_by_path: dict[Path, int] = {}
+        real_open = Path.open
+
+        class CountingReader:
+            def __init__(self, inner, path_key: Path):
+                self._inner = inner
+                self._path_key = path_key
+
+            def read(self, size: int = -1) -> bytes:
+                chunk = self._inner.read(size)
+                bytes_read_by_path[self._path_key] = bytes_read_by_path.get(
+                    self._path_key, 0
+                ) + len(chunk)
+                return chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return self._inner.__exit__(exc_type, exc, tb)
+
+        def spy_open(path_self: Path, *args, **kwargs):
+            fh = real_open(path_self, *args, **kwargs)
+            return CountingReader(fh, path_self.resolve())
+
+        with patch.object(Path, "open", spy_open):
+            code, out = GrepTool(self.env).execute(pattern="BINARY_NEEDLE_SECRET")
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "No matches found.")
+        self.assertEqual(bytes_read_by_path[binary_path.resolve()], DEFAULT_GREP_BINARY_SNIFF_BYTES)
 
     def test_git_read_tool_runs_read_only_commands_and_blocks_mutations(self):
         import subprocess

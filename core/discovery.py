@@ -5,7 +5,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Generic, Iterable, TypeVar
+from typing import Any, Callable, Generic, Iterable, Sequence, TypeVar
 
 from core.defaults import get_default
 from core.types import (
@@ -18,6 +18,7 @@ from core.types import (
 
 T = TypeVar("T")
 DEFAULT_MAX_DISCOVERY_FILES: int = int(get_default("max_discovery_files"))
+DEFAULT_GIT_IGNORE_TIMEOUT: float = float(get_default("git_ignore_timeout"))
 
 
 @dataclass(frozen=True)
@@ -193,34 +194,49 @@ IGNORED_WORKSPACE_EXTENSIONS: set[str] = {
 }
 
 
-def _git_ignored(ws: Path, rel_paths: list[str]) -> set[str]:
-    """Returns the subset of rel_paths excluded by the repository's own ignore rules.
+def check_git_ignored(
+    root: Path,
+    rel_paths: Sequence[str],
+    *,
+    timeout: float = DEFAULT_GIT_IGNORE_TIMEOUT,
+) -> tuple[set[str], bool]:
+    """Returns ``(ignored_paths, git_active)`` for ``rel_paths`` relative to ``root``.
 
-    Delegates to `git check-ignore` so negation (`!keep.log`), anchoring
-    (`/build`), `**` globs, directory-only rules and nested .gitignore files are
-    honoured exactly, in a single batched subprocess. Returns an empty set when
-    git is unavailable or the workspace is not a repository (exit 128), leaving
-    the caller on the built-in fallback.
+    Delegates to a single batched ``git check-ignore --stdin -z`` subprocess so
+    negation (``!keep.log``), anchoring (``/build``), ``**`` globs, directory-only
+    rules, and nested ``.gitignore`` files are honoured exactly without C-quoting.
 
     Deliberately does *not* pass ``--no-index``: git never reports a tracked file
     as ignored, and a file the user committed is source they care about even when
     it also matches a broad rule such as ``*.log``.
+
+    Returns ``(set(), False)`` when git is unavailable, times out, or ``root`` is
+    not inside a git repository (exit 128), leaving the caller on its built-in
+    fallback without retrying git on deeper directory levels.
     """
     if not rel_paths:
-        return set()
+        return set(), True
     try:
         proc = subprocess.run(
-            ["git", "-C", str(ws), "check-ignore", "--stdin"],
-            input="\n".join(rel_paths) + "\n",
+            ["git", "-C", str(root), "check-ignore", "--stdin", "-z"],
+            input="\0".join(rel_paths) + "\0",
             capture_output=True,
             text=True,
-            timeout=10,
+            encoding="utf-8",
+            errors="surrogateescape",
+            timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError):
-        return set()
+        return set(), False
     if proc.returncode not in (0, 1):
-        return set()
-    return {line for line in proc.stdout.splitlines() if line}
+        return set(), False
+    return {entry for entry in proc.stdout.split("\0") if entry}, True
+
+
+def _git_ignored(ws: Path, rel_paths: list[str]) -> set[str]:
+    """Returns the subset of rel_paths excluded by the repository's own ignore rules."""
+    ignored, _ = check_git_ignored(ws, rel_paths)
+    return ignored
 
 
 def discover_workspace_files(
