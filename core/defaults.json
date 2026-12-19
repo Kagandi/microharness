@@ -215,6 +215,11 @@
   "acp_usage_cost_currency": "USD",
   "acp_session_list_limit": 50,
   "acp_session_scan_limit": 500,
+  "session_meta_filename": "meta.json",
+  "session_meta_schema_version": 1,
+  "session_meta_max_bytes": 4096,
+  "session_meta_title_max_chars": 120,
+  "session_preview_max_chars": 60,
   "session_trace_full_read_max_bytes": 16777216,
   "session_trace_header_max_bytes": 65536,
   "session_jsonl_tail_chunk_bytes": 262144

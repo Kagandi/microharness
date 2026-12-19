@@ -1136,7 +1136,12 @@ class SubagentTool:
         return child_model, ""
 
     def _build_child_tracer(
-        self, spec: Subagent, task_text: str, effective_max_steps: int | None
+        self,
+        spec: Subagent,
+        task_text: str,
+        effective_max_steps: int | None,
+        *,
+        model: str | None = None,
     ) -> Tracer:
         base_run_dir = (
             self.run_dir_getter() if self.run_dir_getter is not None else None
@@ -1151,6 +1156,7 @@ class SubagentTool:
             output_dir=child_run_dir,
             workspace=self.env.workspace_dir,
             verbose=False,
+            model=model,
         )
         if self.on_step is not None:
             on_step_cb = self.on_step
@@ -1255,7 +1261,13 @@ class SubagentTool:
             ),
             trigger_ratio=self.trigger_ratio,
         )
-        child_tracer = self._build_child_tracer(spec, task_text, effective_max_steps)
+        child_model_name = getattr(child_model, "model", None)
+        child_tracer = self._build_child_tracer(
+            spec,
+            task_text,
+            effective_max_steps,
+            model=child_model_name if isinstance(child_model_name, str) else None,
+        )
         parent_deadline = getattr(parent_model, "deadline", None)
         self._propagate_model_controls(parent_model, child_model, parent_deadline)
 

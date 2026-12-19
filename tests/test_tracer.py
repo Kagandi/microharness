@@ -1080,6 +1080,123 @@ class TestTracer(unittest.TestCase):
             self.assertTrue(rows[1]["serialization_error"])
             self.assertEqual(rows[1]["timestamp"], bad_ts)
 
+    def test_tracer_writes_and_updates_meta_sidecar_lifecycle(self):
+        """Invariant: Tracer atomically writes <1 KB meta.json on init, step updates, update_meta, and finalize (with optional passed)."""
+        from core.session import (
+            SESSION_META_FILENAME,
+            SESSION_META_SCHEMA_VERSION,
+            read_session_meta,
+        )
+        from core.types import EvalResult, StepTrace
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir) / "run_lifecycle"
+            ws_dir = Path(tmp_dir) / "repo"
+            ws_dir.mkdir()
+            tracer = Tracer(
+                task=Task(id="life_task", instruction=""),
+                output_dir=out_dir,
+                workspace=ws_dir,
+                verbose=False,
+                model="openai/gpt-5",
+            )
+
+            meta_path = out_dir / SESSION_META_FILENAME
+            self.assertTrue(meta_path.is_file())
+            self.assertLess(meta_path.stat().st_size, 1024)
+            self.assertEqual(list(out_dir.glob("*.tmp")), [])
+
+            init_meta = read_session_meta(meta_path)
+            self.assertIsNotNone(init_meta)
+            assert init_meta is not None
+            self.assertEqual(init_meta["schema_version"], SESSION_META_SCHEMA_VERSION)
+            self.assertEqual(init_meta["task_id"], "life_task")
+            self.assertEqual(init_meta["workspace"], str(ws_dir.resolve()))
+            self.assertEqual(init_meta["model"], "openai/gpt-5")
+            self.assertIsNone(init_meta["title"])
+            self.assertEqual(init_meta["started_at"], tracer.started_at)
+            self.assertEqual(init_meta["updated_at"], tracer.started_at)
+            self.assertEqual(init_meta["step_count"], 0)
+            self.assertEqual(init_meta["finish_reason"], "running")
+            self.assertNotIn("passed", init_meta)
+
+            # Step 1 infers title from first user prompt and bumps step_count
+            tracer.record_step(
+                StepTrace(
+                    step_index=1,
+                    duration_s=0.1,
+                    prompt_messages=[
+                        {"role": "system", "content": "sys"},
+                        {"role": "user", "content": "Fix parser crash\nwith details"},
+                    ],
+                    model_response={"content": "Checking", "tool_calls": []},
+                    tool_results=[],
+                )
+            )
+            step1_meta = read_session_meta(meta_path)
+            assert step1_meta is not None
+            self.assertEqual(step1_meta["title"], "Fix parser crash with details")
+            self.assertEqual(step1_meta["step_count"], 1)
+            self.assertEqual(step1_meta["finish_reason"], "running")
+            self.assertGreaterEqual(step1_meta["updated_at"], step1_meta["started_at"])
+
+            # Step 2 does not overwrite existing title and increments step_count to 2
+            tracer.record_step(
+                StepTrace(
+                    step_index=2,
+                    duration_s=0.2,
+                    prompt_messages=[{"role": "user", "content": "Different prompt"}],
+                    model_response={"content": "Done", "tool_calls": []},
+                    tool_results=[],
+                )
+            )
+            step2_meta = read_session_meta(meta_path)
+            assert step2_meta is not None
+            self.assertEqual(step2_meta["title"], "Fix parser crash with details")
+            self.assertEqual(step2_meta["step_count"], 2)
+
+            # Live metadata update (title, model, resumed step offset)
+            tracer.update_meta(
+                title="Updated live title",
+                model="anthropic/claude-sonnet-4",
+                step_count_offset=3,
+            )
+            updated_meta = read_session_meta(meta_path)
+            assert updated_meta is not None
+            self.assertEqual(updated_meta["title"], "Updated live title")
+            self.assertEqual(updated_meta["model"], "anthropic/claude-sonnet-4")
+            self.assertEqual(updated_meta["step_count"], 5)  # 3 carried over + 2 recorded
+
+            # Finalize without eval_result omits "passed" and keeps total_steps aligned with step_count
+            json_path, _ = tracer.finalize(finish_reason="completed")
+            final_meta = read_session_meta(meta_path)
+            assert final_meta is not None
+            self.assertEqual(final_meta["finish_reason"], "completed")
+            self.assertEqual(final_meta["updated_at"], tracer.finished_at)
+            self.assertEqual(final_meta["step_count"], 5)
+            self.assertNotIn("passed", final_meta)
+            self.assertLess(meta_path.stat().st_size, 1024)
+            trace_data = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(trace_data["total_steps"], 5)
+
+            # Finalize with eval_result persists boolean "passed" (both True and False)
+            tracer.finalize(
+                finish_reason="completed",
+                eval_result=EvalResult(passed=False, score=0.25, feedback="1 test failed"),
+            )
+            eval_fail_meta = read_session_meta(meta_path)
+            assert eval_fail_meta is not None
+            self.assertIs(eval_fail_meta["passed"], False)
+
+            tracer.finalize(
+                finish_reason="completed",
+                eval_result=EvalResult(passed=True, score=1.0, feedback="all passed"),
+            )
+            eval_pass_meta = read_session_meta(meta_path)
+            assert eval_pass_meta is not None
+            self.assertIs(eval_pass_meta["passed"], True)
+            self.assertEqual(list(out_dir.glob("*.tmp")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

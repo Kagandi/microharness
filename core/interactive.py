@@ -32,6 +32,7 @@ from core.plugins import (
     update_plugins,
 )
 from core.presets import discover_presets, format_preset_listing
+from core.session import extract_session_title
 from core.skills import Skill, resolve_skill_command
 from core.subagents import Subagent, format_subagent_desc, resolve_subagent_command
 from core.tracer import Tracer
@@ -883,6 +884,8 @@ class CommandRouter:
     def _cmd_new(self, _arg: str) -> str:
         self.ctx.memory.reset()
         self.ctx.pending_images.clear()
+        if self.ctx.tracer is not None and hasattr(self.ctx.tracer, "update_meta"):
+            self.ctx.tracer.update_meta(title=None)
         self.ctx.ui.info("✨ Started a fresh conversation context (workspace files preserved).")
         self.ctx.ui.refresh()
         return SKIP
@@ -1016,9 +1019,14 @@ class CommandRouter:
             if cap is not None and mem is not None:
                 mem.max_context_tokens = cap
             self.ctx.ui.success(message)
+            active_model = self.ctx.harness.active_model_name()
+            if self.ctx.tracer is not None and hasattr(self.ctx.tracer, "update_meta"):
+                self.ctx.tracer.update_meta(
+                    model=active_model if isinstance(active_model, str) else None
+                )
             state = getattr(self.ctx.ui, "state", None)
             if state is not None:
-                state.model_name = self.ctx.harness.active_model_name()
+                state.model_name = active_model
                 state.provider_name = getattr(new_model, "provider", "") or ""
             runner = getattr(self.ctx, "runner", None)
             if runner is not None:
@@ -1056,9 +1064,17 @@ class CommandRouter:
 
         memory = self.ctx.memory
         memory.restore_messages(messages, refresh_system_prompt=memory.system_prompt)
+        resumed_steps = int(meta.get("total_steps") or 0)
         if self.ctx.tracer is not None:
             self.ctx.tracer.steps.clear()
-        self.ctx.turns.step_index = meta.get("total_steps", 0) + 1
+            if hasattr(self.ctx.tracer, "update_meta"):
+                active_model = self.ctx.harness.active_model_name()
+                self.ctx.tracer.update_meta(
+                    title=extract_session_title(messages, meta),
+                    step_count_offset=resumed_steps,
+                    model=active_model if isinstance(active_model, str) else None,
+                )
+        self.ctx.turns.step_index = resumed_steps + 1
         self.ctx.ui.success(
             f"🔄 Resumed session '{meta.get('run_id')}' ({len(messages)} messages loaded)."
         )

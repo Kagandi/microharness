@@ -1394,3 +1394,300 @@ class TestGuardIncompleteTurns(unittest.TestCase):
             with self.assertRaises(ModelCancelledError):
                 loop.step(step_index=1)
             self.assertEqual(calls_seen, ["first"])
+
+
+class TestSessionMetaSidecar(unittest.TestCase):
+    """O(1) meta.json sidecar fast path, atomic writes, and corrupt/missing fallbacks."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.runs = self.tmp / "runs"
+        self.runs.mkdir()
+
+    def _valid_meta(self, **overrides):
+        base = {
+            "schema_version": 1,
+            "task_id": "task_meta",
+            "workspace": "/repo/fast",
+            "model": "anthropic/claude-sonnet-4",
+            "title": "Fast sidecar title",
+            "started_at": "2026-12-20T00:00:00.000Z",
+            "updated_at": "2026-12-20T00:05:00.000Z",
+            "step_count": 4,
+            "finish_reason": "completed",
+        }
+        base.update(overrides)
+        return base
+
+    def test_write_session_meta_is_atomic_and_cleans_up_on_replace_failure(self):
+        """Invariant: write_session_meta writes a same-dir temp file + os.replace and never corrupts existing meta on failure."""
+        from unittest.mock import patch
+
+        from core.session import SESSION_META_FILENAME, read_session_meta, write_session_meta
+
+        run_dir = self.runs / "atomic_run"
+        run_dir.mkdir()
+        initial = self._valid_meta(step_count=1, title="Initial title")
+
+        replace_calls: list[tuple[Path, Path]] = []
+        real_replace = os.replace
+
+        def tracking_replace(src, dst):
+            replace_calls.append((Path(src), Path(dst)))
+            return real_replace(src, dst)
+
+        with patch("core.session.os.replace", side_effect=tracking_replace):
+            written = write_session_meta(run_dir, initial)
+
+        self.assertEqual(written, run_dir / SESSION_META_FILENAME)
+        self.assertEqual(len(replace_calls), 1)
+        src_path, dst_path = replace_calls[0]
+        self.assertEqual(src_path.parent, run_dir)
+        self.assertEqual(dst_path, run_dir / SESSION_META_FILENAME)
+        self.assertNotEqual(src_path.name, dst_path.name)
+        self.assertEqual(list(run_dir.glob("*.tmp")), [])
+        self.assertLess(written.stat().st_size, 1024)
+        self.assertEqual(read_session_meta(written), initial)
+
+        # Negative case: if os.replace fails, temp file is unlinked and prior meta.json stays intact
+        with (
+            patch("core.session.os.replace", side_effect=OSError("simulated disk error")),
+            self.assertRaises(OSError),
+        ):
+            write_session_meta(run_dir, self._valid_meta(step_count=99, title="Failed write"))
+
+        self.assertEqual(list(run_dir.glob("*.tmp")), [])
+        self.assertEqual(read_session_meta(written), initial)
+
+    def test_describe_session_uses_meta_without_opening_trace_or_jsonl(self):
+        """Invariant: valid meta.json satisfies _describe_session and find_recent_sessions without opening trace.json or trajectory.jsonl."""
+        from unittest.mock import patch
+
+        from core.session import _describe_session, write_session_meta
+
+        run_dir = self.runs / "fast_run"
+        run_dir.mkdir()
+        (run_dir / "trace.json").write_text(
+            json.dumps(
+                {
+                    "task": {"id": "stale_trace", "instruction": "should never be read"},
+                    "total_steps": 999,
+                    "workspace": "/wrong/ws",
+                    "finish_reason": "error",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (run_dir / "trajectory.jsonl").write_text(
+            json.dumps({"prompt_messages": [{"role": "user", "content": "never read"}]}) + "\n",
+            encoding="utf-8",
+        )
+        write_session_meta(
+            run_dir,
+            self._valid_meta(
+                task_id="fast_task",
+                workspace="/repo/fast",
+                model="openai/gpt-5",
+                title="Sidecar title wins",
+                step_count=7,
+                finish_reason="completed",
+                passed=True,
+            ),
+        )
+
+        # Crashed run: trajectory.jsonl + meta.json only (no trace.json)
+        crashed_dir = self.runs / "crashed_fast"
+        crashed_dir.mkdir()
+        (crashed_dir / "trajectory.jsonl").write_text(
+            json.dumps({"prompt_messages": [{"role": "user", "content": "never scanned"}]}) + "\n",
+            encoding="utf-8",
+        )
+        write_session_meta(
+            crashed_dir,
+            self._valid_meta(
+                task_id="crashed_task",
+                workspace="/repo/fast",
+                title="Mid-run crashed session",
+                step_count=3,
+                finish_reason="running",
+            ),
+        )
+
+        # Fresh empty run dir with meta.json ONLY (no trace.json or trajectory.jsonl) must be ignored
+        empty_dir = self.runs / "empty_init"
+        empty_dir.mkdir()
+        write_session_meta(
+            empty_dir,
+            self._valid_meta(
+                task_id="empty_task",
+                workspace="/repo/fast",
+                title=None,
+                step_count=0,
+                finish_reason="running",
+            ),
+        )
+
+        opened_names: list[str] = []
+        real_open = Path.open
+        real_read_text = Path.read_text
+        real_read_bytes = Path.read_bytes
+
+        def spy_open(path_self, *args, **kwargs):
+            if path_self.name in ("trace.json", "trajectory.jsonl"):
+                raise AssertionError(f"must not open {path_self.name} when meta.json is valid")
+            opened_names.append(path_self.name)
+            return real_open(path_self, *args, **kwargs)
+
+        def spy_read_text(path_self, *args, **kwargs):
+            if path_self.name in ("trace.json", "trajectory.jsonl"):
+                raise AssertionError(f"must not read {path_self.name} when meta.json is valid")
+            opened_names.append(path_self.name)
+            return real_read_text(path_self, *args, **kwargs)
+
+        def spy_read_bytes(path_self, *args, **kwargs):
+            if path_self.name in ("trace.json", "trajectory.jsonl"):
+                raise AssertionError(f"must not read {path_self.name} when meta.json is valid")
+            opened_names.append(path_self.name)
+            return real_read_bytes(path_self, *args, **kwargs)
+
+        with (
+            patch.object(Path, "open", spy_open),
+            patch.object(Path, "read_text", spy_read_text),
+            patch.object(Path, "read_bytes", spy_read_bytes),
+        ):
+            self.assertIsNone(_describe_session(empty_dir, time.time(), "/repo/fast"))
+            listed = find_recent_sessions(self.runs, workspace="/repo/fast", limit=10)
+
+        self.assertEqual(len(listed), 2)
+        by_id = {row["run_id"]: row for row in listed}
+        self.assertEqual(by_id["fast_run"]["task_id"], "fast_task")
+        self.assertEqual(by_id["fast_run"]["total_steps"], 7)
+        self.assertEqual(by_id["fast_run"]["preview"], "Sidecar title wins")
+        self.assertEqual(by_id["fast_run"]["workspace"], "/repo/fast")
+        self.assertEqual(by_id["fast_run"]["model"], "openai/gpt-5")
+        self.assertEqual(by_id["fast_run"]["finish_reason"], "completed")
+        self.assertIs(by_id["fast_run"]["passed"], True)
+        self.assertTrue(by_id["fast_run"]["matches_workspace"])
+
+        self.assertEqual(by_id["crashed_fast"]["task_id"], "crashed_task")
+        self.assertEqual(by_id["crashed_fast"]["total_steps"], 3)
+        self.assertEqual(by_id["crashed_fast"]["preview"], "Mid-run crashed session")
+        self.assertEqual(by_id["crashed_fast"]["finish_reason"], "running")
+        self.assertTrue(by_id["crashed_fast"]["matches_workspace"])
+        self.assertNotIn("passed", by_id["crashed_fast"])
+        self.assertTrue(all(name == "meta.json" for name in opened_names))
+
+    def test_corrupt_or_invalid_meta_cleanly_falls_back_to_trace_and_jsonl(self):
+        """Invariant: malformed, wrong-schema, oversized, or wrong-typed meta.json falls back to trace.json/trajectory.jsonl."""
+        from core.session import SESSION_META_FILENAME, _describe_session
+
+        bad_payloads = [
+            "",  # empty file
+            "{not valid json",  # syntax error
+            "[]",  # non-object JSON
+            json.dumps(self._valid_meta(schema_version=99)),  # unsupported schema version
+            json.dumps(self._valid_meta(schema_version=True)),  # bool schema version
+            json.dumps(self._valid_meta(step_count=-1)),  # negative step_count
+            json.dumps(self._valid_meta(step_count="3")),  # non-int step_count
+            json.dumps(self._valid_meta(step_count=True)),  # bool step_count
+            json.dumps(self._valid_meta(workspace=123)),  # non-str workspace
+            json.dumps(self._valid_meta(passed="yes")),  # non-bool passed
+            json.dumps(self._valid_meta(started_at="")),  # blank timestamp
+            "x" * 5000,  # oversized beyond session_meta_max_bytes
+        ]
+
+        for idx, raw_meta in enumerate(bad_payloads):
+            run_dir = self.runs / f"fallback_trace_{idx}"
+            run_dir.mkdir()
+            (run_dir / SESSION_META_FILENAME).write_text(raw_meta, encoding="utf-8")
+            (run_dir / "trace.json").write_text(
+                json.dumps(
+                    {
+                        "task": {"id": f"task_{idx}", "instruction": f"Recovered trace {idx}"},
+                        "total_steps": 5,
+                        "workspace": "/repo/fallback",
+                        "finish_reason": "completed",
+                        "messages": [],
+                        "steps": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            record = _describe_session(run_dir, time.time(), "/repo/fallback")
+            self.assertIsNotNone(record, f"expected fallback for case {idx}")
+            assert record is not None
+            self.assertEqual(record["task_id"], f"task_{idx}")
+            self.assertEqual(record["total_steps"], 5)
+            self.assertEqual(record["preview"], f"Recovered trace {idx}")
+            self.assertEqual(record["workspace"], "/repo/fallback")
+            self.assertTrue(record["matches_workspace"])
+
+        # Corrupt meta.json with only trajectory.jsonl falls back to JSONL recovery
+        crashed_corrupt = self.runs / "fallback_jsonl"
+        crashed_corrupt.mkdir()
+        (crashed_corrupt / SESSION_META_FILENAME).write_text("{corrupt", encoding="utf-8")
+        (crashed_corrupt / "trajectory.jsonl").write_text(
+            json.dumps({"prompt_messages": [{"role": "user", "content": "JSONL fallback ask"}]})
+            + "\n",
+            encoding="utf-8",
+        )
+        crashed_rec = _describe_session(crashed_corrupt, time.time(), None)
+        self.assertIsNotNone(crashed_rec)
+        assert crashed_rec is not None
+        self.assertEqual(crashed_rec["total_steps"], 1)
+        self.assertEqual(crashed_rec["preview"], "JSONL fallback ask")
+
+    def test_load_session_messages_merges_sidecar_metadata_for_crashed_and_forked_runs(self):
+        """Invariant: load_session_messages enriches metadata with meta.json title, model, workspace, and cumulative step count."""
+        from core.session import write_session_meta
+
+        crashed = self.runs / "crashed_with_meta"
+        crashed.mkdir()
+        (crashed / "trajectory.jsonl").write_text(
+            json.dumps(
+                {
+                    "step_index": 5,
+                    "prompt_messages": [{"role": "user", "content": "Original ask"}],
+                    "model_response": {"content": "Working on it", "tool_calls": []},
+                    "tool_results": [],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        write_session_meta(
+            crashed,
+            self._valid_meta(
+                workspace="/repo/crashed",
+                model="anthropic/claude-sonnet-4",
+                title="Custom forked title (fork)",
+                step_count=5,
+                finish_reason="running",
+            ),
+        )
+
+        messages, meta = load_session_messages(crashed)
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(meta["workspace"], "/repo/crashed")
+        self.assertEqual(meta["title"], "Custom forked title (fork)")
+        self.assertEqual(meta["model"], "anthropic/claude-sonnet-4")
+        self.assertEqual(meta["total_steps"], 5)
+        self.assertEqual(meta["finish_reason"], "running")
+
+    def test_session_meta_defaults_are_declared_in_defaults_json(self):
+        """Invariant: meta.json filename, schema version, and limits are loaded declaratively from core/defaults.json."""
+        from core.defaults import load_defaults
+        from core.session import (
+            _META_MAX_BYTES,
+            _META_TITLE_MAX_CHARS,
+            PREVIEW_MAX_CHARS,
+            SESSION_META_FILENAME,
+            SESSION_META_SCHEMA_VERSION,
+        )
+
+        defaults = load_defaults()
+        self.assertEqual(SESSION_META_FILENAME, defaults["session_meta_filename"])
+        self.assertEqual(SESSION_META_SCHEMA_VERSION, defaults["session_meta_schema_version"])
+        self.assertEqual(_META_MAX_BYTES, defaults["session_meta_max_bytes"])
+        self.assertEqual(_META_TITLE_MAX_CHARS, defaults["session_meta_title_max_chars"])
+        self.assertEqual(PREVIEW_MAX_CHARS, defaults["session_preview_max_chars"])

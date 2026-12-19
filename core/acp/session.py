@@ -441,6 +441,19 @@ class AcpSession:
         except Exception:
             pass
 
+    def sync_meta(self, *, step_count_offset: int | None = None) -> None:
+        """Synchronizes live ACP session metadata (title, model, step count) to ``meta.json``."""
+        if not hasattr(self.tracer, "update_meta"):
+            return
+        active_model = (
+            self.harness.active_model_name() if hasattr(self.harness, "active_model_name") else None
+        )
+        self.tracer.update_meta(
+            title=self.title,
+            model=active_model if isinstance(active_model, str) and active_model.strip() else None,
+            step_count_offset=step_count_offset,
+        )
+
     def emit_session_info_update(self) -> None:
         """Emits an ACP ``session_info_update`` notification with title and ``updatedAt``."""
         self.emit_update(
@@ -926,6 +939,7 @@ class AcpSession:
             self.memory.reset()
             self.title = None
             self.updated_at = time.time()
+            self.sync_meta()
             with self.lock:
                 self._tool_exit_codes.clear()
             has_cost, raw_total = self._raw_session_cost()
@@ -1024,6 +1038,7 @@ class AcpSession:
         if self.title is None and raw_label.strip():
             self.title = raw_label.strip()[:60]
             title_assigned = True
+            self.sync_meta()
         if self.harness.checkpoint_manager is not None:
             label_text = extract_text(effective_prompt) or render_content_text(effective_prompt)
             self.harness.checkpoint_manager.create(
@@ -1067,6 +1082,7 @@ class AcpSession:
         self.emit_usage_update()
         if title_assigned:
             self.updated_at = time.time()
+            self.sync_meta()
             self.emit_session_info_update()
             title_assigned = False
 
@@ -1553,6 +1569,7 @@ class AcpSession:
         if callable(set_session_id):
             set_session_id(self.session_id)
         self.active_model_spec = value
+        self.sync_meta()
         if has_cost:
             self._prior_models_cost_usd += cur_cost
             self._prior_models_has_cost = True

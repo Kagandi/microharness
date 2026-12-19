@@ -7,7 +7,14 @@ import warnings
 from pathlib import Path
 from typing import Any, Callable
 
-from core.session import reconstruct_messages_from_steps
+from core.session import (
+    SESSION_META_FILENAME,
+    SESSION_META_SCHEMA_VERSION,
+    _first_user_text,
+    normalize_session_title,
+    reconstruct_messages_from_steps,
+    write_session_meta,
+)
 from core.types import (
     EvalResult,
     StepTrace,
@@ -356,6 +363,9 @@ def _step_record(step: StepTrace) -> dict[str, Any]:
     return record
 
 
+_UNSET: Any = object()
+
+
 class Tracer:
     """Collects telemetry during the agent run and exports structured traces."""
 
@@ -367,27 +377,86 @@ class Tracer:
         verbose: bool = True,
         compact: bool = False,
         formatters: dict[str, ActionFormatter] | None = None,
+        model: str | None = None,
+        title: str | None = None,
     ):
         self.task = task
         self.output_dir = output_dir
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.workspace = str(Path(workspace).resolve()) if workspace else None
         self.jsonl_path = self.output_dir / "trajectory.jsonl"
+        self.meta_path = self.output_dir / SESSION_META_FILENAME
         self.verbose = verbose
         self.compact = compact
         self.formatters: dict[str, ActionFormatter] = {
             **_ACTION_FORMATTERS,
             **(formatters or {}),
         }
+        self.model: str | None = model.strip() if isinstance(model, str) and model.strip() else None
+        self.title: str | None = normalize_session_title(
+            title if title is not None else task.instruction
+        )
         self.started_at: str = utc_timestamp()
+        self.updated_at: str = self.started_at
         self.finished_at: str | None = None
         self.steps: list[StepTrace] = []
+        self.base_step_count: int = 0
         self.eval_result: EvalResult | None = None
         self.finish_reason: str = "running"
         self.patch_diff: str | None = None
         self.telemetry: dict[str, Any] = {}
         self.checkpoint_metadata: dict[str, Any] | None = None
         self._suppress_next_text: bool = False
+        self._write_meta(updated_at=self.started_at)
+
+    @property
+    def step_count(self) -> int:
+        """Cumulative step count including any steps carried over from a resumed session."""
+        return self.base_step_count + len(self.steps)
+
+    def _build_meta_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema_version": SESSION_META_SCHEMA_VERSION,
+            "task_id": self.task.id,
+            "workspace": self.workspace,
+            "model": self.model,
+            "title": self.title,
+            "started_at": self.started_at,
+            "updated_at": self.updated_at,
+            "step_count": self.step_count,
+            "finish_reason": self.finish_reason,
+        }
+        if self.eval_result is not None:
+            payload["passed"] = bool(self.eval_result.passed)
+        return payload
+
+    def _write_meta(self, *, updated_at: str | None = None) -> None:
+        """Atomically persists the lightweight ``meta.json`` sidecar."""
+        self.updated_at = updated_at if updated_at is not None else utc_timestamp()
+        try:
+            write_session_meta(self.output_dir, self._build_meta_payload())
+        except Exception:
+            pass
+
+    def update_meta(
+        self,
+        *,
+        title: str | None | Any = _UNSET,
+        model: str | None | Any = _UNSET,
+        step_count_offset: int | None = None,
+        finish_reason: str | None = None,
+        updated_at: str | None = None,
+    ) -> None:
+        """Updates live session metadata and atomically rewrites ``meta.json``."""
+        if title is not _UNSET:
+            self.title = normalize_session_title(title) if isinstance(title, str) else None
+        if model is not _UNSET:
+            self.model = model.strip() if isinstance(model, str) and model.strip() else None
+        if step_count_offset is not None:
+            self.base_step_count = max(0, int(step_count_offset))
+        if finish_reason is not None:
+            self.finish_reason = finish_reason
+        self._write_meta(updated_at=updated_at)
 
     def log(self, text: str) -> None:
         if self.verbose:
@@ -434,6 +503,11 @@ class Tracer:
             step.timestamp = ts
         self.steps.append(step)
         self._append_jsonl(step)
+        if not self.title:
+            inferred = _first_user_text(getattr(step, "prompt_messages", None))
+            if inferred:
+                self.title = normalize_session_title(inferred)
+        self._write_meta()
 
         if not self.verbose:
             return
@@ -527,12 +601,17 @@ class Tracer:
         self.eval_result = eval_result
         self.patch_diff = patch_diff
         self.telemetry = telemetry if isinstance(telemetry, dict) else self._compute_telemetry()
+        if not self.model and isinstance(self.telemetry, dict):
+            telemetry_model = self.telemetry.get("model")
+            if isinstance(telemetry_model, str) and telemetry_model.strip():
+                self.model = telemetry_model.strip()
 
         json_path = self.output_dir / "trace.json"
         md_path = self.output_dir / "trace.md"
 
         self._export_json(json_path)
         self._export_markdown(md_path)
+        self._write_meta(updated_at=self.finished_at)
 
         return json_path, md_path
 
@@ -561,7 +640,7 @@ class Tracer:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "finish_reason": self.finish_reason,
-            "total_steps": len(self.steps),
+            "total_steps": self.step_count,
             "telemetry": self.telemetry,
             "patch_diff": self.patch_diff,
             "eval_result": {
@@ -595,7 +674,7 @@ class Tracer:
         ]
         if self.finished_at:
             lines.append(f"- **Finished**: `{self.finished_at}`")
-        lines.append(f"- **Total Steps**: {len(self.steps)}")
+        lines.append(f"- **Total Steps**: {self.step_count}")
         telemetry_usage = normalize_usage(self.telemetry) if self.telemetry else TokenUsage()
         prompt = telemetry_usage.prompt_tokens
         completion = telemetry_usage.completion_tokens

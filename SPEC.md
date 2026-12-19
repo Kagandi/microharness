@@ -364,8 +364,9 @@ while not done:
 * **`find_recent_sessions`** builds the `/resume` listing. It inspects a cheap window of recent
   runs first and only walks the full history when that window has no match for the current
   workspace, so an older session for the same repository is never hidden behind the ceiling.
-  Sessions are summarized from `trace.json`, falling back to `trajectory.jsonl` for a run that
-  crashed before writing its trace.
+  Sessions are summarized from the lightweight `<run_dir>/meta.json` sidecar in O(1) without
+  opening `trace.json` or `trajectory.jsonl`, transparently falling back to `trace.json` and
+  `trajectory.jsonl` for legacy runs or corrupt sidecars.
 * **`reconstruct_messages_from_steps` / `load_session_messages`** rebuild a conversation from
   persisted steps, skipping serialization-error placeholders so a mid-run crash cannot silently
   discard the history. The tracer re-exports these names for backwards compatibility.
@@ -375,6 +376,7 @@ while not done:
 ### 3.8 Telemetry, Git Patch Export & Interactive Chat (`core/tracer.py`, `core/session.py`, `core/interactive.py`, `core/harness.py`)
 * **Real-time Terminal Streaming**: Clean emoji indicators for Thoughts (`🧠`), Actions (`⚡`), Observations (`👁️`), Compactions (`🧹`), and User Input (`👤`).
 * **Artifact Persistence & Crash Recovery**: Every run writes:
+  * `meta.json`: Lightweight (<1 KB) session index sidecar written atomically (same-directory temporary file + `os.replace`) on run start, step/title/model updates, resume/fork, and finalization (`schema_version`, `task_id`, `workspace`, `model`, `title`, `started_at`, `updated_at`, `step_count`, `finish_reason`, and `passed` when evaluated). `_describe_session()` prefers `meta.json` without opening `trace.json` or `trajectory.jsonl`, enabling fast `/resume` and ACP `session/list` discovery with transparent fallback on missing or corrupt sidecars.
   * `trajectory.jsonl`: Append-only, per-step streaming persistence. Each step is written and flushed to disk as it completes, so a process or container crash mid-turn loses at most the in-flight step. Records are serialized with `default=str`, so non-JSON-native values (Decimals, `Path`, sets, custom objects) degrade to their string form instead of dropping the step. A step that cannot be serialized at all (circular references, non-primitive dict keys) is replaced by a placeholder carrying `serialization_error: true` and empty `prompt_messages`; the placeholder preserves `step_index` so the stream never contains index holes, and message reconstruction skips it in favour of the last step that recorded a real prompt. Recovery is therefore complete up to the most recent serializable step, not guaranteed unconditionally.
   * `trace.json`: Full machine-readable record of prompt states, latencies, tool calls, reconstructed messages, and patch diff.
   * `trace.md`: Formatted human-readable summary of the entire session including unified git diffs.
@@ -531,7 +533,7 @@ Deliberately unimplemented or bounded behaviour, recorded so it is not mistaken 
 **Sequencing**: (1) define and test the cancellation contract on `Model` and `Tool`; (2) introduce the transport abstraction behind the existing `CancellableModel` protocol so batch runs are unaffected; (3) settle rollback semantics for partially-executed steps; (4) make `Esc` the single cancel key and retire the split `Esc`/`Ctrl+C` distinction in §5.1.
 
 ### 5.3 Other limitations
-* **Bounded session discovery**: `find_recent_sessions` parses each candidate `trace.json` in full, so the second (correctness) pass over a large `runs_dir` is proportional to the number of session directories. Bounding it trades away the workspace-affinity guarantee; the two-pass structure keeps the common case cheap. A future session index (e.g. a small sidecar `meta.json`) would remove the trade-off entirely.
+* **Session discovery across very large `runs_dir` trees**: Each run writes an atomic `<run_dir>/meta.json` sidecar (<1 KB) on start, step/title/model updates, resume/fork, and finalization, and `_describe_session()` reads `meta.json` directly without opening `trace.json` or `trajectory.jsonl` (falling back cleanly to `trace.json` / `trajectory.jsonl` only for legacy or corrupt runs). `find_recent_sessions` still enumerates directory entries (`iterdir` + `stat`) and keeps its two-pass workspace-affinity scan so the common case only inspects the newest `max(limit * 5, 50)` runs while older same-workspace runs stay reachable via tiny sidecar reads.
 * **Unserializable step payloads**: Steps containing circular references or non-primitive dict keys are replaced by a placeholder, preserving the step index but not that step's message content. See §3.8.
 * **Bedrock via the OpenAI shim**: the `bedrock` provider (§3.5) talks to Bedrock's OpenAI-compatible endpoint, not the native Converse API. Consequences: the profile declares `cache_strategy: "openai_breakpoint"`, `cache_rolling_breakpoints: 0` (safe default; can be opted in declaratively via `providers.json` or `config.json` within `cache_max_breakpoints`), and `reasoning_format: "explicit_none"` (reasoning stated off, since the shim rejects tools alongside an unset effort) (with `cache_ttl` on, the first system text part carries an explicit `prompt_cache_breakpoint`; sub-1024-token prefixes are a server-side no-op; stale user copies keep `"none"` and simply skip breakpoints); only models whose card lists Chat Completions are served (Claude/Nova IDs return `model_not_found`), so the registry default is `us.openai.gpt-5.6-sol`; GCP service-account JWT auth (RS256) is out of stdlib scope.
 
