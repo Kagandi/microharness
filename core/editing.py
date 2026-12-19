@@ -4,9 +4,18 @@ from __future__ import annotations
 
 import ast
 import difflib
+import json
+import re
 import textwrap
 import warnings
 from collections.abc import Callable, Sequence
+
+import tomllib
+
+from core.defaults import load_defaults
+
+_SNIPPET_MAX_CHARS: int = int(load_defaults()["syntax_diagnostics_snippet_max_chars"])
+_TOML_POS_RE = re.compile(r"\s*\(at line (\d+), column (\d+)\)\s*$")
 
 
 def _exact_match_lines(content: str, target: str) -> list[int]:
@@ -239,6 +248,36 @@ def apply_text_edits(
     return updated, f"Successfully applied {total} edits in '{path_label}'."
 
 
+def _format_line_caret_snippet(content: str, lineno: int | None, colno: int | None) -> str | None:
+    """Formats a bounded source line and caret pointer for a 1-indexed ``(lineno, colno)``."""
+    if lineno is None or lineno < 1:
+        return None
+    lines = content.splitlines()
+    if lineno > len(lines):
+        return None
+    raw_line = lines[lineno - 1]
+    if colno is None or colno < 1 or colno > len(raw_line) + 1:
+        if len(raw_line) > _SNIPPET_MAX_CHARS:
+            return f"  {raw_line[:_SNIPPET_MAX_CHARS]}..."
+        return f"  {raw_line}"
+
+    if len(raw_line) <= _SNIPPET_MAX_CHARS:
+        caret = " " * (colno - 1) + "^"
+        return f"  {raw_line}\n  {caret}"
+
+    col_idx = colno - 1
+    half = max(1, _SNIPPET_MAX_CHARS // 2)
+    start = max(0, col_idx - half)
+    end = min(len(raw_line), start + _SNIPPET_MAX_CHARS)
+    start = max(0, end - _SNIPPET_MAX_CHARS)
+    prefix = "..." if start > 0 else ""
+    suffix = "..." if end < len(raw_line) else ""
+    window = f"{prefix}{raw_line[start:end]}{suffix}"
+    caret_pos = len(prefix) + (col_idx - start)
+    caret = " " * caret_pos + "^"
+    return f"  {window}\n  {caret}"
+
+
 def check_python_syntax(content: str, path_label: str = "file") -> str | None:
     """Checks Python syntax with ``ast.parse`` and returns a concise line/column diagnostic, or ``None``."""
     try:
@@ -260,9 +299,69 @@ def check_python_syntax(content: str, path_label: str = "file") -> str | None:
         if exc.text:
             raw_line = exc.text.rstrip("\r\n")
             if exc.offset is not None and 1 <= exc.offset <= len(raw_line) + 1:
-                caret = " " * (exc.offset - 1) + "^"
-                return f"{header}\n  {raw_line}\n  {caret}"
-            return f"{header}\n  {raw_line}"
+                snippet = _format_line_caret_snippet(raw_line, 1, exc.offset)
+                if snippet:
+                    return f"{header}\n{snippet}"
+            snippet = _format_line_caret_snippet(raw_line, 1, None)
+            if snippet:
+                return f"{header}\n{snippet}"
         return header
     except ValueError as exc:
         return f"Syntax error in '{path_label}': {exc}"
+
+
+def check_json_syntax(content: str, path_label: str = "file") -> str | None:
+    """Checks JSON syntax with ``json.loads`` and returns a concise line/column diagnostic, or ``None``."""
+    try:
+        json.loads(content)
+        return None
+    except json.JSONDecodeError as exc:
+        msg = exc.msg or "invalid JSON"
+        header = (
+            f"JSON syntax error in '{path_label}' at line {exc.lineno}, column {exc.colno}: {msg}"
+        )
+        snippet = _format_line_caret_snippet(content, exc.lineno, exc.colno)
+        return f"{header}\n{snippet}" if snippet else header
+    except ValueError as exc:
+        return f"JSON syntax error in '{path_label}': {exc}"
+
+
+def check_toml_syntax(content: str, path_label: str = "file") -> str | None:
+    """Checks TOML syntax with ``tomllib.loads`` and returns a concise line/column diagnostic, or ``None``."""
+    try:
+        tomllib.loads(content)
+        return None
+    except tomllib.TOMLDecodeError as exc:
+        raw_lineno = getattr(exc, "lineno", None)
+        raw_colno = getattr(exc, "colno", None)
+        if isinstance(raw_lineno, int) and isinstance(raw_colno, int):
+            lineno: int | None = raw_lineno
+            colno: int | None = raw_colno
+            raw_msg = getattr(exc, "msg", None)
+            msg = str(raw_msg) if isinstance(raw_msg, str) and raw_msg else str(exc)
+        else:
+            raw_text = str(exc)
+            match = _TOML_POS_RE.search(raw_text)
+            if match:
+                lineno = int(match.group(1))
+                colno = int(match.group(2))
+                msg = raw_text[: match.start()].strip() or "invalid TOML"
+            else:
+                lineno = None
+                colno = None
+                msg = raw_text or "invalid TOML"
+
+        if lineno is not None and colno is not None:
+            header = f"TOML syntax error in '{path_label}' at line {lineno}, column {colno}: {msg}"
+            snippet = _format_line_caret_snippet(content, lineno, colno)
+            return f"{header}\n{snippet}" if snippet else header
+        return f"TOML syntax error in '{path_label}': {msg}"
+    except ValueError as exc:
+        return f"TOML syntax error in '{path_label}': {exc}"
+
+
+BUILTIN_SYNTAX_VALIDATORS: dict[str, Callable[[str, str], str | None]] = {
+    "python": check_python_syntax,
+    "json": check_json_syntax,
+    "toml": check_toml_syntax,
+}

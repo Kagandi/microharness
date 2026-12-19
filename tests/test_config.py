@@ -607,6 +607,9 @@ class TestDeclarativeDefaults(unittest.TestCase):
             DEFAULT_DOOM_LOOP_THRESHOLD,
             DEFAULT_HOOK_COMMAND_TIMEOUT,
             DEFAULT_MAX_HOOK_OUTPUT_CHARS,
+            DEFAULT_SYNTAX_DIAGNOSTICS_BUILTIN_VALIDATORS,
+            DEFAULT_SYNTAX_DIAGNOSTICS_ENABLE_EXTERNAL,
+            DEFAULT_SYNTAX_DIAGNOSTICS_EXTERNAL_CHECKERS,
         )
         from core.memory import Memory
         from core.model import HttpChatModel
@@ -637,6 +640,18 @@ class TestDeclarativeDefaults(unittest.TestCase):
         self.assertEqual(DEFAULT_DOOM_LOOP_MAX_NUDGES, raw["doom_loop_max_nudges"])
         self.assertEqual(DEFAULT_HOOK_COMMAND_TIMEOUT, raw["hook_command_timeout"])
         self.assertEqual(DEFAULT_MAX_HOOK_OUTPUT_CHARS, raw["max_hook_output_chars"])
+        self.assertEqual(
+            DEFAULT_SYNTAX_DIAGNOSTICS_BUILTIN_VALIDATORS,
+            raw["syntax_diagnostics_builtin_validators"],
+        )
+        self.assertEqual(
+            DEFAULT_SYNTAX_DIAGNOSTICS_EXTERNAL_CHECKERS,
+            raw["syntax_diagnostics_external_checkers"],
+        )
+        self.assertEqual(
+            DEFAULT_SYNTAX_DIAGNOSTICS_ENABLE_EXTERNAL,
+            raw["syntax_diagnostics_enable_external"],
+        )
         self.assertEqual(DEFAULT_MAX_EMPTY_NUDGES, raw["max_empty_nudges"])
         self.assertEqual(SEARCH_LIMIT, raw["session_search_limit"])
         self.assertEqual(DEFAULT_STREAM, raw["stream"])
