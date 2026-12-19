@@ -593,7 +593,7 @@ microharness/
 ├── examples/
 │   ├── plugins/claude/     # External Claude subscription OAuth (PKCE) & Messages API plugin (`microharness plugin install ...`)
 │   ├── plugins/codex/      # External ChatGPT Codex OAuth (PKCE) & Responses API plugin (`microharness plugin install ...`)
-│   └── presets/            # Reference & benchmark agent presets (single-agent, hy4-solo, hy4-skilled, ...)
+│   └── presets/            # Reference & benchmark agent presets (single-agent, solo, skilled-solo, ...)
 ├── core/
 │   ├── cli/            # Subcommand CLIs (`auth.py`, `plugin.py`, `acp.py`) & shared `CliContext`
 │   ├── types.py        # Clean dataclasses (Message, StreamEvent, ToolCall, Task, Trajectory, RunResult)
