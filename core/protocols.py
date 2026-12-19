@@ -140,6 +140,19 @@ class ContextWindowAwareModel(Model, Protocol):
 
 
 @runtime_checkable
+class Compactor(Protocol):
+    """Pluggable strategy that collapses older conversation turns into a summary message."""
+
+    def compact(
+        self,
+        messages: Sequence[Message],
+        *,
+        modified_files: Sequence[str] = (),
+        max_context_tokens: int = 0,
+    ) -> Message: ...
+
+
+@runtime_checkable
 class ToolProvider(Protocol):
     """Lifecycle-aware provider of tools and optional prompt summary."""
 

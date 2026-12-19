@@ -118,6 +118,7 @@ from core.prompts import (
 from core.protocols import (
     AuthFlowProvider,
     CancellableModel,
+    Compactor,
     ModelProvider,
     StreamCallback,
     StreamingModel,
@@ -285,6 +286,7 @@ class Harness:
         docker_pids_limit: int | None = None,
         preset: AgentPreset | str | Path | None = None,
         stream: bool | None = None,
+        compactor: Compactor | None = None,
     ):
         self.model = model
         config_hook_arg, extra_hook_items = self._parse_hooks_arg(hooks)
@@ -359,6 +361,7 @@ class Harness:
             model_providers=model_providers,
             auth_flows=auth_flows,
             plugin_provider_profiles=plugin_provider_profiles,
+            compactor=compactor,
         )
 
     @staticmethod
@@ -649,8 +652,15 @@ class Harness:
         model_providers: Sequence[ModelProvider] | None,
         auth_flows: Sequence[AuthFlowProvider] | None,
         plugin_provider_profiles: Mapping[str, Mapping[str, Any]] | None,
+        compactor: Compactor | None = None,
     ) -> None:
         """Stage 3: apply model capabilities, load auth/provider plugins, and init runtime state."""
+        if compactor is not None and not isinstance(compactor, Compactor):
+            raise TypeError(
+                "compactor must implement the Compactor protocol (compact()), "
+                f"got {type(compactor).__name__}."
+            )
+        self.compactor: Compactor | None = compactor
         if isinstance(self.model, CacheAwareModel):
             self.model.set_cache_ttl(self.cache_ttl)
         if isinstance(self.model, ReasoningAwareModel):
@@ -2141,6 +2151,7 @@ class Harness:
             user_prompt=initial_user_prompt,
             max_context_tokens=effective_max_context,
             trigger_ratio=effective_trigger_ratio,
+            compactor=self.compactor,
         )
         task = Task(
             id=task_id,
