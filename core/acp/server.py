@@ -41,7 +41,7 @@ from core.acp.rpc import (
 )
 from core.acp.session import AcpSession
 from core.environment import GuardedEnvironment
-from core.session import find_recent_sessions, load_session
+from core.session import extract_session_title, find_recent_sessions, load_session
 from core.types import Message, extract_text, render_content_text
 
 
@@ -284,18 +284,7 @@ class AcpServer:
             else:
                 target_cwd = self._default_cwd
 
-        task_meta = meta.get("task")
-        loaded_title = (
-            str(task_meta.get("instruction") or "").strip()
-            if isinstance(task_meta, Mapping)
-            else ""
-        )
-        if not loaded_title:
-            for msg in messages:
-                if msg.role == "user":
-                    loaded_title = (extract_text(msg.content) or "").strip()
-                    if loaded_title:
-                        break
+        loaded_title = extract_session_title(messages, meta) or ""
 
         raw_exit_codes = meta.get("tool_exit_codes")
         tool_exit_codes = (
@@ -357,9 +346,11 @@ class AcpServer:
         session.memory.restore_messages(
             messages, refresh_system_prompt=session.memory.system_prompt
         )
-        session.step_index = int(meta.get("total_steps") or 0) + 1
+        resumed_steps = int(meta.get("total_steps") or 0)
+        session.step_index = resumed_steps + 1
         if loaded_title:
             session.title = loaded_title[:60]
+        session.sync_meta(step_count_offset=resumed_steps)
         if tool_exit_codes:
             with session.lock:
                 session._tool_exit_codes.update(tool_exit_codes)
@@ -507,6 +498,7 @@ class AcpServer:
         forked.always_allow_actions = snapshot["always_allow"]
         forked.always_reject_actions = snapshot["always_reject"]
         forked._tool_exit_codes = snapshot["tool_exit_codes"]
+        forked.sync_meta(step_count_offset=max(0, forked.step_index - 1))
 
     def _fork_active_session(
         self,
@@ -566,10 +558,12 @@ class AcpServer:
             task_id=f"acp_fork_{new_session_id}",
         )
         forked.memory.restore_messages(messages, refresh_system_prompt=forked.memory.system_prompt)
-        forked.step_index = int(meta.get("total_steps") or 0) + 1
+        resumed_steps = int(meta.get("total_steps") or 0)
+        forked.step_index = resumed_steps + 1
         forked.title = self._forked_title(loaded_title)
         if tool_exit_codes:
             forked._tool_exit_codes.update(tool_exit_codes)
+        forked.sync_meta(step_count_offset=resumed_steps)
         return new_session_id, forked
 
     def handle_session_fork(self, params: Mapping[str, Any]) -> dict[str, Any]:
@@ -734,7 +728,12 @@ class AcpServer:
                 else str(self._default_cwd)
             )
             mtime = float(record.get("mtime") or 0.0)
-            updated_at = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+            raw_updated = record.get("updated_at")
+            updated_at = (
+                raw_updated.strip()
+                if isinstance(raw_updated, str) and raw_updated.strip()
+                else datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+            )
             entries.append(
                 (
                     mtime,

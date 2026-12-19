@@ -143,6 +143,7 @@ from core.providers import (
 )
 from core.session import (
     CliStreamRenderer,
+    extract_session_title,
     find_recent_sessions,
     load_session,
     rate_limit_wait,
@@ -2168,6 +2169,7 @@ class Harness:
             workspace=workspace,
             verbose=self.verbose,
             formatters=self.action_formatters,
+            model=self.active_model_name() or None,
         )
         loop = AgentLoop(model=self.model, memory=memory, tools=tool_registry)
         self.active_loop = loop
@@ -2862,7 +2864,9 @@ class Harness:
             state = self._build_tui_state(
                 TUIState(title=tui_title), env, commands, skills, subagents=subagents
             )
-            turns = TurnState(step_index=self._replay_resumed_session(state, memory, resume))
+            turns = TurnState(
+                step_index=self._replay_resumed_session(state, memory, resume, tracer=tracer)
+            )
 
             tui = CursesTUI(state)
             ui = TuiUI(
@@ -2994,7 +2998,13 @@ class Harness:
         state.set_available_providers(self.get_auth_statuses())
         return state
 
-    def _replay_resumed_session(self, state: Any, memory: Memory, resume: Any) -> int:
+    def _replay_resumed_session(
+        self,
+        state: Any,
+        memory: Memory,
+        resume: Any,
+        tracer: Tracer | None = None,
+    ) -> int:
         """Restores a previous session and replays its transcript into the TUI."""
         if not resume:
             return 1
@@ -3006,7 +3016,14 @@ class Harness:
             return 1
 
         memory.restore_messages(messages, refresh_system_prompt=memory.system_prompt)
-        step_index = meta.get("total_steps", 0) + 1
+        resumed_steps = int(meta.get("total_steps") or 0)
+        step_index = resumed_steps + 1
+        if tracer is not None:
+            tracer.update_meta(
+                title=extract_session_title(messages, meta),
+                step_count_offset=resumed_steps,
+                model=self.active_model_name() or None,
+            )
         replay_messages(state, messages)
         state.add_system(
             f"🔄 Resumed session '{meta.get('run_id')}' "

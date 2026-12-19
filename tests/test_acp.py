@@ -4795,6 +4795,281 @@ class TestAcpSessionFixes(TestAcpServerIntegration):
         self.assertNotIn("/", AcpServer._load_task_id("../a/b"))
         self.assertNotIn("..", AcpServer._load_task_id("../a/b"))
 
+    def test_acp_meta_sidecar_sync_across_list_load_fork_and_live_updates(self):
+        """Invariant: ACP session/new, prompt, model switch, /new, session/fork, session/load, and session/list stay synced via meta.json without reading trace.json."""
+        from unittest.mock import patch
+
+        from core.session import SESSION_META_FILENAME, read_session_meta
+
+        model = MockModel(
+            script=[
+                ("Initial answer", []),
+                ("After reset answer", []),
+                ("Forked answer", []),
+                ("Reloaded answer", []),
+            ]
+        )
+        model.model = "mock-a"
+
+        def _factory(cwd: Path, mcp_servers: dict[str, dict[str, Any]]) -> Harness:
+            h = Harness(
+                model=model,
+                workspace_dir=cwd,
+                runs_dir=self.runs_dir,
+                include_tool_docs=False,
+                checkpoints=True,
+                verbose=False,
+            )
+            h.merged_config["models"] = {"alpha": "mock-a", "beta": "mock-b"}
+
+            def _switch(spec: str):
+                if spec == "alpha":
+                    h.model.model = "mock-a"
+                    return True, "Switched to alpha", h.model
+                if spec == "beta":
+                    h.model.model = "mock-b"
+                    return True, "Switched to beta", h.model
+                return False, f"Unknown {spec}", h.model
+
+            h.switch_model = _switch  # type: ignore[method-assign]
+            return h
+
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=_factory,
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            client.recv()
+
+            # 1. session/new writes initial meta.json
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws)},
+                }
+            )
+            sid = client.recv()["result"]["sessionId"]
+            client.recv()
+            client.recv()
+            run_dir = client.server._sessions[sid].run_dir
+            meta_init = read_session_meta(run_dir / SESSION_META_FILENAME)
+            self.assertIsNotNone(meta_init)
+            assert meta_init is not None
+            self.assertEqual(meta_init["step_count"], 0)
+            self.assertEqual(meta_init["model"], "mock-a")
+            self.assertEqual(meta_init["workspace"], str(self.ws.resolve()))
+            self.assertIsNone(meta_init["title"])
+            self.assertEqual(meta_init["finish_reason"], "running")
+
+            # 2. Model switch updates meta.json live
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/set_config_option",
+                    "params": {"sessionId": sid, "configId": "model", "value": "beta"},
+                }
+            )
+            client.recv_until_id(3)
+            meta_switched = read_session_meta(run_dir / SESSION_META_FILENAME)
+            assert meta_switched is not None
+            self.assertEqual(meta_switched["model"], "mock-b")
+
+            # 3. First prompt updates title and step_count live
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "Build sidecar index"}],
+                    },
+                }
+            )
+            client.recv_until_id(4)
+            meta_turn1 = read_session_meta(run_dir / SESSION_META_FILENAME)
+            assert meta_turn1 is not None
+            self.assertEqual(meta_turn1["title"], "Build sidecar index")
+            self.assertEqual(meta_turn1["step_count"], 1)
+
+            # 4. /new clears live title in meta.json, next prompt sets new title
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "/new"}],
+                    },
+                }
+            )
+            client.recv_until_id(5)
+            meta_reset = read_session_meta(run_dir / SESSION_META_FILENAME)
+            assert meta_reset is not None
+            self.assertIsNone(meta_reset["title"])
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "Fresh title after reset"}],
+                    },
+                }
+            )
+            client.recv_until_id(6)
+            meta_turn2 = read_session_meta(run_dir / SESSION_META_FILENAME)
+            assert meta_turn2 is not None
+            self.assertEqual(meta_turn2["title"], "Fresh title after reset")
+            self.assertEqual(meta_turn2["step_count"], 2)
+
+            # 5. session/fork (active) writes meta.json with forked title, inherited model, and carried step_count
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "session/fork",
+                    "params": {"sessionId": sid},
+                }
+            )
+            fork_resp, _ = client.recv_until_id(7)
+            fork_sid = fork_resp["result"]["sessionId"]
+            fork_dir = client.server._sessions[fork_sid].run_dir
+            meta_fork = read_session_meta(fork_dir / SESSION_META_FILENAME)
+            assert meta_fork is not None
+            self.assertEqual(meta_fork["title"], "Fresh title after reset (fork)")
+            self.assertEqual(meta_fork["model"], "mock-b")
+            self.assertEqual(meta_fork["step_count"], 2)
+
+            # Prompt on forked session increments cumulative step_count to 3
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": fork_sid,
+                        "prompt": [{"type": "text", "text": "Continue on fork"}],
+                    },
+                }
+            )
+            client.recv_until_id(8)
+            meta_fork_after = read_session_meta(fork_dir / SESSION_META_FILENAME)
+            assert meta_fork_after is not None
+            self.assertEqual(meta_fork_after["step_count"], 3)
+
+            # Close both sessions -> finish_reason="session_ended" in meta.json
+            for close_id, close_sid in ((9, sid), (10, fork_sid)):
+                client.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": close_id,
+                        "method": "session/close",
+                        "params": {"sessionId": close_sid},
+                    }
+                )
+                client.recv_until_id(close_id)
+
+            meta_fork_closed = read_session_meta(fork_dir / SESSION_META_FILENAME)
+            assert meta_fork_closed is not None
+            self.assertEqual(meta_fork_closed["finish_reason"], "session_ended")
+            self.assertEqual(meta_fork_closed["step_count"], 3)
+
+            # 6. session/list discovers persisted sessions via meta.json without opening trace.json or trajectory.jsonl
+            real_open = Path.open
+            real_read_text = Path.read_text
+
+            def forbid_trace_open(path_self, *args, **kwargs):
+                if path_self.name in ("trace.json", "trajectory.jsonl"):
+                    raise AssertionError(f"session/list must not open {path_self.name}")
+                return real_open(path_self, *args, **kwargs)
+
+            def forbid_trace_read(path_self, *args, **kwargs):
+                if path_self.name in ("trace.json", "trajectory.jsonl"):
+                    raise AssertionError(f"session/list must not read {path_self.name}")
+                return real_read_text(path_self, *args, **kwargs)
+
+            with (
+                patch.object(Path, "open", forbid_trace_open),
+                patch.object(Path, "read_text", forbid_trace_read),
+            ):
+                client.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "session/list",
+                        "params": {"cwd": str(self.ws)},
+                    }
+                )
+                list_resp, _ = client.recv_until_id(11)
+
+            listed = {row["sessionId"]: row for row in list_resp["result"]["sessions"]}
+            self.assertIn(fork_dir.name, listed)
+            self.assertEqual(listed[fork_dir.name]["title"], "Fresh title after reset (fork)")
+            self.assertEqual(listed[fork_dir.name]["updatedAt"], meta_fork_closed["updated_at"])
+
+            # 7. session/load restores forked title and carried step_count into loaded run's meta.json
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "session/load",
+                    "params": {"sessionId": fork_dir.name, "cwd": str(self.ws)},
+                }
+            )
+            client.recv_until_id(12)
+            loaded_sess = client.server._sessions[fork_dir.name]
+            loaded_dir = loaded_sess.run_dir
+            meta_loaded = read_session_meta(loaded_dir / SESSION_META_FILENAME)
+            assert meta_loaded is not None
+            self.assertEqual(meta_loaded["title"], "Fresh title after reset (fork)")
+            self.assertEqual(meta_loaded["step_count"], 3)
+
+            # Follow-up prompt on loaded session increments cumulative step_count to 4
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 13,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": fork_dir.name,
+                        "prompt": [{"type": "text", "text": "Post-load turn"}],
+                    },
+                }
+            )
+            client.recv_until_id(13)
+            meta_loaded_after = read_session_meta(loaded_dir / SESSION_META_FILENAME)
+            assert meta_loaded_after is not None
+            self.assertEqual(meta_loaded_after["step_count"], 4)
+            self.assertEqual(meta_loaded_after["title"], "Fresh title after reset (fork)")
+
+            # 8. session/fork of a persisted (closed) session syncs meta.json with forked title and carried step_count
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 14,
+                    "method": "session/fork",
+                    "params": {"sessionId": run_dir.name, "cwd": str(self.ws)},
+                }
+            )
+            pfork_resp, _ = client.recv_until_id(14)
+            pfork_sid = pfork_resp["result"]["sessionId"]
+            pfork_dir = client.server._sessions[pfork_sid].run_dir
+            meta_pfork = read_session_meta(pfork_dir / SESSION_META_FILENAME)
+            assert meta_pfork is not None
+            self.assertEqual(meta_pfork["title"], "Fresh title after reset (fork)")
+            self.assertEqual(meta_pfork["step_count"], 2)
+        finally:
+            client.close()
+
 
 if __name__ == "__main__":
     unittest.main()

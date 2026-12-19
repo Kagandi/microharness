@@ -111,7 +111,7 @@ Command hooks and Python hook objects can also be configured in `config.json` (p
 ## 7. Checkpoints (`/undo`) & Tracing (`core/checkpoints.py`, `core/tracer.py`)
 
 - **Pre-Turn Checkpoints**: Before each interactive turn, `CheckpointManager` captures lightweight workspace state (via isolated `git write-tree` with a temporary `GIT_INDEX_FILE` in git repos, or scoped file backups outside git). Running `/undo` reverts workspace edits and memory to the pre-turn checkpoint without touching `HEAD` or git branches.
-- **Session Tracing**: Every run writes machine-readable `trace.json`, human-readable `trace.md`, and `patch.diff` (in git repos) inside `~/.microharness/runs/<run_id>/`.
+- **Session Tracing & O(1) Sidecar Index**: Every run writes machine-readable `trace.json`, human-readable `trace.md`, append-only `trajectory.jsonl`, `patch.diff` (in git repos), and a lightweight `<run_dir>/meta.json` sidecar (<1 KB, written atomically via temp file + `os.replace` on run start, step/title/model updates, resume/fork, and finalization with `schema_version`, `task_id`, `workspace`, `model`, `title`, `started_at`, `updated_at`, `step_count`, `finish_reason`, and optional `passed`) inside `~/.microharness/runs/<run_id>/`. Session discovery (`_describe_session()` / `find_recent_sessions()` used by `/resume` and ACP `session/list`) prefers `meta.json` directly without opening `trace.json` or `trajectory.jsonl`, transparently falling back to `trace.json` / `trajectory.jsonl` for legacy or corrupt sidecars.
 
 ---
 

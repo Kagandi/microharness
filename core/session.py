@@ -12,7 +12,9 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, TextIO
@@ -61,6 +63,11 @@ NOT_FOUND = "Session not found: no resumable session available"
 
 # Enough history for numeric / substring session selectors to resolve.
 SEARCH_LIMIT: int = int(_DEFAULTS["session_search_limit"])
+SESSION_META_FILENAME: str = str(_DEFAULTS["session_meta_filename"])
+SESSION_META_SCHEMA_VERSION: int = int(_DEFAULTS["session_meta_schema_version"])
+_META_MAX_BYTES: int = int(_DEFAULTS["session_meta_max_bytes"])
+_META_TITLE_MAX_CHARS: int = int(_DEFAULTS["session_meta_title_max_chars"])
+PREVIEW_MAX_CHARS: int = int(_DEFAULTS["session_preview_max_chars"])
 _TRACE_FULL_READ_MAX_BYTES: int = int(_DEFAULTS["session_trace_full_read_max_bytes"])
 _TRACE_HEADER_MAX_BYTES: int = int(_DEFAULTS["session_trace_header_max_bytes"])
 _JSONL_TAIL_CHUNK_BYTES: int = int(_DEFAULTS["session_jsonl_tail_chunk_bytes"])
@@ -838,11 +845,128 @@ def load_session(
 
 
 # --------------------------------------------------------------------------
-# Reading persisted sessions
+# Reading persisted sessions & meta.json sidecars
 # --------------------------------------------------------------------------
 
-PREVIEW_MAX_CHARS = 60
 _ELLIPSIS = "..."
+
+
+def normalize_session_title(
+    text: str | None,
+    max_chars: int = _META_TITLE_MAX_CHARS,
+) -> str | None:
+    """Normalizes a session title into a single bounded line, or returns ``None`` if empty."""
+    if not isinstance(text, str):
+        return None
+    cleaned = " ".join(line.strip() for line in text.splitlines() if line.strip()).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > max_chars:
+        return cleaned[:max_chars]
+    return cleaned
+
+
+def extract_session_title(
+    messages: Sequence[Message | Mapping[str, Any]],
+    meta: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Extracts the best session title from sidecar metadata, task instruction, or first user turn."""
+    if isinstance(meta, Mapping):
+        if title := normalize_session_title(
+            meta.get("title") if isinstance(meta.get("title"), str) else None
+        ):
+            return title
+        task_meta = meta.get("task")
+        if isinstance(task_meta, Mapping):
+            raw_instr = task_meta.get("instruction")
+            if title := normalize_session_title(raw_instr if isinstance(raw_instr, str) else None):
+                return title
+    for msg in messages:
+        if isinstance(msg, Message):
+            role = msg.role
+            content: Any = msg.content
+        elif isinstance(msg, Mapping):
+            role = msg.get("role")
+            content = msg.get("content")
+        else:
+            continue
+        if role == "user" and content:
+            if title := normalize_session_title(render_content_text(content)):
+                return title
+    return None
+
+
+def write_session_meta(run_dir: Path, payload: Mapping[str, Any]) -> Path:
+    """Atomically writes ``<run_dir>/meta.json`` using a same-directory temp file and ``os.replace``."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = run_dir / SESSION_META_FILENAME
+    encoded = json.dumps(dict(payload), separators=(",", ":"), ensure_ascii=False, default=str)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=run_dir,
+            prefix=f".{SESSION_META_FILENAME}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(encoded + "\n")
+            tmp.flush()
+        os.replace(tmp_path, meta_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return meta_path
+
+
+def read_session_meta(
+    meta_path: Path,
+    max_bytes: int = _META_MAX_BYTES,
+) -> dict[str, Any] | None:
+    """Reads and validates a lightweight ``meta.json`` sidecar, returning ``None`` if invalid."""
+    try:
+        size = meta_path.stat().st_size
+        if size <= 0 or size > max_bytes:
+            return None
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    schema_version = data.get("schema_version")
+    if isinstance(schema_version, bool) or schema_version != SESSION_META_SCHEMA_VERSION:
+        return None
+    if not isinstance(data.get("task_id"), str):
+        return None
+    step_count = data.get("step_count")
+    if isinstance(step_count, bool) or not isinstance(step_count, int) or step_count < 0:
+        return None
+    workspace = data.get("workspace")
+    if workspace is not None and not isinstance(workspace, str):
+        return None
+    model = data.get("model")
+    if model is not None and not isinstance(model, str):
+        return None
+    title = data.get("title")
+    if title is not None and not isinstance(title, str):
+        return None
+    started_at = data.get("started_at")
+    if not isinstance(started_at, str) or not started_at.strip():
+        return None
+    updated_at = data.get("updated_at")
+    if not isinstance(updated_at, str) or not updated_at.strip():
+        return None
+    if not isinstance(data.get("finish_reason"), str):
+        return None
+    if "passed" in data and data["passed"] is not None and not isinstance(data["passed"], bool):
+        return None
+    return data
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -1023,16 +1147,58 @@ def _clip_preview(text: str) -> str:
     return text[: PREVIEW_MAX_CHARS - len(_ELLIPSIS)] + _ELLIPSIS
 
 
+def _describe_session_from_meta(
+    meta_file: Path,
+    entry: Path,
+    mtime: float,
+    target_ws: str | None,
+) -> dict[str, Any] | None:
+    """Builds a session listing record directly from a validated ``meta.json`` sidecar."""
+    meta = read_session_meta(meta_file)
+    if meta is None:
+        return None
+
+    workspace_raw = meta.get("workspace")
+    workspace = workspace_raw if isinstance(workspace_raw, str) and workspace_raw else None
+    raw_title = (meta.get("title") or "").strip()
+    record: dict[str, Any] = {
+        "run_id": entry.name,
+        "run_dir": str(entry),
+        "task_id": meta["task_id"] or entry.name,
+        "total_steps": meta["step_count"],
+        "preview": _clip_preview(raw_title) or "(no user prompt)",
+        "workspace": workspace,
+        "mtime": mtime,
+        "finish_reason": meta["finish_reason"],
+        "matches_workspace": bool(target_ws and workspace and target_ws == workspace),
+        "started_at": meta["started_at"],
+        "updated_at": meta["updated_at"],
+    }
+    if meta.get("model") is not None:
+        record["model"] = meta["model"]
+    if isinstance(meta.get("passed"), bool):
+        record["passed"] = meta["passed"]
+    return record
+
+
 def _describe_session(entry: Path, mtime: float, target_ws: str | None) -> dict[str, Any] | None:
     """Summarizes one run directory, or returns ``None`` when it is not a session.
 
-    Prefers ``trace.json`` (complete) and falls back to ``trajectory.jsonl`` for a
-    run that crashed before it could write its trace.
+    Prefers the lightweight ``meta.json`` sidecar when present and valid without
+    opening ``trace.json`` or ``trajectory.jsonl``. Falls back to ``trace.json``
+    (complete) and ``trajectory.jsonl`` (crashed) when ``meta.json`` is missing
+    or corrupt.
     """
     trace_file = entry / "trace.json"
     jsonl_file = entry / "trajectory.jsonl"
     if not (trace_file.is_file() or jsonl_file.is_file()):
         return None
+
+    meta_file = entry / SESSION_META_FILENAME
+    if meta_file.is_file():
+        meta_record = _describe_session_from_meta(meta_file, entry, mtime, target_ws)
+        if meta_record is not None:
+            return meta_record
 
     total_steps = 0
     preview = ""
@@ -1285,6 +1451,26 @@ def load_session_messages(run_dir: Path | str) -> tuple[list[dict[str, Any]], di
 
     trace_file = dir_path / "trace.json"
     jsonl_file = dir_path / "trajectory.jsonl"
+    meta_file = dir_path / SESSION_META_FILENAME
+    sidecar = read_session_meta(meta_file) if meta_file.is_file() else None
+
+    def _merge_sidecar(meta_dict: dict[str, Any]) -> dict[str, Any]:
+        if sidecar is None:
+            return meta_dict
+        if sidecar.get("title"):
+            meta_dict["title"] = sidecar["title"]
+        if sidecar.get("model") is not None:
+            meta_dict["model"] = sidecar["model"]
+        if meta_dict.get("workspace") is None and sidecar.get("workspace"):
+            meta_dict["workspace"] = sidecar["workspace"]
+        if meta_dict.get("finish_reason") == "unknown" and sidecar.get("finish_reason"):
+            meta_dict["finish_reason"] = sidecar["finish_reason"]
+        meta_dict["total_steps"] = max(
+            int(meta_dict.get("total_steps") or 0), sidecar["step_count"]
+        )
+        if isinstance(sidecar.get("passed"), bool):
+            meta_dict["passed"] = sidecar["passed"]
+        return meta_dict
 
     if trace_file.is_file():
         try:
@@ -1308,9 +1494,9 @@ def load_session_messages(run_dir: Path | str) -> tuple[list[dict[str, Any]], di
             if exit_codes:
                 metadata["tool_exit_codes"] = exit_codes
             if isinstance(data.get("messages"), list) and data["messages"]:
-                return data["messages"], metadata
+                return data["messages"], _merge_sidecar(metadata)
             if data.get("steps"):
-                return reconstruct_messages_from_steps(data["steps"]), metadata
+                return reconstruct_messages_from_steps(data["steps"]), _merge_sidecar(metadata)
 
     if jsonl_file.is_file():
         try:
@@ -1325,7 +1511,7 @@ def load_session_messages(run_dir: Path | str) -> tuple[list[dict[str, Any]], di
                 exit_codes = _extract_tool_exit_codes(steps)
                 if exit_codes:
                     metadata["tool_exit_codes"] = exit_codes
-                return reconstruct_messages_from_steps(steps), metadata
+                return reconstruct_messages_from_steps(steps), _merge_sidecar(metadata)
         else:
             last_step = _read_last_jsonl_step(jsonl_file)
             if last_step is not None:
@@ -1334,6 +1520,6 @@ def load_session_messages(run_dir: Path | str) -> tuple[list[dict[str, Any]], di
                 exit_codes = _extract_tool_exit_codes([last_step])
                 if exit_codes:
                     metadata["tool_exit_codes"] = exit_codes
-                return reconstruct_messages_from_steps([last_step]), metadata
+                return reconstruct_messages_from_steps([last_step]), _merge_sidecar(metadata)
 
-    return [], metadata
+    return [], _merge_sidecar(metadata)
