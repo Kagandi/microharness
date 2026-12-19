@@ -329,8 +329,8 @@ class TestDiscovery(unittest.TestCase):
             self.assertNotIn("secrets.txt", found)
 
     def test_git_ignored_passes_a_timeout(self):
-        """Invariant: the subprocess is bounded so a wedged git cannot hang TUI startup."""
-        from core.discovery import _git_ignored
+        """Invariant: the subprocess is bounded by declarative git_ignore_timeout."""
+        from core.discovery import DEFAULT_GIT_IGNORE_TIMEOUT, _git_ignored
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             with unittest.mock.patch.object(subprocess, "run") as run:
@@ -338,24 +338,46 @@ class TestDiscovery(unittest.TestCase):
                     args=[], returncode=1, stdout="", stderr=""
                 )
                 _git_ignored(Path(tmp_dir), ["a.py"])
-            self.assertIsNotNone(run.call_args.kwargs.get("timeout"))
+            self.assertEqual(run.call_args.kwargs.get("timeout"), DEFAULT_GIT_IGNORE_TIMEOUT)
 
     def test_git_ignored_helper_degrades_quietly(self):
-        """Invariant: _git_ignored returns an empty set rather than raising when git cannot answer."""
-        from core.discovery import _git_ignored
+        """Invariant: check_git_ignored/_git_ignored degrade quietly without raising when git cannot answer."""
+        from core.discovery import _git_ignored, check_git_ignored
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             ws = Path(tmp_dir)  # not a repository
             self.assertEqual(_git_ignored(ws, ["a.py", "b.py"]), set())
+            self.assertEqual(check_git_ignored(ws, ["a.py", "b.py"]), (set(), False))
             self.assertEqual(_git_ignored(ws, []), set())
+            self.assertEqual(check_git_ignored(ws, []), (set(), True))
 
             # A missing git binary must also degrade, not raise.
             with unittest.mock.patch.object(subprocess, "run", side_effect=FileNotFoundError):
-                self.assertEqual(_git_ignored(ws, ["a.py"]), set())
+                self.assertEqual(check_git_ignored(ws, ["a.py"]), (set(), False))
             with unittest.mock.patch.object(
                 subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 10)
             ):
-                self.assertEqual(_git_ignored(ws, ["a.py"]), set())
+                self.assertEqual(check_git_ignored(ws, ["a.py"]), (set(), False))
+
+    @unittest.skipUnless(shutil.which("git"), "git is required for check-ignore delegation")
+    def test_check_git_ignored_handles_spaces_and_unicode_via_nul_framing(self):
+        """Invariant: NUL-delimited check_git_ignored matches paths with spaces and non-ASCII names without C-quoting."""
+        from core.discovery import check_git_ignored
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ws = Path(tmp_dir) / "repo_unicode"
+            ws.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+            (ws / ".gitignore").write_text("*.log\n", encoding="utf-8")
+            (ws / "dir with space").mkdir()
+            (ws / "dir with space" / "café.log").write_text("ignored", encoding="utf-8")
+            (ws / "dir with space" / "café.py").write_text("kept", encoding="utf-8")
+
+            ignored, git_active = check_git_ignored(
+                ws, ["dir with space/café.log", "dir with space/café.py"]
+            )
+            self.assertTrue(git_active)
+            self.assertEqual(ignored, {"dir with space/café.log"})
 
     def test_explicitly_tagged_file_is_readable_despite_ignore_rules(self):
         """Invariant: the ignore list only drives autocomplete; @path still attaches anything."""

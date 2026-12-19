@@ -39,8 +39,8 @@ This page covers the internal subsystems inside `core/` that form the harness ch
 | `read_file` | `true` | `false` | Read file contents with optional line ranges |
 | `write_file` | `false` | `true` | Create or overwrite files |
 | `edit_file` | `false` | `true` | Atomic multi-hunk `edits: [{old_str, new_str}, ...]` replacement with all-or-nothing rollback |
-| `grep` | `true` | `false` | Fast regex/text search (enabled by default in `explore`/`reviewer` or via `--inspection-tools`) |
-| `glob` | `true` | `false` | Pattern file matching with `{a,b}` brace expansion |
+| `grep` | `true` | `false` | Fast `.gitignore`-aware regex/text search with `max_grep_file_bytes` `stat()` cap, leading-chunk NUL binary detection, and `include_ignored` escape hatch (enabled by default in `explore`/`reviewer` or via `--inspection-tools`) |
+| `glob` | `true` | `false` | `.gitignore`-aware pattern file matching with `{a,b}` brace expansion and `include_ignored` escape hatch |
 | `git_read` | `true` | `false` | Read-only git inspection (`status`, `diff`, `log`, `show`) |
 | `finish` | `false` | `false` | Explicit completion signal when `require_finish_tool=True` |
 
