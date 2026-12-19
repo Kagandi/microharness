@@ -1015,6 +1015,8 @@ class Connection:
     headers: dict[str, Any] = field(default_factory=dict)
     reasoning_format: str = "standard"
     cache_strategy: str = "implicit"
+    cache_max_breakpoints: int | None = None
+    cache_rolling_breakpoints: int | None = None
     session_affinity_header: str | None = None
     provider_options: dict[str, Any] = field(default_factory=dict)
     provider_options_key: str = "providerOptions"
@@ -1307,6 +1309,26 @@ def resolve_connection(
         if isinstance(raw_po_key, str)
         else "providerOptions"
     )
+    raw_max_bp = (
+        cfg.get("cache_max_breakpoints")
+        if cfg.get("cache_max_breakpoints") is not None
+        else profile.get("cache_max_breakpoints")
+    )
+    cache_max_breakpoints = _strict_non_negative_int(raw_max_bp)
+    if raw_max_bp is not None and cache_max_breakpoints is None:
+        raise ValueError(
+            f"Unsupported cache_max_breakpoints: {raw_max_bp!r}. Must be an integer >= 0."
+        )
+    raw_rolling_bp = (
+        cfg.get("cache_rolling_breakpoints")
+        if cfg.get("cache_rolling_breakpoints") is not None
+        else profile.get("cache_rolling_breakpoints")
+    )
+    cache_rolling_breakpoints = _strict_non_negative_int(raw_rolling_bp)
+    if raw_rolling_bp is not None and cache_rolling_breakpoints is None:
+        raise ValueError(
+            f"Unsupported cache_rolling_breakpoints: {raw_rolling_bp!r}. Must be an integer >= 0."
+        )
 
     resolved_provider = provider_name or profile.get("name")
     auth_record = (
@@ -1332,6 +1354,8 @@ def resolve_connection(
         headers=headers,
         reasoning_format=profile.get("reasoning_format", "standard"),
         cache_strategy=profile.get("cache_strategy", "implicit"),
+        cache_max_breakpoints=cache_max_breakpoints,
+        cache_rolling_breakpoints=cache_rolling_breakpoints,
         session_affinity_header=session_affinity_header,
         provider_options=provider_options,
         provider_options_key=provider_options_key,
@@ -1434,6 +1458,8 @@ def build_model_from_spec(
         reasoning_effort=reasoning_effort,
         reasoning_format=connection.reasoning_format,
         cache_strategy=connection.cache_strategy,
+        cache_max_breakpoints=connection.cache_max_breakpoints,
+        cache_rolling_breakpoints=connection.cache_rolling_breakpoints,
         session_affinity_header=connection.session_affinity_header,
         provider_options=connection.provider_options,
         provider_options_key=connection.provider_options_key,
@@ -1496,6 +1522,13 @@ def resolve_model_spec(
 def _strict_context_tokens(value: Any) -> int | None:
     """Returns ``value`` only when it is a genuine positive int (never coerced)."""
     if type(value) is int and value > 0:
+        return value
+    return None
+
+
+def _strict_non_negative_int(value: Any) -> int | None:
+    """Returns ``value`` only when it is a genuine non-negative int (never bool/float/str)."""
+    if type(value) is int and value >= 0:
         return value
     return None
 

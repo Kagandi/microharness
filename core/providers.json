@@ -19,6 +19,7 @@
     },
     "reasoning_format": "openrouter",
     "cache_strategy": "anthropic_block",
+    "cache_rolling_breakpoints": 2,
     "provider_options_key": "provider",
     "supports_streaming": true,
     "supports_stream_usage": true,
@@ -60,6 +61,7 @@
     },
     "reasoning_format": "standard",
     "cache_strategy": "anthropic_block",
+    "cache_rolling_breakpoints": 2,
     "supports_streaming": true,
     "supports_stream_usage": true,
     "supports_vision": true
@@ -70,6 +72,7 @@
     "env_keys": ["BEDROCK_API_KEY"],
     "reasoning_format": "explicit_none",
     "cache_strategy": "openai_breakpoint",
+    "cache_rolling_breakpoints": 0,
     "supports_streaming": true,
     "supports_stream_usage": true,
     "supports_vision": true,

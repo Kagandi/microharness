@@ -309,8 +309,11 @@ class TestModel(unittest.TestCase):
             payload["messages"][0]["content"],
             [{"type": "text", "text": "System guidelines", "cache_control": {"type": "ephemeral"}}],
         )
-        # Verify user message remains normal string
-        self.assertEqual(payload["messages"][1]["content"], "Fix the bug")
+        # Verify user turn carries rolling ephemeral cache_control
+        self.assertEqual(
+            payload["messages"][1]["content"],
+            [{"type": "text", "text": "Fix the bug", "cache_control": {"type": "ephemeral"}}],
+        )
         # Verify tool has cache_control on last tool
         self.assertEqual(payload["tools"][0]["cache_control"], {"type": "ephemeral"})
 

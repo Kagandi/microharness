@@ -48,6 +48,8 @@ All operational values live in [`defaults.json`](defaults.json) and can be overr
 | `claude_anthropic_version` | `2023-06-01` | Required `anthropic-version` header |
 | `claude_anthropic_beta` | `oauth-2025-04-20,claude-code-20250219,fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14,context-1m-2025-08-07` | Required OAuth and feature beta headers |
 | `claude_extended_cache_beta` | `extended-cache-ttl-2025-04-11` | Beta header added when the cache TTL is `1h` |
+| `claude_cache_max_breakpoints` | `4` | Hard cap on total `cache_control` breakpoints per request |
+| `claude_cache_rolling_breakpoints` | `2` | Rolling conversation `cache_control` breakpoints placed on recent turn boundaries |
 | `claude_user_agent` | `claude-cli/2.1.333 (external, cli)` | Inference User-Agent the subscription backend expects |
 | `claude_x_app` | `cli` | Required `x-app` header |
 | `claude_direct_browser_access` | `true` | Sends `anthropic-dangerous-direct-browser-access: true` |
@@ -63,7 +65,7 @@ All operational values live in [`defaults.json`](defaults.json) and can be overr
 
 - Tokens are stored as an `oauth` record in `~/.microharness/auth.json` with `0o600` permissions. Access tokens expire after 8 hours and refresh automatically.
 - The OAuth token is accepted for inference only when the request looks like Claude Code. The plugin sends the identity string as its own first system block and keeps your prompt in a second block. Do not merge them.
-- Prompt caching uses `cache_control` on the first real system block and the last tool definition. Selecting `1h` also adds the `extended-cache-ttl-2025-04-11` beta.
+- Prompt caching uses `cache_control` on the real system block, the last tool definition, and up to `claude_cache_rolling_breakpoints` (`2`) rolling conversation turn boundaries (last cacheable `text`, `image`, `tool_use`, or `tool_result` block—never `thinking`/`redacted_thinking`), strictly capped at `claude_cache_max_breakpoints` (`4`). Selecting `1h` also adds the `extended-cache-ttl-2025-04-11` beta.
 - Adaptive thinking is on by default on current Claude models. The plugin sends `thinking: {"type": "adaptive", "display": "summarized"}` for models that accept it so reasoning streams to the harness, and maps `--reasoning` to `output_config.effort`. It never sends the manual `enabled`/`budget_tokens` form, which current models reject.
 - Thinking requires replaying signed thinking blocks. The model stores them in assistant `reasoning_details` and replays them on the next turn; older turns are pruned by memory compaction, which is safe.
 - The catalog falls back to the provider `default_model` when `/v1/models` is unavailable.

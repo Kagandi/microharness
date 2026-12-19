@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import io
 import json
@@ -520,7 +521,18 @@ class TestClaudeMessagesModelAndAuthFlow(unittest.TestCase):
         )
         self.assertEqual(
             payload["messages"],
-            [{"role": "user", "content": [{"type": "text", "text": "Read README.md"}]}],
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "Read README.md",
+                            "cache_control": {"type": "ephemeral"},
+                        }
+                    ],
+                }
+            ],
         )
         self.assertEqual(
             payload["tools"],
@@ -565,6 +577,7 @@ class TestClaudeMessagesModelAndAuthFlow(unittest.TestCase):
             ],
         )
         self.assertNotIn("cache_control", uncached_payload["tools"][0])
+        self.assertNotIn("cache_control", uncached_payload["messages"][0]["content"][0])
         self.assertNotIn(
             self.settings["claude_extended_cache_beta"], captured_headers[2]["anthropic-beta"]
         )
@@ -575,6 +588,10 @@ class TestClaudeMessagesModelAndAuthFlow(unittest.TestCase):
         long_payload = captured_payloads[3]
         self.assertEqual(
             long_payload["system"][1]["cache_control"],
+            {"type": "ephemeral", "ttl": "1h"},
+        )
+        self.assertEqual(
+            long_payload["messages"][0]["content"][0]["cache_control"],
             {"type": "ephemeral", "ttl": "1h"},
         )
         self.assertEqual(
@@ -676,6 +693,213 @@ class TestClaudeMessagesModelAndAuthFlow(unittest.TestCase):
                 {"type": "text", "text": "rules only"},
             ],
         )
+        # Even with cache_ttl enabled, synthetic placeholder does not receive rolling breakpoint.
+        model_cached = self._build_model(cache_ttl="5m")
+        cached_placeholder = model_cached._build_payload(
+            [Message(role="system", content="rules only")], []
+        )
+        self.assertNotIn("cache_control", cached_placeholder["messages"][0]["content"][0])
+
+    def test_rolling_cache_breakpoints_advance_and_stay_within_cap(self) -> None:
+        def count_cc(obj: Any) -> int:
+            if isinstance(obj, dict):
+                return (1 if "cache_control" in obj else 0) + sum(count_cc(v) for v in obj.values())
+            if isinstance(obj, list):
+                return sum(count_cc(item) for item in obj)
+            return 0
+
+        model = self._build_model(cache_ttl="5m")
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file",
+                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+                },
+            }
+        ]
+        ephemeral = {"type": "ephemeral"}
+
+        # Step 1: [system, user1] -> system + tool + user1 = 3.
+        step1 = [
+            Message(role="system", content="System rules"),
+            Message(role="user", content="Read a.py"),
+        ]
+        p1 = model._build_payload(step1, tools)
+        self.assertEqual(count_cc(p1), 3)
+        self.assertEqual(p1["messages"][0]["content"][0]["cache_control"], ephemeral)
+
+        # Step 2: [system, user1, asst1, tool1] -> system + tool + user1 + tool1 = 4.
+        step2 = [
+            *step1,
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="toolu_1", name="read_file", arguments={"path": "a.py"})],
+                extra_fields={
+                    "reasoning_details": [
+                        {"type": "thinking", "thinking": "Checking a.py", "signature": "sig-1"},
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": "read_file",
+                            "input": {"path": "a.py"},
+                        },
+                    ]
+                },
+            ),
+            Message(role="tool", content="print('a')", tool_call_id="toolu_1"),
+        ]
+        p2 = model._build_payload(step2, tools)
+        self.assertEqual(count_cc(p2), 4)
+        self.assertEqual(p2["messages"][0]["content"][0]["cache_control"], ephemeral)
+        self.assertEqual(count_cc(p2["messages"][1]), 0)
+        self.assertEqual(p2["messages"][2]["content"][0]["cache_control"], ephemeral)
+
+        # Step 3 (parallel tool results): user1 rolls off; turn 2 tool_result and turn 3 last tool_result marked.
+        step3 = [
+            *step2,
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    ToolCall(id="toolu_2a", name="read_file", arguments={"path": "b.py"}),
+                    ToolCall(id="toolu_2b", name="read_file", arguments={"path": "c.py"}),
+                ],
+            ),
+            Message(role="tool", content="print('b')", tool_call_id="toolu_2a"),
+            Message(role="tool", content="print('c')", tool_call_id="toolu_2b"),
+        ]
+        p3 = model._build_payload(step3, tools)
+        self.assertEqual(count_cc(p3), 4)
+        self.assertNotIn("cache_control", p3["messages"][0]["content"][0])
+        self.assertEqual(p3["messages"][2]["content"][0]["cache_control"], ephemeral)
+        self.assertNotIn("cache_control", p3["messages"][4]["content"][0])
+        self.assertEqual(p3["messages"][4]["content"][1]["cache_control"], ephemeral)
+
+        # Without tools: system (1) + 2 rolling = 3 <= 4.
+        p3_no_tools = model._build_payload(step3, [])
+        self.assertEqual(count_cc(p3_no_tools), 3)
+        self.assertEqual(p3_no_tools["messages"][2]["content"][0]["cache_control"], ephemeral)
+        self.assertEqual(p3_no_tools["messages"][4]["content"][1]["cache_control"], ephemeral)
+
+        # Respects 1h and off TTLs.
+        model.set_cache_ttl("1h")
+        p3_1h = model._build_payload(step3, tools)
+        expected_1h = {"type": "ephemeral", "ttl": "1h"}
+        self.assertEqual(count_cc(p3_1h), 4)
+        self.assertEqual(p3_1h["system"][1]["cache_control"], expected_1h)
+        self.assertEqual(p3_1h["tools"][0]["cache_control"], expected_1h)
+        self.assertEqual(p3_1h["messages"][2]["content"][0]["cache_control"], expected_1h)
+        self.assertEqual(p3_1h["messages"][4]["content"][1]["cache_control"], expected_1h)
+
+        model.set_cache_ttl("off")
+        self.assertEqual(count_cc(model._build_payload(step3, tools)), 0)
+
+        # Hard 4-breakpoint cap holds even if plugin settings request more rolling breakpoints.
+        over_model = ClaudeMessagesModel(
+            connection=Connection(
+                provider="claude",
+                model="claude-sonnet-5-5",
+                endpoint="https://api.anthropic.com/v1/messages",
+                supports_vision=True,
+                auth_record=get_auth_record(self.global_dir, "claude"),
+            ),
+            settings={
+                **self.settings,
+                "claude_cache_max_breakpoints": 4,
+                "claude_cache_rolling_breakpoints": 6,
+            },
+            cache_ttl="5m",
+            global_dir=self.global_dir,
+        )
+        self.assertEqual(count_cc(over_model._build_payload(step3, tools)), 4)
+        self.assertEqual(count_cc(over_model._build_payload(step3, [])), 4)
+
+    def test_rolling_cache_skips_thinking_blocks_handles_multimodal_and_does_not_mutate(
+        self,
+    ) -> None:
+        model = self._build_model(cache_ttl="5m")
+        # Trailing assistant containing ONLY thinking/redacted_thinking must never get cache_control.
+        thinking_only_msgs = [
+            Message(role="system", content="System rules"),
+            Message(
+                role="user",
+                content=[
+                    {"type": "text", "text": "Inspect image"},
+                    {"type": "image_url", "image_url": {"url": PNG_DATA_URI}},
+                ],
+            ),
+            Message(
+                role="assistant",
+                content="",
+                extra_fields={
+                    "reasoning_details": [
+                        {"type": "thinking", "thinking": "Internal thought", "signature": "sig-1"},
+                        {"type": "redacted_thinking", "data": "opaque"},
+                    ]
+                },
+            ),
+        ]
+        before = copy.deepcopy(thinking_only_msgs)
+        payload = model._build_payload(thinking_only_msgs, [])
+
+        # User turn's trailing image block gets cache_control; assistant thinking blocks stay clean.
+        self.assertEqual(
+            payload["messages"][0]["content"][1]["cache_control"],
+            {"type": "ephemeral"},
+        )
+        self.assertNotIn("cache_control", payload["messages"][0]["content"][0])
+        for block in payload["messages"][1]["content"]:
+            self.assertNotIn("cache_control", block)
+        # Original Memory messages (including list content and reasoning_details) are unmutated.
+        self.assertEqual(thinking_only_msgs, before)
+
+        # Trailing assistant with [thinking, text] attaches cache_control to text, never thinking.
+        asst_with_text = [
+            Message(role="user", content="Hi"),
+            Message(
+                role="assistant",
+                content="Hello",
+                extra_fields={
+                    "reasoning_details": [
+                        {"type": "thinking", "thinking": "Thinking...", "signature": "sig-2"},
+                        {"type": "text", "text": "Hello"},
+                    ]
+                },
+            ),
+        ]
+        p_asst = model._build_payload(asst_with_text, [])
+        self.assertNotIn("cache_control", p_asst["messages"][1]["content"][0])
+        self.assertEqual(
+            p_asst["messages"][1]["content"][1]["cache_control"],
+            {"type": "ephemeral"},
+        )
+
+    def test_invalid_claude_cache_breakpoint_settings_rejected(self) -> None:
+        conn = Connection(
+            provider="claude",
+            model="claude-sonnet-5-5",
+            endpoint="https://api.anthropic.com/v1/messages",
+            supports_vision=True,
+            auth_record=get_auth_record(self.global_dir, "claude"),
+        )
+        for bad in (-1, True, False, 1.5, "2"):
+            with self.assertRaises(ValueError):
+                ClaudeMessagesModel(
+                    connection=conn,
+                    settings={**self.settings, "claude_cache_max_breakpoints": bad},
+                    cache_ttl="5m",
+                    global_dir=self.global_dir,
+                )
+            with self.assertRaises(ValueError):
+                ClaudeMessagesModel(
+                    connection=conn,
+                    settings={**self.settings, "claude_cache_rolling_breakpoints": bad},
+                    cache_ttl="5m",
+                    global_dir=self.global_dir,
+                )
 
     def test_non_adaptive_model_omits_thinking_but_sends_effort(self) -> None:
         model = self._build_model(cache_ttl="off", model="claude-opus-4-5-20251101")

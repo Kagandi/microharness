@@ -14,6 +14,8 @@
   "claude_anthropic_version": "2023-06-01",
   "claude_anthropic_beta": "oauth-2025-04-20,claude-code-20250219,fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14,context-1m-2025-08-07",
   "claude_extended_cache_beta": "extended-cache-ttl-2025-04-11",
+  "claude_cache_max_breakpoints": 4,
+  "claude_cache_rolling_breakpoints": 2,
   "claude_user_agent": "claude-cli/2.1.333 (external, cli)",
   "claude_x_app": "cli",
   "claude_direct_browser_access": true,
