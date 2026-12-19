@@ -13,6 +13,7 @@
   "compaction_summary_max_errors": 8,
   "compaction_summary_item_max_chars": 160,
   "max_tool_tokens": 8000,
+  "max_parallel_tool_workers": 4,
   "tool_search_max_results": 20,
   "cache_ttl": "5m",
   "cache_max_breakpoints": 4,

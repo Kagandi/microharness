@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import copy
+import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from core.defaults import load_defaults
@@ -19,11 +22,76 @@ from core.types import (
     ContentPart,
     StepTrace,
     StreamEvent,
+    ToolCall,
     ToolResult,
 )
 from core.usage import normalize_usage
 
-_MAX_RUNAWAY_MEMORY_CHARS: int = int(load_defaults()["max_runaway_memory_chars"])
+_DEFAULTS = load_defaults()
+_MAX_RUNAWAY_MEMORY_CHARS: int = int(_DEFAULTS["max_runaway_memory_chars"])
+_MAX_PARALLEL_TOOL_WORKERS: int = max(1, int(_DEFAULTS["max_parallel_tool_workers"]))
+_DISJOINT_WRITE_TOOL_NAMES: frozenset[str] = frozenset({"edit_file", "write_file"})
+_ASK_SERIALIZED_PARALLEL_TOOLS: frozenset[str] = frozenset({"git_read"})
+
+
+@dataclass(frozen=True)
+class _ToolBatch:
+    """Ordered group of tool calls sharing a single execution mode."""
+
+    calls: tuple[ToolCall, ...]
+    parallel: bool
+
+
+_MAX_ENV_UNWRAP_DEPTH: int = 16
+
+
+def _requires_interactive_confirmation(env: Any) -> bool:
+    """Returns True when ``env`` (or a wrapped inner env) is in interactive ``ask`` mode."""
+    seen: set[int] = set()
+    current = env
+    for _ in range(_MAX_ENV_UNWRAP_DEPTH):
+        if current is None or id(current) in seen:
+            break
+        seen.add(id(current))
+        mode = getattr(current, "permission_mode", None)
+        if not isinstance(mode, str):
+            mode = getattr(current, "mode", None)
+        if isinstance(mode, str) and mode.strip().lower() == "ask":
+            return True
+        attrs = getattr(current, "__dict__", None)
+        current = attrs.get("_inner") if isinstance(attrs, dict) else None
+    return False
+
+
+def _resolve_disjoint_write_path(call: ToolCall, env: Any) -> Path | None:
+    """Resolves a workspace write target path for disjoint-edit batching, or ``None`` if unsafe."""
+    if env is None or not isinstance(call.arguments, dict):
+        return None
+    if "_raw_arguments" in call.arguments:
+        return None
+    raw_path = call.arguments.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    resolve_fn = getattr(env, "resolve_path", None)
+    if not callable(resolve_fn):
+        return None
+    try:
+        resolved = resolve_fn(raw_path)
+    except Exception:
+        return None
+    if isinstance(resolved, Path):
+        return resolved
+    if isinstance(resolved, str) and resolved:
+        return Path(resolved)
+    return None
+
+
+def _paths_overlap(candidate: Path, existing: list[Path]) -> bool:
+    """Returns True when ``candidate`` equals or shares an ancestor/descendant with ``existing``."""
+    return any(
+        candidate == path or candidate in path.parents or path in candidate.parents
+        for path in existing
+    )
 
 
 def _truncate_runaway_text(text: str, reason: str, limit: int = _MAX_RUNAWAY_MEMORY_CHARS) -> str:
@@ -57,6 +125,7 @@ class AgentLoop:
         hooks: HookRegistry | None = None,
         on_stream: StreamCallback | None = None,
         cancel_probe: Callable[[], bool] | None = None,
+        max_parallel_tool_workers: int | None = None,
     ):
         self.model = model
         self.memory = memory
@@ -67,6 +136,19 @@ class AgentLoop:
         )
         self.on_stream: StreamCallback | None = on_stream
         self.cancel_probe: Callable[[], bool] | None = cancel_probe
+        if max_parallel_tool_workers is not None:
+            if (
+                isinstance(max_parallel_tool_workers, bool)
+                or not isinstance(max_parallel_tool_workers, int)
+                or max_parallel_tool_workers < 1
+            ):
+                raise ValueError(
+                    f"Unsupported max_parallel_tool_workers: {max_parallel_tool_workers!r}. "
+                    "Must be a positive integer."
+                )
+            self.max_parallel_tool_workers: int = max_parallel_tool_workers
+        else:
+            self.max_parallel_tool_workers = _MAX_PARALLEL_TOOL_WORKERS
         self._hook_state: dict[str, Any] = {}
         bind_fn = getattr(tools, "bind_hook_state", None)
         if callable(bind_fn):
@@ -80,6 +162,144 @@ class AgentLoop:
         probe = self.cancel_probe or getattr(self.model, "_cancel_probe", None)
         if callable(probe) and probe():
             raise ModelCancelledError(f"Turn cancelled ({context}).")
+
+    def _is_parallel_safe_call(self, call: ToolCall, *, interactive_ask: bool) -> bool:
+        if not self.tools.is_parallel_safe(call.name):
+            return False
+        if self.tools.terminates_loop(call.name):
+            return False
+        if interactive_ask and (
+            call.name in _ASK_SERIALIZED_PARALLEL_TOOLS or self.tools.modifies_files(call.name)
+        ):
+            return False
+        return True
+
+    def _resolve_disjoint_write_call(
+        self,
+        call: ToolCall,
+        env: Any,
+        *,
+        interactive_ask: bool,
+    ) -> Path | None:
+        if interactive_ask or call.name not in _DISJOINT_WRITE_TOOL_NAMES:
+            return None
+        if not self.tools.modifies_files(call.name) or self.tools.terminates_loop(call.name):
+            return None
+        return _resolve_disjoint_write_path(call, env)
+
+    def _partition_tool_calls(
+        self,
+        tool_calls: list[ToolCall],
+        env: Any,
+    ) -> list[_ToolBatch]:
+        """Partitions tool calls into ordered parallel-safe, disjoint-write, and barrier batches."""
+        interactive_ask = _requires_interactive_confirmation(env)
+        batches: list[_ToolBatch] = []
+        current_kind: str | None = None
+        current_calls: list[ToolCall] = []
+        current_write_paths: list[Path] = []
+
+        def _flush() -> None:
+            nonlocal current_kind
+            if current_calls:
+                batches.append(
+                    _ToolBatch(
+                        calls=tuple(current_calls),
+                        parallel=current_kind in ("parallel_safe", "disjoint_write")
+                        and len(current_calls) > 1,
+                    )
+                )
+                current_calls.clear()
+                current_write_paths.clear()
+            current_kind = None
+
+        for call in tool_calls:
+            if self._is_parallel_safe_call(call, interactive_ask=interactive_ask):
+                if current_kind != "parallel_safe":
+                    _flush()
+                    current_kind = "parallel_safe"
+                current_calls.append(call)
+                continue
+
+            write_path = self._resolve_disjoint_write_call(
+                call, env, interactive_ask=interactive_ask
+            )
+            if write_path is not None:
+                if current_kind != "disjoint_write" or _paths_overlap(
+                    write_path, current_write_paths
+                ):
+                    _flush()
+                    current_kind = "disjoint_write"
+                current_calls.append(call)
+                current_write_paths.append(write_path)
+                continue
+
+            _flush()
+            batches.append(_ToolBatch(calls=(call,), parallel=False))
+
+        _flush()
+        return batches
+
+    def _execute_parallel_batch(
+        self,
+        batch: _ToolBatch,
+        *,
+        step_index: int,
+    ) -> list[ToolResult]:
+        """Executes a parallel batch in a bounded pool while preserving order and cancellation."""
+        worker_count = min(len(batch.calls), self.max_parallel_tool_workers)
+        if worker_count <= 1:
+            results: list[ToolResult] = []
+            for idx, call in enumerate(batch.calls):
+                if idx > 0:
+                    self._raise_if_cancelled("before tool call")
+                results.append(self.tools.dispatch(call, step_index=step_index))
+            return results
+
+        batch_cancelled = threading.Event()
+
+        def _dispatch_call(call: ToolCall) -> ToolResult:
+            if batch_cancelled.is_set():
+                raise ModelCancelledError("Turn cancelled (before tool call).")
+            try:
+                self._raise_if_cancelled("before tool call")
+                return self.tools.dispatch(call, step_index=step_index)
+            except ModelCancelledError:
+                batch_cancelled.set()
+                raise
+
+        pool = ThreadPoolExecutor(max_workers=worker_count)
+        futures = [pool.submit(_dispatch_call, call) for call in batch.calls]
+        try:
+            return [fut.result() for fut in futures]
+        except BaseException:
+            batch_cancelled.set()
+            for fut in futures:
+                fut.cancel()
+            raise
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+
+    def _dispatch_tool_calls(
+        self,
+        tool_calls: list[ToolCall],
+        *,
+        step_index: int,
+        env: Any,
+    ) -> list[ToolResult]:
+        """Dispatches partitioned tool batches in order with cooperative cancellation checks."""
+        batches = self._partition_tool_calls(tool_calls, env)
+        dispatched: list[ToolResult] = []
+        for batch in batches:
+            self._raise_if_cancelled("before tool batch")
+            if batch.parallel:
+                dispatched.extend(self._execute_parallel_batch(batch, step_index=step_index))
+            else:
+                for idx, call in enumerate(batch.calls):
+                    if idx > 0:
+                        self._raise_if_cancelled("before tool call")
+                    dispatched.append(self.tools.dispatch(call, step_index=step_index))
+        return dispatched
 
     def step(
         self,
@@ -242,16 +462,7 @@ class AgentLoop:
         stop_reason: str | None = None
         stop_detail: str | None = None
 
-        if len(tool_calls) > 1 and all(self.tools.is_parallel_safe(c.name) for c in tool_calls):
-            with ThreadPoolExecutor(max_workers=min(len(tool_calls), 4)) as pool:
-                dispatched = list(
-                    pool.map(lambda c: self.tools.dispatch(c, step_index=step_index), tool_calls)
-                )
-        else:
-            dispatched = []
-            for call in tool_calls:
-                self._raise_if_cancelled("before tool call")
-                dispatched.append(self.tools.dispatch(call, step_index=step_index))
+        dispatched = self._dispatch_tool_calls(tool_calls, step_index=step_index, env=env)
 
         tool_image_parts: list[ContentPart] = []
         tool_image_sources: list[str] = []

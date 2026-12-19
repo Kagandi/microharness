@@ -10,7 +10,11 @@ This page covers the internal subsystems inside `core/` that form the harness ch
 
 1. Build messages from `Memory` (applying proactive compaction when needed).
 2. Call `Model.generate(messages, tool_schemas)`.
-3. Execute returned `ToolCall` items through `ToolRegistry.dispatch(...)` (in parallel for `parallel_safe=True` tools, sequentially otherwise).
+3. Partition returned `ToolCall` items into ordered execution batches and dispatch them through `ToolRegistry.dispatch(...)`, preserving exact tool-call/result ordering in `Memory` and `StepTrace`:
+   - Contiguous runs of `parallel_safe=True` tools run concurrently in a bounded `ThreadPoolExecutor` (`max_parallel_tool_workers`, default `4` in `core/defaults.json`).
+   - Contiguous runs of `edit_file` / `write_file` whose resolved workspace target paths are strictly disjoint (no duplicates or ancestor/descendant overlap) also execute concurrently unless the environment is in interactive `ask` confirmation mode (which serializes prompting tools to prevent confirmation races).
+   - Non-parallel tools (`bash`, `finish`, etc.), overlapping write targets, and unresolvable paths act as strict sequential ordering barriers.
+   - Cooperative cancellation (`cancel_probe`) is checked before launching each batch and before dispatching queued tasks inside worker threads so pending calls abort cleanly.
 4. Append tool outputs to `Memory` and continue until the model returns a final response with no tool calls (or calls `finish` when `require_finish_tool=True`).
 
 `AgentLoop` knows nothing about Docker, benchmarks, configuration cascades, or UI frontends.
