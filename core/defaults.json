@@ -158,6 +158,19 @@
   ],
   "hook_command_timeout": 10.0,
   "max_hook_output_chars": 2000,
+  "syntax_diagnostics_builtin_validators": {
+    ".py": "python",
+    ".json": "json",
+    ".toml": "toml"
+  },
+  "syntax_diagnostics_external_checkers": {
+    ".go": {
+      "binary": "gofmt",
+      "command": "gofmt -e {path} >/dev/null"
+    }
+  },
+  "syntax_diagnostics_enable_external": true,
+  "syntax_diagnostics_snippet_max_chars": 160,
   "max_empty_nudges": 3,
   "max_turn_nudges": 3,
   "incomplete_narration_max_chars": 400,

@@ -3,8 +3,9 @@
 Lifecycle events: ``pre_turn``, ``post_turn``, ``pre_step``, ``post_step``,
 ``pre_tool``, ``post_tool``.
 
-Built-in default hooks (``python_syntax_diagnostics`` and
-``doom_loop_detection``) are registered automatically and can be removed or
+Built-in default hooks (``python_syntax_diagnostics`` — also addressable via
+the ``syntax_diagnostics`` alias — ``doom_loop_detection``, and
+``review_loop_guard``) are registered automatically and can be removed or
 overridden by name via :meth:`HookRegistry.unregister` /
 :meth:`HookRegistry.disable`, ``disabled_hooks``, or ``hooks`` configuration.
 """
@@ -17,6 +18,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -26,7 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from core.defaults import load_defaults
-from core.editing import check_python_syntax
+from core.editing import BUILTIN_SYNTAX_VALIDATORS, check_python_syntax
 from core.types import DOOM_LOOP, ToolCall, ToolResult, render_content_text
 
 _DEFAULTS = load_defaults()
@@ -47,6 +49,11 @@ HOOK_EVENTS: frozenset[str] = frozenset(
 )
 
 PYTHON_SYNTAX_HOOK_NAME = "python_syntax_diagnostics"
+SYNTAX_DIAGNOSTICS_HOOK_NAME = "syntax_diagnostics"
+_HOOK_NAME_ALIASES: dict[str, str] = {
+    SYNTAX_DIAGNOSTICS_HOOK_NAME: PYTHON_SYNTAX_HOOK_NAME,
+}
+_MISSING_BINARY_SENTINEL = "__MH_SYNTAX_MISSING_BINARY__"
 DOOM_LOOP_HOOK_NAME = "doom_loop_detection"
 FINISH_VERIFICATION_HOOK_NAME = "finish_verification_gate"
 FINISH_REVIEW_HOOK_NAME = "finish_review_gate"
@@ -75,6 +82,31 @@ DEFAULT_FINISH_GATE_FILTER_RULES: tuple[dict[str, Any], ...] = tuple(
 )
 DEFAULT_HOOK_COMMAND_TIMEOUT: float = float(_DEFAULTS["hook_command_timeout"])
 DEFAULT_MAX_HOOK_OUTPUT_CHARS: int = int(_DEFAULTS["max_hook_output_chars"])
+DEFAULT_SYNTAX_DIAGNOSTICS_BUILTIN_VALIDATORS: dict[str, str] = {
+    str(ext).strip().lower(): str(validator).strip().lower()
+    for ext, validator in _DEFAULTS["syntax_diagnostics_builtin_validators"].items()
+    if str(ext).strip() and str(validator).strip()
+}
+DEFAULT_SYNTAX_DIAGNOSTICS_EXTERNAL_CHECKERS: dict[str, dict[str, Any]] = {
+    str(ext).strip().lower(): dict(cfg)
+    for ext, cfg in _DEFAULTS["syntax_diagnostics_external_checkers"].items()
+    if str(ext).strip() and isinstance(cfg, Mapping)
+}
+DEFAULT_SYNTAX_DIAGNOSTICS_ENABLE_EXTERNAL: bool = bool(
+    _DEFAULTS["syntax_diagnostics_enable_external"]
+)
+
+
+def _canonical_hook_name(name: str) -> str:
+    return _HOOK_NAME_ALIASES.get(name, name)
+
+
+def _truncate_hook_output(text: str, max_chars: int) -> str:
+    cleaned = (text or "").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return f"{cleaned[:max_chars].rstrip()}\n... (hook output truncated)"
+
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _DIAG_LINE_RE = re.compile(
@@ -634,8 +666,8 @@ def _run_command_hook(
     cleaned = (output or "").strip()
     if not cleaned:
         cleaned = f"Hook '{name}' command exited with code {exit_code}."
-    elif len(cleaned) > DEFAULT_MAX_HOOK_OUTPUT_CHARS:
-        cleaned = f"{cleaned[:DEFAULT_MAX_HOOK_OUTPUT_CHARS].rstrip()}\n... (hook output truncated)"
+    else:
+        cleaned = _truncate_hook_output(cleaned, DEFAULT_MAX_HOOK_OUTPUT_CHARS)
     return HookDecision(message=cleaned, block=True) if ctx.event.startswith("pre_") else cleaned
 
 
@@ -691,28 +723,341 @@ class Hook:
         return _run_command_hook(self.command, self.name, self.timeout, ctx)
 
 
-def _python_syntax_hook(ctx: HookContext) -> str | None:
-    """Built-in post-edit syntax check for ``.py`` files using stdlib ``ast.parse``."""
+@dataclass(frozen=True)
+class _ExternalDiagnosticChecker:
+    binary: str
+    command: str
+    timeout: float | None = None
+    max_output_chars: int | None = None
+
+
+def _normalize_extension(ext: Any) -> str:
+    if not isinstance(ext, str):
+        raise ValueError(f"Unsupported syntax diagnostics extension: {ext!r}. Expected string.")
+    cleaned = ext.strip().lower()
+    if not cleaned:
+        raise ValueError("Syntax diagnostics extension cannot be empty.")
+    if not cleaned.startswith("."):
+        cleaned = f".{cleaned}"
+    if cleaned == "." or "/" in cleaned or "\\" in cleaned or any(ch.isspace() for ch in cleaned):
+        raise ValueError(f"Unsupported syntax diagnostics extension: {ext!r}.")
+    return cleaned
+
+
+def _extract_command_binary(command: str) -> str:
+    tokens = _tokenize_shell_segment(command)
+    return tokens[0] if tokens else ""
+
+
+def _read_edited_source(ctx: HookContext) -> str | None:
     if not ctx.path:
         return None
-    source: str | None = None
     if (
         ctx.tool_name == "write_file"
         and isinstance(ctx.tool_args, dict)
         and "content" in ctx.tool_args
     ):
-        source = str(ctx.tool_args["content"])
-    elif ctx.env is not None:
+        return str(ctx.tool_args["content"])
+    if ctx.env is not None:
         try:
             resolved = ctx.env.resolve_path(ctx.path)
             if isinstance(resolved, Path) and resolved.is_file():
-                source = resolved.read_text(encoding="utf-8", errors="replace")
+                return resolved.read_text(encoding="utf-8", errors="replace")
         except Exception:
-            source = None
+            return None
+    return None
+
+
+def _python_syntax_hook(ctx: HookContext) -> str | None:
+    """Built-in post-edit syntax check for ``.py`` files using stdlib ``ast.parse``."""
+    if not ctx.path:
+        return None
+    source = _read_edited_source(ctx)
     if source is None:
         return None
     err = check_python_syntax(source, path_label=ctx.path)
     return f"[Post-edit diagnostics]\n{err}" if err else None
+
+
+def _is_plain_host_environment(env: Any) -> tuple[bool, Any]:
+    """Returns ``(True, base_env)`` when ``env`` runs shell commands directly on the local host."""
+    from core.environment import Environment, GuardedEnvironment, ReadOnlyEnvironment
+
+    seen: set[int] = set()
+    cur = env
+    while isinstance(cur, (GuardedEnvironment, ReadOnlyEnvironment)) and id(cur) not in seen:
+        seen.add(id(cur))
+        cur = cur._inner
+    return (type(cur) is Environment), cur
+
+
+def _is_host_binary_available(binary: str, env: Any) -> bool:
+    if "/" in binary or (os.sep != "/" and os.sep in binary):
+        candidate = Path(binary)
+        if not candidate.is_absolute() and env is not None:
+            workspace_dir = getattr(env, "workspace_dir", None)
+            if isinstance(workspace_dir, Path):
+                candidate = (workspace_dir / candidate).resolve()
+        return candidate.is_file() and os.access(candidate, os.X_OK)
+    return shutil.which(binary) is not None
+
+
+def _resolve_diagnostic_target_path(ctx: HookContext) -> str:
+    assert ctx.path is not None
+    if ctx.env is not None:
+        try:
+            resolved = ctx.env.resolve_path(ctx.path)
+            workspace_dir = getattr(ctx.env, "workspace_dir", None)
+            if isinstance(resolved, Path) and isinstance(workspace_dir, Path):
+                return resolved.relative_to(workspace_dir).as_posix()
+        except Exception:
+            pass
+    return ctx.path
+
+
+def _run_external_diagnostic_checker(
+    checker: _ExternalDiagnosticChecker,
+    ctx: HookContext,
+    *,
+    default_timeout: float,
+    default_max_output_chars: int,
+) -> str | None:
+    if not ctx.path:
+        return None
+    eff_timeout = checker.timeout if checker.timeout is not None else default_timeout
+    eff_max_chars = (
+        checker.max_output_chars
+        if checker.max_output_chars is not None
+        else default_max_output_chars
+    )
+    target_path = _resolve_diagnostic_target_path(ctx)
+    replacements = {
+        "{path}": shlex.quote(target_path),
+        "{tool}": shlex.quote(ctx.tool_name),
+        "{event}": shlex.quote(ctx.event),
+    }
+    rendered = checker.command
+    for token, value in replacements.items():
+        if token in rendered:
+            rendered = rendered.replace(token, value)
+
+    if ctx.env is None:
+        if not _is_host_binary_available(checker.binary, None):
+            return None
+        try:
+            proc = subprocess.run(
+                rendered,
+                shell=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=eff_timeout,
+                encoding="utf-8",
+                errors="replace",
+            )
+            exit_code, output = proc.returncode, proc.stdout
+        except subprocess.TimeoutExpired:
+            exit_code, output = 124, f"[Post-edit diagnostic timed out after {eff_timeout}s]"
+    else:
+        if not getattr(ctx.env, "is_running", True):
+            return None
+        is_host, base_env = _is_plain_host_environment(ctx.env)
+        if is_host:
+            if not _is_host_binary_available(checker.binary, base_env):
+                return None
+            exit_code, output = ctx.env.execute_bash(rendered, timeout=eff_timeout)
+        else:
+            guarded = (
+                f"if ! command -v {shlex.quote(checker.binary)} >/dev/null 2>&1; then "
+                f"printf '{_MISSING_BINARY_SENTINEL}\\n'; exit 0; fi\n"
+                f"{rendered}"
+            )
+            exit_code, output = ctx.env.execute_bash(guarded, timeout=eff_timeout)
+            if exit_code == 0 and (output or "").strip() == _MISSING_BINARY_SENTINEL:
+                return None
+
+    if exit_code == 0:
+        return None
+    cleaned = (output or "").strip()
+    if not cleaned:
+        cleaned = f"Diagnostic command for '{ctx.path}' exited with code {exit_code}."
+    else:
+        cleaned = _truncate_hook_output(cleaned, eff_max_chars)
+    return f"[Post-edit diagnostics]\n{cleaned}"
+
+
+def _parse_external_checker_entry(ext: str, raw: Any) -> _ExternalDiagnosticChecker | None:
+    if raw is None or raw is False:
+        return None
+    if isinstance(raw, str):
+        cmd = raw.strip()
+        if not cmd:
+            raise ValueError(f"External diagnostic command for '{ext}' cannot be empty.")
+        binary = _extract_command_binary(cmd)
+        if not binary:
+            raise ValueError(f"Could not determine binary for external diagnostic '{ext}': {raw!r}")
+        return _ExternalDiagnosticChecker(binary=binary, command=cmd)
+    if isinstance(raw, Mapping):
+        if raw.get("enabled") is False:
+            return None
+        raw_cmd = raw.get("command")
+        if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+            raise ValueError(
+                f"External diagnostic entry for '{ext}' must define a non-empty 'command'."
+            )
+        cmd = raw_cmd.strip()
+        raw_binary = raw.get("binary")
+        if raw_binary is None:
+            binary = _extract_command_binary(cmd)
+        elif isinstance(raw_binary, str) and raw_binary.strip():
+            binary = raw_binary.strip()
+        else:
+            raise ValueError(
+                f"External diagnostic entry for '{ext}' has invalid 'binary': {raw_binary!r}."
+            )
+        if not binary:
+            raise ValueError(f"Could not determine binary for external diagnostic '{ext}': {cmd!r}")
+
+        checker_timeout: float | None = None
+        if raw.get("timeout") is not None:
+            raw_t = raw["timeout"]
+            if isinstance(raw_t, bool) or not isinstance(raw_t, (int, float)) or raw_t <= 0:
+                raise ValueError(
+                    f"External diagnostic timeout for '{ext}' must be positive, got {raw_t!r}."
+                )
+            checker_timeout = float(raw_t)
+
+        checker_max_chars: int | None = None
+        if raw.get("max_output_chars") is not None:
+            raw_m = raw["max_output_chars"]
+            if isinstance(raw_m, bool) or not isinstance(raw_m, int) or raw_m <= 0:
+                raise ValueError(
+                    f"External diagnostic max_output_chars for '{ext}' must be a positive int, got {raw_m!r}."
+                )
+            checker_max_chars = raw_m
+
+        return _ExternalDiagnosticChecker(
+            binary=binary,
+            command=cmd,
+            timeout=checker_timeout,
+            max_output_chars=checker_max_chars,
+        )
+    raise ValueError(
+        f"Unsupported external diagnostic entry for '{ext}': expected string, object, or null."
+    )
+
+
+def make_syntax_diagnostics_hook(
+    *,
+    builtin_validators: Mapping[str, str | bool | None] | None = None,
+    external_checkers: Mapping[str, Mapping[str, Any] | str | bool | None] | None = None,
+    enable_external: bool = DEFAULT_SYNTAX_DIAGNOSTICS_ENABLE_EXTERNAL,
+    timeout: float = DEFAULT_HOOK_COMMAND_TIMEOUT,
+    max_output_chars: int = DEFAULT_MAX_HOOK_OUTPUT_CHARS,
+    matcher: str = "write_file|edit_file",
+    name: str = PYTHON_SYNTAX_HOOK_NAME,
+) -> Hook:
+    """Creates a post-edit hook running in-process stdlib validators and optional external fast checkers."""
+    if not isinstance(enable_external, bool):
+        raise ValueError(
+            f"Unsupported syntax diagnostics enable_external: {enable_external!r}. Must be bool."
+        )
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        raise ValueError(
+            f"Unsupported syntax diagnostics timeout: {timeout!r}. Must be a positive number."
+        )
+    if (
+        isinstance(max_output_chars, bool)
+        or not isinstance(max_output_chars, int)
+        or max_output_chars <= 0
+    ):
+        raise ValueError(
+            f"Unsupported syntax diagnostics max_output_chars: {max_output_chars!r}. Must be a positive int."
+        )
+    eff_timeout = float(timeout)
+
+    active_builtins: dict[str, str] = {}
+    for raw_ext, raw_val in DEFAULT_SYNTAX_DIAGNOSTICS_BUILTIN_VALIDATORS.items():
+        ext = _normalize_extension(raw_ext)
+        if raw_val not in BUILTIN_SYNTAX_VALIDATORS:
+            raise ValueError(
+                f"Unsupported built-in syntax validator '{raw_val}' for '{ext}'. "
+                f"Valid validators: {', '.join(sorted(BUILTIN_SYNTAX_VALIDATORS))}."
+            )
+        active_builtins[ext] = raw_val
+
+    if builtin_validators is not None:
+        if not isinstance(builtin_validators, Mapping):
+            raise ValueError("syntax diagnostics builtin_validators must be a mapping.")
+        for raw_ext, raw_val in builtin_validators.items():
+            ext = _normalize_extension(raw_ext)
+            if raw_val is None or raw_val is False or raw_val == "":
+                active_builtins.pop(ext, None)
+                continue
+            if not isinstance(raw_val, str):
+                raise ValueError(f"Unsupported built-in syntax validator for '{ext}': {raw_val!r}.")
+            validator = raw_val.strip().lower()
+            if validator not in BUILTIN_SYNTAX_VALIDATORS:
+                raise ValueError(
+                    f"Unsupported built-in syntax validator '{raw_val}' for '{ext}'. "
+                    f"Valid validators: {', '.join(sorted(BUILTIN_SYNTAX_VALIDATORS))}."
+                )
+            active_builtins[ext] = validator
+
+    active_externals: dict[str, _ExternalDiagnosticChecker] = {}
+    for raw_ext, raw_cfg in DEFAULT_SYNTAX_DIAGNOSTICS_EXTERNAL_CHECKERS.items():
+        ext = _normalize_extension(raw_ext)
+        parsed = _parse_external_checker_entry(ext, raw_cfg)
+        if parsed is not None:
+            active_externals[ext] = parsed
+
+    if external_checkers is not None:
+        if not isinstance(external_checkers, Mapping):
+            raise ValueError("syntax diagnostics external_checkers must be a mapping.")
+        for raw_ext, raw_cfg in external_checkers.items():
+            ext = _normalize_extension(raw_ext)
+            parsed = _parse_external_checker_entry(ext, raw_cfg)
+            if parsed is None:
+                active_externals.pop(ext, None)
+            else:
+                active_externals[ext] = parsed
+
+    def _run(ctx: HookContext) -> str | None:
+        if not ctx.path:
+            return None
+        ext = Path(ctx.path).suffix.lower()
+        if not ext:
+            return None
+
+        validator_name = active_builtins.get(ext)
+        if validator_name is not None:
+            source = _read_edited_source(ctx)
+            if source is not None:
+                err = BUILTIN_SYNTAX_VALIDATORS[validator_name](source, ctx.path)
+                if err:
+                    return (
+                        f"[Post-edit diagnostics]\n{_truncate_hook_output(err, max_output_chars)}"
+                    )
+
+        if enable_external:
+            checker = active_externals.get(ext)
+            if checker is not None:
+                return _run_external_diagnostic_checker(
+                    checker,
+                    ctx,
+                    default_timeout=eff_timeout,
+                    default_max_output_chars=max_output_chars,
+                )
+        return None
+
+    return Hook(
+        name=name,
+        event=POST_TOOL,
+        fn=_run,
+        matcher=matcher,
+        only_on_success=True,
+        timeout=eff_timeout,
+    )
 
 
 def _is_oscillating(history: Sequence[str], threshold: int) -> bool:
@@ -1382,14 +1727,7 @@ def make_review_loop_guard_hook(
 def build_default_hooks() -> list[Hook]:
     """Returns built-in default hooks registered on new harnesses and registries."""
     return [
-        Hook(
-            name=PYTHON_SYNTAX_HOOK_NAME,
-            event=POST_TOOL,
-            fn=_python_syntax_hook,
-            matcher="write_file|edit_file",
-            path_glob="*.py",
-            only_on_success=True,
-        ),
+        make_syntax_diagnostics_hook(),
         make_doom_loop_hook(),
         make_review_loop_guard_hook(),
     ]
@@ -1417,21 +1755,25 @@ class HookRegistry:
             raise ValueError(f"Unsupported hook event: '{hook.event}'.")
         if not hook.name:
             raise ValueError("Hook name cannot be empty.")
+        canon = _canonical_hook_name(hook.name)
         self._disabled.discard(hook.name)
-        self._hooks = [h for h in self._hooks if h.name != hook.name]
+        self._disabled.discard(canon)
+        self._hooks = [h for h in self._hooks if _canonical_hook_name(h.name) != canon]
         self._hooks.append(hook)
 
     def unregister(self, name: str) -> bool:
+        canon = _canonical_hook_name(name)
         before = len(self._hooks)
-        self._hooks = [h for h in self._hooks if h.name != name]
+        self._hooks = [h for h in self._hooks if _canonical_hook_name(h.name) != canon]
         return len(self._hooks) < before
 
     def disable(self, name: str) -> bool:
-        self._disabled.add(name)
+        self._disabled.add(_canonical_hook_name(name))
         return self.unregister(name)
 
     def get(self, name: str) -> HookProtocol | None:
-        return next((h for h in self._hooks if h.name == name), None)
+        canon = _canonical_hook_name(name)
+        return next((h for h in self._hooks if _canonical_hook_name(h.name) == canon), None)
 
     def __contains__(self, name: str) -> bool:
         return self.get(name) is not None
@@ -1538,6 +1880,21 @@ def build_hook_registry(
     disabled: set[str] = {str(n).strip() for n in disabled_hooks if str(n).strip()}
     warned_untrusted = False
 
+    def _spec_defines_untrusted_command(spec: Mapping[str, Any]) -> bool:
+        if "command" in spec:
+            return True
+        ext_checkers = spec.get("external_checkers")
+        if isinstance(ext_checkers, Mapping):
+            for cfg in ext_checkers.values():
+                if cfg is None or cfg is False:
+                    continue
+                if isinstance(cfg, Mapping) and cfg.get("enabled") is False:
+                    continue
+                return True
+        elif ext_checkers is not None:
+            return True
+        return False
+
     def _apply_spec(spec: Mapping[str, Any], idx: int) -> None:
         nonlocal warned_untrusted
         event = str(spec.get("event") or "")
@@ -1548,7 +1905,7 @@ def build_hook_registry(
         if (
             spec.get("_scope") in ("project", "path")
             and not trust_project_hooks
-            and "command" in spec
+            and _spec_defines_untrusted_command(spec)
         ):
             if not warned_untrusted:
                 if spec.get("_scope") == "project":
@@ -1564,6 +1921,27 @@ def build_hook_registry(
                         file=sys.stderr,
                     )
                 warned_untrusted = True
+            return
+
+        if (
+            _canonical_hook_name(name) == PYTHON_SYNTAX_HOOK_NAME
+            and "command" not in spec
+            and "fn" not in spec
+        ):
+            registry.register(
+                make_syntax_diagnostics_hook(
+                    builtin_validators=spec.get("builtin_validators"),
+                    external_checkers=spec.get("external_checkers"),
+                    enable_external=spec.get(
+                        "enable_external", DEFAULT_SYNTAX_DIAGNOSTICS_ENABLE_EXTERNAL
+                    ),
+                    timeout=spec.get("timeout", DEFAULT_HOOK_COMMAND_TIMEOUT),
+                    max_output_chars=spec.get("max_output_chars", DEFAULT_MAX_HOOK_OUTPUT_CHARS),
+                    matcher=str(spec["matcher"]).strip()
+                    if spec.get("matcher")
+                    else "write_file|edit_file",
+                )
+            )
             return
 
         if name == DOOM_LOOP_HOOK_NAME and "command" not in spec and "fn" not in spec:

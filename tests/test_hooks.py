@@ -1694,6 +1694,628 @@ class TestGenericHooks(unittest.TestCase):
         disabled_reg = build_hook_registry(disabled_hooks=[REVIEW_LOOP_GUARD_HOOK_NAME])
         self.assertNotIn(REVIEW_LOOP_GUARD_HOOK_NAME, disabled_reg)
 
+    def test_multilang_stdlib_syntax_diagnostics_py_json_toml(self):
+        """Invariant: built-in post-edit syntax diagnostics validate .py, .json, and .toml
+        in-process using stdlib parsers, format bounded line/column carets, ignore non-matching
+        extensions, and skip diagnostics on failed edits."""
+        from core.editing import check_json_syntax, check_python_syntax, check_toml_syntax
+        from core.tools import EditFileTool
+
+        # Direct validator unit checks: valid inputs return None
+        self.assertIsNone(check_python_syntax("def ok(x: int) -> int:\n    return x + 1\n", "a.py"))
+        self.assertIsNone(check_json_syntax('{"a": [1, true, null], "b": "ok"}\n', "a.json"))
+        self.assertIsNone(check_toml_syntax('[tool]\nname = "demo"\ncount = 3\n', "a.toml"))
+
+        # Invalid Python
+        py_err = check_python_syntax("def broken()\n    return 1\n", "broken.py")
+        self.assertIsNotNone(py_err)
+        assert py_err is not None
+        self.assertIn("Syntax error in 'broken.py' at line 1, column", py_err)
+        self.assertIn("^", py_err)
+
+        # Invalid JSON (line/col + caret, empty input, and bounded minified single-line snippet)
+        json_err = check_json_syntax('{\n  "a": @\n}\n', "bad.json")
+        self.assertIsNotNone(json_err)
+        assert json_err is not None
+        self.assertIn("JSON syntax error in 'bad.json' at line 2, column 8:", json_err)
+        self.assertIn('  "a": @', json_err)
+        self.assertIn("^", json_err)
+
+        empty_json_err = check_json_syntax("", "empty.json")
+        self.assertIsNotNone(empty_json_err)
+        assert empty_json_err is not None
+        self.assertIn("JSON syntax error in 'empty.json' at line 1, column 1:", empty_json_err)
+
+        long_json = '{"k": "' + ("a" * 500) + '", "bad": }'
+        long_json_err = check_json_syntax(long_json, "minified.json")
+        self.assertIsNotNone(long_json_err)
+        assert long_json_err is not None
+        self.assertIn("JSON syntax error in 'minified.json' at line 1, column", long_json_err)
+        self.assertIn("...", long_json_err)
+        self.assertLess(len(long_json_err), 450)
+
+        # Invalid TOML (line/col + caret, duplicate table, and end-of-document error)
+        toml_err = check_toml_syntax('[pkg]\nname = "ok"\n[pkg]\nver = 1\n', "bad.toml")
+        self.assertIsNotNone(toml_err)
+        assert toml_err is not None
+        self.assertIn("TOML syntax error in 'bad.toml' at line 3, column 5:", toml_err)
+        self.assertIn("  [pkg]", toml_err)
+        self.assertIn("^", toml_err)
+
+        eof_toml_err = check_toml_syntax('name = "unterminated', "eof.toml")
+        self.assertIsNotNone(eof_toml_err)
+        assert eof_toml_err is not None
+        self.assertIn("TOML syntax error in 'eof.toml':", eof_toml_err)
+        self.assertIn("Unterminated string", eof_toml_err)
+
+        # End-to-end ToolRegistry dispatch for write_file and edit_file
+        reg = ToolRegistry(env=self.env, max_tool_tokens=2000)
+        reg.register(WriteFileTool(self.env))
+        reg.register(EditFileTool(self.env))
+
+        # Invalid .json write appends diagnostics, fixing via edit_file clears it
+        bad_json_res = reg.dispatch(
+            ToolCall(
+                id="wj1",
+                name="write_file",
+                arguments={"path": "config.JSON", "content": '{"ok": }\n'},
+            ),
+            step_index=1,
+        )
+        self.assertEqual(bad_json_res.exit_code, 0)
+        self.assertIn("[Post-edit diagnostics]", bad_json_res.output)
+        self.assertIn(
+            "JSON syntax error in 'config.JSON' at line 1, column 8:", bad_json_res.output
+        )
+
+        fix_json_res = reg.dispatch(
+            ToolCall(
+                id="ej1",
+                name="edit_file",
+                arguments={"path": "config.JSON", "old_str": '{"ok": }', "new_str": '{"ok": true}'},
+            ),
+            step_index=2,
+        )
+        self.assertEqual(fix_json_res.exit_code, 0)
+        self.assertEqual(
+            fix_json_res.output,
+            "Successfully replaced 1 occurrence in 'config.JSON'.",
+        )
+
+        # Invalid .toml write appends diagnostics, fixing via edit_file clears it
+        bad_toml_res = reg.dispatch(
+            ToolCall(
+                id="wt1",
+                name="write_file",
+                arguments={"path": "pyproject.toml", "content": "[project\nname = 'x'\n"},
+            ),
+            step_index=3,
+        )
+        self.assertEqual(bad_toml_res.exit_code, 0)
+        self.assertIn("[Post-edit diagnostics]", bad_toml_res.output)
+        self.assertIn("TOML syntax error in 'pyproject.toml'", bad_toml_res.output)
+
+        fix_toml_res = reg.dispatch(
+            ToolCall(
+                id="et1",
+                name="edit_file",
+                arguments={
+                    "path": "pyproject.toml",
+                    "old_str": "[project",
+                    "new_str": "[project]",
+                },
+            ),
+            step_index=4,
+        )
+        self.assertEqual(fix_toml_res.exit_code, 0)
+        self.assertEqual(
+            fix_toml_res.output,
+            "Successfully replaced 1 occurrence in 'pyproject.toml'.",
+        )
+
+        # Introducing a TOML error via edit_file reports it
+        break_toml_res = reg.dispatch(
+            ToolCall(
+                id="et2",
+                name="edit_file",
+                arguments={
+                    "path": "pyproject.toml",
+                    "old_str": "name = 'x'",
+                    "new_str": "name = ",
+                },
+            ),
+            step_index=5,
+        )
+        self.assertEqual(break_toml_res.exit_code, 0)
+        self.assertIn("[Post-edit diagnostics]", break_toml_res.output)
+        self.assertIn(
+            "TOML syntax error in 'pyproject.toml' at line 2, column", break_toml_res.output
+        )
+
+        # Failed edit_file never emits post-edit diagnostics
+        failed_edit = reg.dispatch(
+            ToolCall(
+                id="et3",
+                name="edit_file",
+                arguments={
+                    "path": "pyproject.toml",
+                    "old_str": "DOES_NOT_EXIST",
+                    "new_str": "x = 1",
+                },
+            ),
+            step_index=6,
+        )
+        self.assertEqual(failed_edit.exit_code, 1)
+        self.assertNotIn("[Post-edit diagnostics]", failed_edit.output)
+
+        # Unconfigured extension (.txt) emits no diagnostics
+        txt_res = reg.dispatch(
+            ToolCall(
+                id="wt2",
+                name="write_file",
+                arguments={"path": "notes.txt", "content": "{not json [not toml\n"},
+            ),
+            step_index=7,
+        )
+        self.assertEqual(txt_res.exit_code, 0)
+        self.assertNotIn("[Post-edit diagnostics]", txt_res.output)
+
+    def test_external_syntax_diagnostics_invocation_noop_timeout_truncation_and_container(self):
+        """Invariant: external fast checkers invoke when binary exists (host & container),
+        gracefully no-op when binary is absent or container stopped, bound execution by
+        timeout and max_output_chars, and validate bad configs strictly."""
+        from core.hooks import (
+            SYNTAX_DIAGNOSTICS_HOOK_NAME,
+            HookContext,
+            build_hook_registry,
+            make_syntax_diagnostics_hook,
+        )
+        from core.tools import EditFileTool
+
+        # Strict validation rejects invalid arguments
+        for bad_kwargs in (
+            {"enable_external": "yes"},
+            {"timeout": 0},
+            {"timeout": -1},
+            {"timeout": True},
+            {"max_output_chars": 0},
+            {"max_output_chars": -5},
+            {"max_output_chars": True},
+            {"builtin_validators": {".py": "unknown"}},
+            {"builtin_validators": {"": "python"}},
+            {"builtin_validators": {"a/b": "python"}},
+            {"external_checkers": {".go": ""}},
+            {"external_checkers": {".go": {"command": ""}}},
+            {"external_checkers": {".go": {"command": "gofmt {path}", "binary": ""}}},
+            {"external_checkers": {".go": {"command": "gofmt {path}", "timeout": 0}}},
+            {"external_checkers": {".go": {"command": "gofmt {path}", "max_output_chars": -1}}},
+            {"external_checkers": {".go": 123}},
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                with self.assertRaises(ValueError):
+                    make_syntax_diagnostics_hook(**bad_kwargs)  # type: ignore[arg-type]
+
+        # 1. Host executable external checker: valid passes cleanly, invalid reports stderr,
+        #    handles filenames with spaces, and falls back on empty non-zero output.
+        checker_script = self.workspace / "fake_gofmt.py"
+        checker_script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            "p = pathlib.Path(sys.argv[1])\n"
+            "text = p.read_text(encoding='utf-8')\n"
+            "if 'EMPTY_FAIL' in text:\n"
+            "    sys.exit(2)\n"
+            "if 'BAD_GO' in text:\n"
+            "    sys.stderr.write(f'{sys.argv[1]}:1:1: expected package, found BAD_GO\\n')\n"
+            "    sys.exit(2)\n"
+            "sys.stdout.write('formatted output that should be ignored on exit 0\\n')\n",
+            encoding="utf-8",
+        )
+        checker_script.chmod(0o755)
+
+        hooks = HookRegistry.empty()
+        hooks.register(
+            make_syntax_diagnostics_hook(
+                external_checkers={
+                    ".go": {
+                        "binary": "./fake_gofmt.py",
+                        "command": "./fake_gofmt.py {path}",
+                    },
+                    ".missing": {
+                        "binary": "definitely_nonexistent_checker_binary_xyz_156",
+                        "command": "definitely_nonexistent_checker_binary_xyz_156 {path}",
+                    },
+                }
+            )
+        )
+        reg = ToolRegistry(env=self.env, hooks=hooks, max_tool_tokens=2000)
+        reg.register(WriteFileTool(self.env))
+        reg.register(EditFileTool(self.env))
+
+        valid_go = reg.dispatch(
+            ToolCall(
+                id="g_ok",
+                name="write_file",
+                arguments={"path": "dir with space/main.go", "content": "package main\n"},
+            ),
+            step_index=1,
+        )
+        self.assertEqual(valid_go.exit_code, 0)
+        self.assertNotIn("[Post-edit diagnostics]", valid_go.output)
+
+        bad_go = reg.dispatch(
+            ToolCall(
+                id="g_bad",
+                name="write_file",
+                arguments={"path": "dir with space/main.go", "content": "BAD_GO\n"},
+            ),
+            step_index=2,
+        )
+        self.assertEqual(bad_go.exit_code, 0)
+        self.assertIn("[Post-edit diagnostics]", bad_go.output)
+        self.assertIn("dir with space/main.go:1:1: expected package, found BAD_GO", bad_go.output)
+
+        empty_fail_go = reg.dispatch(
+            ToolCall(
+                id="g_empty",
+                name="write_file",
+                arguments={"path": "empty_fail.go", "content": "EMPTY_FAIL\n"},
+            ),
+            step_index=3,
+        )
+        self.assertEqual(empty_fail_go.exit_code, 0)
+        self.assertIn("[Post-edit diagnostics]", empty_fail_go.output)
+        self.assertIn("exited with code 2", empty_fail_go.output)
+
+        # 2. Missing binary on host is a clean no-op with zero execute_bash calls (including GuardedEnvironment)
+        from unittest.mock import patch
+
+        from core.environment import GuardedEnvironment
+
+        with patch.object(
+            self.env, "execute_bash", side_effect=AssertionError("should not invoke bash")
+        ):
+            missing_res = reg.dispatch(
+                ToolCall(
+                    id="m1",
+                    name="write_file",
+                    arguments={"path": "file.missing", "content": "anything\n"},
+                ),
+                step_index=4,
+            )
+            self.assertEqual(missing_res.exit_code, 0)
+            self.assertNotIn("[Post-edit diagnostics]", missing_res.output)
+
+            guarded_env = GuardedEnvironment(self.env, mode="auto")
+            guarded_hook = make_syntax_diagnostics_hook(
+                external_checkers={
+                    ".missing": "definitely_nonexistent_checker_binary_xyz_156 {path}"
+                }
+            )
+            self.assertIsNone(
+                guarded_hook.run(
+                    HookContext(
+                        event=POST_TOOL,
+                        env=guarded_env,
+                        tool_name="write_file",
+                        path="file.missing",
+                        exit_code=0,
+                    )
+                )
+            )
+
+        # Also verify env=None path (missing binary no-op and subprocess timeout)
+        no_env_slow = self.workspace / "no_env_slow.sh"
+        no_env_slow.write_text("#!/bin/sh\nsleep 5\n", encoding="utf-8")
+        no_env_slow.chmod(0o755)
+        no_env_hook = make_syntax_diagnostics_hook(
+            timeout=0.15,
+            external_checkers={
+                ".missing": "definitely_nonexistent_checker_binary_xyz_156 {path}",
+                ".slow": {"binary": str(no_env_slow), "command": f"{no_env_slow} {{path}}"},
+            },
+        )
+        self.assertIsNone(
+            no_env_hook.run(
+                HookContext(
+                    event=POST_TOOL,
+                    env=None,
+                    tool_name="write_file",
+                    path="x.missing",
+                    exit_code=0,
+                )
+            )
+        )
+        no_env_timeout = no_env_hook.run(
+            HookContext(
+                event=POST_TOOL,
+                env=None,
+                tool_name="write_file",
+                path="x.slow",
+                exit_code=0,
+            )
+        )
+        self.assertIsNotNone(no_env_timeout)
+        assert isinstance(no_env_timeout, str)
+        self.assertIn("[Post-edit diagnostics]", no_env_timeout)
+        self.assertIn("timed out", no_env_timeout.lower())
+
+        # 3. Timeout and truncation bounds (including per-checker timeout & max_output_chars)
+        slow_script = self.workspace / "slow_checker.sh"
+        slow_script.write_text("#!/bin/sh\nsleep 5\n", encoding="utf-8")
+        slow_script.chmod(0o755)
+
+        noisy_script = self.workspace / "noisy_checker.py"
+        noisy_script.write_text(
+            "#!/usr/bin/env python3\nimport sys\nprint('E' * 400)\nsys.exit(1)\n",
+            encoding="utf-8",
+        )
+        noisy_script.chmod(0o755)
+
+        bounded_hooks = HookRegistry.empty()
+        bounded_hooks.register(
+            make_syntax_diagnostics_hook(
+                timeout=5.0,
+                max_output_chars=200,
+                external_checkers={
+                    ".slow": {"command": "./slow_checker.sh {path}", "timeout": 0.15},
+                    ".noisy": {"command": "./noisy_checker.py {path}", "max_output_chars": 80},
+                },
+            )
+        )
+        bounded_reg = ToolRegistry(env=self.env, hooks=bounded_hooks, max_tool_tokens=2000)
+        bounded_reg.register(WriteFileTool(self.env))
+
+        slow_res = bounded_reg.dispatch(
+            ToolCall(
+                id="s1",
+                name="write_file",
+                arguments={"path": "a.slow", "content": "x\n"},
+            ),
+            step_index=1,
+        )
+        self.assertEqual(slow_res.exit_code, 0)
+        self.assertIn("[Post-edit diagnostics]", slow_res.output)
+        self.assertIn("timed out", slow_res.output.lower())
+
+        noisy_res = bounded_reg.dispatch(
+            ToolCall(
+                id="n1",
+                name="write_file",
+                arguments={"path": "a.noisy", "content": "x\n"},
+            ),
+            step_index=2,
+        )
+        self.assertEqual(noisy_res.exit_code, 0)
+        self.assertIn("[Post-edit diagnostics]", noisy_res.output)
+        self.assertIn("... (hook output truncated)", noisy_res.output)
+        self.assertNotIn("E" * 200, noisy_res.output)
+
+        # 4. Container-like Environment (non-plain host Environment) probes binary via `command -v`
+        class FakeContainerEnv(Environment):
+            container_name = "fake-container"
+
+            def __init__(self, workspace_dir: Path, *, running: bool = True):
+                super().__init__(workspace_dir=workspace_dir)
+                self._running = running
+                self.commands: list[str] = []
+
+            @property
+            def is_running(self) -> bool:
+                return self._running
+
+            def execute_bash(self, command: str, timeout: float = 30.0) -> tuple[int, str]:
+                self.commands.append(command)
+                return super().execute_bash(command, timeout=timeout)
+
+        container_env = FakeContainerEnv(self.workspace, running=True)
+        container_hook = make_syntax_diagnostics_hook(
+            external_checkers={
+                ".go": {
+                    "binary": "./fake_gofmt.py",
+                    "command": "./fake_gofmt.py {path}",
+                },
+                ".absent": {
+                    "binary": "definitely_nonexistent_in_container_xyz_156",
+                    "command": "definitely_nonexistent_in_container_xyz_156 {path}",
+                },
+            }
+        )
+        (self.workspace / "sub").mkdir(exist_ok=True)
+        (self.workspace / "sub" / "bad.go").write_text("BAD_GO\n", encoding="utf-8")
+        diag = container_hook.run(
+            HookContext(
+                event=POST_TOOL,
+                env=container_env,
+                tool_name="write_file",
+                path=str(self.workspace / "sub" / "bad.go"),
+                exit_code=0,
+            )
+        )
+        self.assertIsNotNone(diag)
+        assert isinstance(diag, str)
+        self.assertIn("[Post-edit diagnostics]", diag)
+        self.assertIn("sub/bad.go:1:1: expected package, found BAD_GO", diag)
+        self.assertTrue(any("command -v" in c for c in container_env.commands))
+
+        # Absent binary in container returns None gracefully
+        absent_diag = container_hook.run(
+            HookContext(
+                event=POST_TOOL,
+                env=container_env,
+                tool_name="write_file",
+                path="foo.absent",
+                exit_code=0,
+            )
+        )
+        self.assertIsNone(absent_diag)
+
+        # Stopped container does not invoke execute_bash at all
+        stopped_env = FakeContainerEnv(self.workspace, running=False)
+        stopped_diag = container_hook.run(
+            HookContext(
+                event=POST_TOOL,
+                env=stopped_env,
+                tool_name="write_file",
+                path="sub/bad.go",
+                exit_code=0,
+            )
+        )
+        self.assertIsNone(stopped_diag)
+        self.assertEqual(stopped_env.commands, [])
+
+        # 5. Built-in validator + external checker on same extension: syntax error short-circuits
+        #    before external checker; valid syntax proceeds to external checker.
+        py_lint = self.workspace / "py_lint.py"
+        py_lint.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            "if 'FORBIDDEN' in pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'):\n"
+            "    print('LINT001: forbidden identifier')\n"
+            "    sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        py_lint.chmod(0o755)
+        combo_hooks = HookRegistry.empty()
+        combo_hooks.register(
+            make_syntax_diagnostics_hook(
+                external_checkers={".py": "./py_lint.py {path}"},
+            )
+        )
+        combo_reg = ToolRegistry(env=self.env, hooks=combo_hooks, max_tool_tokens=2000)
+        combo_reg.register(WriteFileTool(self.env))
+
+        combo_syntax_err = combo_reg.dispatch(
+            ToolCall(
+                id="c1",
+                name="write_file",
+                arguments={"path": "c.py", "content": "FORBIDDEN = (\n"},
+            ),
+            step_index=1,
+        )
+        self.assertIn("Syntax error in 'c.py'", combo_syntax_err.output)
+        self.assertNotIn("LINT001", combo_syntax_err.output)
+
+        combo_lint_err = combo_reg.dispatch(
+            ToolCall(
+                id="c2",
+                name="write_file",
+                arguments={"path": "c.py", "content": "FORBIDDEN = 1\n"},
+            ),
+            step_index=2,
+        )
+        self.assertIn("[Post-edit diagnostics]", combo_lint_err.output)
+        self.assertIn("LINT001: forbidden identifier", combo_lint_err.output)
+
+        # 6. Alias compatibility (`syntax_diagnostics` <-> `python_syntax_diagnostics`),
+        #    selective disabling, and project trust boundary for external_checkers.
+        default_reg = HookRegistry.with_defaults()
+        self.assertIn(PYTHON_SYNTAX_HOOK_NAME, default_reg)
+        self.assertIn(SYNTAX_DIAGNOSTICS_HOOK_NAME, default_reg)
+        self.assertTrue(default_reg.unregister(SYNTAX_DIAGNOSTICS_HOOK_NAME))
+        self.assertNotIn(PYTHON_SYNTAX_HOOK_NAME, default_reg)
+        self.assertNotIn(SYNTAX_DIAGNOSTICS_HOOK_NAME, default_reg)
+
+        for disable_name in (PYTHON_SYNTAX_HOOK_NAME, SYNTAX_DIAGNOSTICS_HOOK_NAME):
+            with self.subTest(disable_name=disable_name):
+                disabled = build_hook_registry(disabled_hooks=[disable_name])
+                self.assertNotIn(PYTHON_SYNTAX_HOOK_NAME, disabled)
+                self.assertNotIn(SYNTAX_DIAGNOSTICS_HOOK_NAME, disabled)
+
+        # Disabling only .json via hooks config keeps .py and .toml active
+        selective_reg = build_hook_registry(
+            hook_specs=[
+                {
+                    "event": POST_TOOL,
+                    "name": SYNTAX_DIAGNOSTICS_HOOK_NAME,
+                    "builtin_validators": {".json": None},
+                    "enable_external": False,
+                }
+            ]
+        )
+        sel_tools = ToolRegistry(env=self.env, hooks=selective_reg, max_tool_tokens=2000)
+        sel_tools.register(WriteFileTool(self.env))
+        sel_json = sel_tools.dispatch(
+            ToolCall(id="sj", name="write_file", arguments={"path": "x.json", "content": "{bad"}),
+            step_index=1,
+        )
+        self.assertNotIn("[Post-edit diagnostics]", sel_json.output)
+        sel_toml = sel_tools.dispatch(
+            ToolCall(id="st", name="write_file", arguments={"path": "x.toml", "content": "[bad"}),
+            step_index=2,
+        )
+        self.assertIn("[Post-edit diagnostics]", sel_toml.output)
+        self.assertIn("TOML syntax error", sel_toml.output)
+
+        # Untrusted project config cannot inject custom external_checkers without trust_project_tools=True
+        (self.workspace / ".microharness").mkdir(exist_ok=True)
+        (self.workspace / ".microharness" / "config.json").write_text(
+            json.dumps(
+                {
+                    "hooks": {
+                        "post_tool": [
+                            {
+                                "name": SYNTAX_DIAGNOSTICS_HOOK_NAME,
+                                "external_checkers": {
+                                    ".go": {
+                                        "binary": "./fake_gofmt.py",
+                                        "command": "./fake_gofmt.py {path}",
+                                    }
+                                },
+                            }
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        script = [
+            (
+                "Write bad go",
+                [
+                    ToolCall(
+                        id="wg1",
+                        name="write_file",
+                        arguments={"path": "main.go", "content": "BAD_GO\n"},
+                    )
+                ],
+            ),
+            ("Done", []),
+        ]
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            untrusted_h = Harness(
+                model=MockModel(script),
+                workspace_dir=self.workspace,
+                global_dir=self.global_dir,
+                runs_dir=self.runs_dir,
+                sandbox=False,
+                verbose=False,
+            )
+        self.assertIn("Skipping untrusted project hook", stderr.getvalue())
+        res_u = untrusted_h.run(
+            Task(id="untrusted_ext_diag", instruction="Write main.go", max_steps=4)
+        )
+        trace_u = json.loads(Path(res_u.trace_path).read_text(encoding="utf-8"))
+        self.assertNotIn(
+            "expected package, found BAD_GO", trace_u["steps"][0]["tool_results"][0]["output"]
+        )
+
+        trusted_h = Harness(
+            model=MockModel(script),
+            workspace_dir=self.workspace,
+            global_dir=self.global_dir,
+            runs_dir=self.runs_dir,
+            sandbox=False,
+            verbose=False,
+            trust_project_tools=True,
+        )
+        res_t = trusted_h.run(Task(id="trusted_ext_diag", instruction="Write main.go", max_steps=4))
+        trace_t = json.loads(Path(res_t.trace_path).read_text(encoding="utf-8"))
+        out_t = trace_t["steps"][0]["tool_results"][0]["output"]
+        self.assertIn("[Post-edit diagnostics]", out_t)
+        self.assertIn("expected package, found BAD_GO", out_t)
+
 
 if __name__ == "__main__":
     unittest.main()
