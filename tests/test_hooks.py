@@ -1714,10 +1714,11 @@ class TestGenericHooks(unittest.TestCase):
         self.assertIn("^", py_err)
 
         # Invalid JSON (line/col + caret, empty input, and bounded minified single-line snippet)
-        json_err = check_json_syntax('{\n  "a": 1,\n}\n', "bad.json")
+        json_err = check_json_syntax('{\n  "a": @\n}\n', "bad.json")
         self.assertIsNotNone(json_err)
         assert json_err is not None
-        self.assertIn("JSON syntax error in 'bad.json' at line 3, column 1:", json_err)
+        self.assertIn("JSON syntax error in 'bad.json' at line 2, column 8:", json_err)
+        self.assertIn('  "a": @', json_err)
         self.assertIn("^", json_err)
 
         empty_json_err = check_json_syntax("", "empty.json")
