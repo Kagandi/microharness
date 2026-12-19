@@ -18,6 +18,7 @@ from benchmarks.experiments import (
     TASK_COLUMNS,
     CsvExperimentTracker,
     ExperimentTracker,
+    _short_x_label,
     backfill_runs,
     collect_agent_metadata,
     collect_subagents_summary,
@@ -1735,6 +1736,17 @@ class TestExperimentTracking(unittest.TestCase):
         rep_md = format_experiments_markdown(rep_runs, rep_tasks, detailed=True)
         self.assertIn("| `r1` | 1/2 PASS (1 esc) |", rep_md)
         self.assertIn("| `r2` | 2/2 PASS |", rep_md)
+
+    def test_short_x_label_maps_solo_presets(self):
+        cases = [
+            ({"harness_version": "0.8.0", "preset": "solo"}, "v0.8.0 (solo)", ".8.0s"),
+            ({"harness_version": "0.8.0", "preset": "hy4-solo"}, "v0.8.0 (solo)", ".8.0s"),
+            ({"harness_version": "0.8.0", "preset": "skilled-solo"}, "v0.8.0 (sk-solo)", ".8.0sk"),
+            ({"harness_version": "0.8.0", "preset": ""}, "v0.8.0 (bare)", ".8.0"),
+        ]
+        for run, expected_full, expected_compact in cases:
+            self.assertEqual(_short_x_label(run), expected_full)
+            self.assertEqual(_short_x_label(run, compact=True), expected_compact)
 
 
 if __name__ == "__main__":

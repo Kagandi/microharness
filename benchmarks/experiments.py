@@ -1652,14 +1652,14 @@ def _short_x_label(run: Mapping[str, str], *, compact: bool = False) -> str:
             ver_c = "." + ver_c[2:]
         if ver == "pre-.22":
             ver_c = "pre"
-        if preset == "hy4-solo":
+        if preset in {"solo", "hy4-solo"}:
             return f"{ver_c}s"
         if preset == "skilled-solo":
             return f"{ver_c}sk"
         if preset.endswith("-skilled"):
             return f"{ver_c}k"
         return ver_c
-    if preset == "hy4-solo":
+    if preset in {"solo", "hy4-solo"}:
         tag = "solo"
     elif preset == "skilled-solo":
         tag = "sk-solo"
