@@ -3,6 +3,7 @@ import unittest
 from core.protocols import (
     CacheAwareModel,
     CancellableModel,
+    Compactor,
     ContextWindowAwareModel,
     DeadlineAwareModel,
     EndpointAwareModel,
@@ -158,6 +159,23 @@ class TestCapabilityProtocols(unittest.TestCase):
         mock_model = MockModel([("ok", [])])
         self.assertIsInstance(http_model, StreamingModel)
         self.assertNotIsInstance(mock_model, StreamingModel)
+
+    def test_compactor_protocol_detection(self):
+        """Invariant: HeuristicCompactor and valid custom compactors satisfy Compactor; invalid objects do not."""
+        from core.memory import HeuristicCompactor
+
+        class CustomCompactor:
+            def compact(self, messages, *, modified_files=(), max_context_tokens=0):
+                return Message(role="user", content="summary")
+
+        class NotACompactor:
+            def summarize(self, messages):
+                return Message(role="user", content="summary")
+
+        self.assertIsInstance(HeuristicCompactor(), Compactor)
+        self.assertIsInstance(CustomCompactor(), Compactor)
+        self.assertNotIsInstance(NotACompactor(), Compactor)
+        self.assertNotIsInstance(MinimalModel(), Compactor)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,32 @@
+import tempfile
 import unittest
+from pathlib import Path
 
+from core.defaults import load_defaults
+from core.harness import Harness
 from core.loop import AgentLoop
-from core.memory import COMPACTION_SUMMARY_HEADER, Memory, format_compact_num
+from core.memory import (
+    COMPACTION_BRIDGE_CONTENT,
+    COMPACTION_CONTINUE_CONTENT,
+    COMPACTION_SUMMARY_HEADER,
+    DEFAULT_COMPACTION_SOFT_PRUNE_MIN_CHARS,
+    DEFAULT_COMPACTION_SUMMARY_ITEM_MAX_CHARS,
+    DEFAULT_COMPACTION_SUMMARY_MAX_ACTIONS,
+    DEFAULT_COMPACTION_SUMMARY_MAX_CHARS,
+    DEFAULT_COMPACTION_SUMMARY_MAX_ERRORS,
+    DEFAULT_COMPACTION_SUMMARY_MAX_FINDINGS,
+    DEFAULT_COMPACTION_SUMMARY_MAX_FOLLOWUPS,
+    DEFAULT_COMPACTION_SUMMARY_MIN_CHARS,
+    DEFAULT_COMPACTION_TARGET_RATIO,
+    DEFAULT_COMPACTION_TOMBSTONE_PREVIEW_CHARS,
+    TOOL_TOMBSTONE_PREFIX,
+    HeuristicCompactor,
+    Memory,
+    format_compact_num,
+)
+from core.model import MockModel
 from core.tools import ToolRegistry
-from core.types import Message, ToolCall, ToolResult
+from core.types import Message, Task, ToolCall, ToolResult
 
 
 class TestMemory(unittest.TestCase):
@@ -72,13 +95,18 @@ class TestMemory(unittest.TestCase):
         compacted = mem.compact_if_needed()
         self.assertTrue(compacted)
 
-        # Invariant: Prefix stays immutable and middle is collapsed into one structured summary
+        # Invariant: Prefix stays immutable and middle is collapsed into a role-hygienic summary
         self.assertEqual(mem.messages[0].content, "SYS")
         self.assertEqual(mem.messages[1].content, "GOAL")
-        self.assertEqual(len(mem.messages), 5)
-        self.assertTrue(mem.messages[2].content.startswith(COMPACTION_SUMMARY_HEADER))
-        self.assertIn("My crucial plan for step 1", mem.messages[2].content)
-        self.assertNotIn("X" * 300, mem.messages[2].content)
+        self.assertEqual(len(mem.messages), 6)
+        self.assertEqual(
+            [m.role for m in mem.messages],
+            ["system", "user", "assistant", "user", "assistant", "tool"],
+        )
+        self.assertEqual(mem.messages[2].content, COMPACTION_BRIDGE_CONTENT)
+        self.assertTrue(mem.messages[3].content.startswith(COMPACTION_SUMMARY_HEADER))
+        self.assertIn("My crucial plan for step 1", mem.messages[3].content)
+        self.assertNotIn("X" * 300, mem.messages[3].content)
 
         # Invariant: Recent turns are NOT pruned
         self.assertEqual(mem.messages[-2].content, "Recent turn thought")
@@ -129,9 +157,12 @@ class TestMemory(unittest.TestCase):
 
         # Invariant: Compaction triggers proactively at 80% (200 tokens / 800 chars), well before hitting 100%
         self.assertTrue(mem.compact_if_needed(force=False))
-        # Verify middle turns were replaced by structured summary
-        self.assertTrue(mem.messages[2].content.startswith(COMPACTION_SUMMARY_HEADER))
-        self.assertNotIn("X" * 750, mem.messages[2].content)
+        # Verify middle turns were replaced by role-hygienic structured summary
+        self.assertEqual(mem.messages[2].role, "assistant")
+        self.assertEqual(mem.messages[2].content, COMPACTION_BRIDGE_CONTENT)
+        self.assertEqual(mem.messages[3].role, "user")
+        self.assertTrue(mem.messages[3].content.startswith(COMPACTION_SUMMARY_HEADER))
+        self.assertNotIn("X" * 750, mem.messages[3].content)
         self.assertEqual(mem.messages[-1].content, "Latest")
 
     def test_drop_incomplete_tool_turn_removes_dangling_tool_calls(self):
@@ -184,8 +215,11 @@ class TestMemory(unittest.TestCase):
 
         # Force compact: summarizes middle even under budget
         self.assertTrue(mem.compact_if_needed(force=True))
-        self.assertTrue(mem.messages[2].content.startswith(COMPACTION_SUMMARY_HEADER))
-        self.assertNotIn("A" * 200, mem.messages[2].content)
+        self.assertEqual(mem.messages[2].role, "assistant")
+        self.assertEqual(mem.messages[2].content, COMPACTION_BRIDGE_CONTENT)
+        self.assertEqual(mem.messages[3].role, "user")
+        self.assertTrue(mem.messages[3].content.startswith(COMPACTION_SUMMARY_HEADER))
+        self.assertNotIn("A" * 200, mem.messages[3].content)
 
         # Reset: preserves system prompt, clears history
         mem.reset(new_instruction="FRESH_START")
@@ -215,9 +249,12 @@ class TestMemory(unittest.TestCase):
         # Initial user task is preserved
         self.assertEqual(mem.messages[0].role, "user")
         self.assertEqual(mem.messages[0].content, "TASK")
-        # Middle turns replaced by structured compaction summary
-        self.assertTrue(mem.messages[1].content.startswith(COMPACTION_SUMMARY_HEADER))
-        self.assertNotIn("A" * 300, mem.messages[1].content)
+        # Middle turns replaced by role-hygienic structured compaction summary
+        self.assertEqual(mem.messages[1].role, "assistant")
+        self.assertEqual(mem.messages[1].content, COMPACTION_BRIDGE_CONTENT)
+        self.assertEqual(mem.messages[2].role, "user")
+        self.assertTrue(mem.messages[2].content.startswith(COMPACTION_SUMMARY_HEADER))
+        self.assertNotIn("A" * 300, mem.messages[2].content)
         # Recent turn is preserved
         self.assertEqual(mem.messages[-1].content, "Recent")
 
@@ -261,18 +298,20 @@ class TestMemory(unittest.TestCase):
 
         messages = mem.get_messages()
         # Compacted summary preserves visible finding and drops <think> content
-        summary = messages[2].content
+        self.assertEqual(messages[2].role, "assistant")
+        self.assertEqual(messages[2].content, COMPACTION_BRIDGE_CONTENT)
+        summary = messages[3].content
         self.assertTrue(summary.startswith(COMPACTION_SUMMARY_HEADER))
         self.assertIn("I will now inspect the project.", summary)
         self.assertNotIn("Analyzing dependencies", summary)
 
         # Older retained assistant turn: <thinking> and reasoning extra_fields pruned, non-reasoning kept
-        older_asst = messages[3]
+        older_asst = messages[4]
         self.assertEqual(older_asst.content, "Checked status.")
         self.assertEqual(older_asst.extra_fields, {"provider_tag": "keep_me"})
 
         # Latest active assistant turn: reasoning intact
-        latest_asst = messages[5]
+        latest_asst = messages[6]
         self.assertEqual(latest_asst.content, "<think>Recent reasoning stream</think>Recent answer")
         self.assertEqual(latest_asst.extra_fields, {"reasoning_content": "active reasoning"})
 
@@ -310,8 +349,10 @@ class TestMemory(unittest.TestCase):
         self.assertTrue(mem.compact_if_needed(force=True))
 
         msgs = mem.get_messages()
-        self.assertEqual(len(msgs), 4)
-        summary = msgs[2].content
+        self.assertEqual(len(msgs), 5)
+        self.assertEqual(msgs[2].role, "assistant")
+        self.assertEqual(msgs[2].content, COMPACTION_BRIDGE_CONTENT)
+        summary = msgs[3].content
         self.assertTrue(summary.startswith(COMPACTION_SUMMARY_HEADER))
         self.assertIn("bash(pytest -q)", summary)
         self.assertIn("/logs/step_01_bash_c1.log", summary)
@@ -352,7 +393,9 @@ class TestMemory(unittest.TestCase):
         self.assertEqual(msgs[0].content, "SYS")
         self.assertEqual(msgs[1].role, "user")
         self.assertEqual(msgs[1].content, "TASK")
-        summary1 = msgs[2].content
+        self.assertEqual(msgs[2].role, "assistant")
+        self.assertEqual(msgs[2].content, COMPACTION_BRIDGE_CONTENT)
+        summary1 = msgs[3].content
         self.assertTrue(summary1.startswith(COMPACTION_SUMMARY_HEADER))
         self.assertIn("Modified files: src/main.py, src/utils.py", summary1)
 
@@ -360,12 +403,12 @@ class TestMemory(unittest.TestCase):
         mem.record_modified_file("tests/test_main.py")
         mem.add_tool_result(ToolResult(call_id="c2", output="ok2"))
         self.assertFalse(mem.compact_if_needed(force=False))
-        self.assertEqual(mem.messages[2].content, summary1)
+        self.assertEqual(mem.messages[3].content, summary1)
 
         # Calling compact_if_needed(force=True) with no new middle turns is a no-op (keeps summary1 immutable)
         mem2_msgs_before = [m.content for m in mem.messages]
         # Note: here recent is [assistant("Recent"), tool("ok2")] with keep_recent_turns=1;
-        # walking back avoids orphaning tool("ok2") so split_idx lands at summary1 -> no new middle turns.
+        # walking back avoids orphaning tool("ok2") so split_idx lands after summary1 -> no new middle turns.
         self.assertFalse(mem.compact_if_needed(force=True))
         self.assertEqual([m.content for m in mem.messages], mem2_msgs_before)
 
@@ -375,10 +418,12 @@ class TestMemory(unittest.TestCase):
         msgs_after = mem.get_messages()
         self.assertEqual(msgs_after[0].content, "SYS")
         self.assertEqual(msgs_after[1].content, "TASK")
+        self.assertEqual(msgs_after[2].content, COMPACTION_BRIDGE_CONTENT)
         self.assertIn(
             "Modified files: src/main.py, src/utils.py, tests/test_main.py",
-            msgs_after[2].content,
+            msgs_after[3].content,
         )
+        self.assertNotIn(COMPACTION_BRIDGE_CONTENT, msgs_after[3].content)
         self.assertEqual(msgs_after[-1].content, "Latest")
 
         # Stats reflect modified files and reset clears them
@@ -607,12 +652,15 @@ class TestMemory(unittest.TestCase):
         self.assertLess(after_tokens, before_tokens)
 
         msgs = mem.get_messages()
-        # Prefix preserved, summary emitted, recent [assistant, tool] pair kept intact (not orphaned!)
+        # Prefix preserved, role-hygienic summary emitted, recent [assistant, tool] pair kept intact (not orphaned!)
         self.assertEqual(msgs[0].content, "SYS")
         self.assertEqual(msgs[1].content, "GOAL")
-        self.assertTrue(msgs[2].content.startswith(COMPACTION_SUMMARY_HEADER))
-        self.assertEqual(msgs[3].role, "assistant")
-        self.assertEqual(msgs[4].role, "tool")
+        self.assertEqual(msgs[2].role, "assistant")
+        self.assertEqual(msgs[2].content, COMPACTION_BRIDGE_CONTENT)
+        self.assertEqual(msgs[3].role, "user")
+        self.assertTrue(msgs[3].content.startswith(COMPACTION_SUMMARY_HEADER))
+        self.assertEqual(msgs[4].role, "assistant")
+        self.assertEqual(msgs[5].role, "tool")
 
     def test_compaction_prunes_assistant_reasoning_followed_by_user_message(self):
         """Invariant: an assistant turn followed by a user turn is stale and gets reasoning pruned."""
@@ -632,6 +680,494 @@ class TestMemory(unittest.TestCase):
         msgs = mem.get_messages()
         self.assertEqual(msgs[2].content, "Done part 1")
         self.assertIsNone(msgs[2].extra_fields)
+
+    def _assert_no_adjacent_user_or_assistant(self, messages: list[Message]) -> None:
+        for prev, curr in zip(messages, messages[1:], strict=False):
+            if prev.role in ("user", "assistant"):
+                self.assertNotEqual(
+                    prev.role,
+                    curr.role,
+                    f"Adjacent {prev.role!r} messages found: {prev!r} -> {curr!r}",
+                )
+
+    def test_compaction_defaults_loaded_declaratively_from_defaults_json(self):
+        """Invariant: all compaction thresholds and summary limits sync with core/defaults.json."""
+        defaults = load_defaults()
+        self.assertEqual(DEFAULT_COMPACTION_TARGET_RATIO, defaults["compaction_target_ratio"])
+        self.assertEqual(
+            DEFAULT_COMPACTION_SOFT_PRUNE_MIN_CHARS,
+            defaults["compaction_soft_prune_min_chars"],
+        )
+        self.assertEqual(
+            DEFAULT_COMPACTION_TOMBSTONE_PREVIEW_CHARS,
+            defaults["compaction_tombstone_preview_chars"],
+        )
+        self.assertEqual(
+            DEFAULT_COMPACTION_SUMMARY_MIN_CHARS, defaults["compaction_summary_min_chars"]
+        )
+        self.assertEqual(
+            DEFAULT_COMPACTION_SUMMARY_MAX_CHARS, defaults["compaction_summary_max_chars"]
+        )
+        self.assertEqual(
+            DEFAULT_COMPACTION_SUMMARY_MAX_FOLLOWUPS,
+            defaults["compaction_summary_max_followups"],
+        )
+        self.assertEqual(
+            DEFAULT_COMPACTION_SUMMARY_MAX_ACTIONS, defaults["compaction_summary_max_actions"]
+        )
+        self.assertEqual(
+            DEFAULT_COMPACTION_SUMMARY_MAX_FINDINGS, defaults["compaction_summary_max_findings"]
+        )
+        self.assertEqual(
+            DEFAULT_COMPACTION_SUMMARY_MAX_ERRORS, defaults["compaction_summary_max_errors"]
+        )
+        self.assertEqual(
+            DEFAULT_COMPACTION_SUMMARY_ITEM_MAX_CHARS,
+            defaults["compaction_summary_item_max_chars"],
+        )
+
+    def test_tier1_soft_prune_reclaims_large_tool_outputs_without_losing_assistant_turns(self):
+        """Invariant: Tier 1 prunes stale reasoning and large old tool outputs into log-preserving tombstones while preserving assistant plans and recent turns."""
+        calls: list[list[Message]] = []
+
+        class SpyCompactor:
+            def compact(self, messages, *, modified_files=(), max_context_tokens=0):
+                calls.append(list(messages))
+                return Message(role="user", content=f"{COMPACTION_SUMMARY_HEADER}\nspy")
+
+        # max_context_tokens=1000 -> trigger=800 tokens (3200 chars), target=650 tokens (2600 chars)
+        mem = Memory(
+            system_prompt="SYS",
+            user_prompt="Fix multi-module bug",
+            max_context_tokens=1000,
+            trigger_ratio=0.80,
+            compaction_target_ratio=0.65,
+            keep_recent_turns=2,
+            compactor=SpyCompactor(),
+        )
+        # Old Turn 1: large tool output with raw_log_path + error line + stale reasoning
+        mem.add_assistant(
+            "<think>Old private thought</think>Hypothesis A: check auth middleware.",
+            [ToolCall(id="c1", name="bash", arguments={"command": "pytest tests/test_auth.py"})],
+            extra_fields={"reasoning_content": "stale chain", "custom_meta": "keep"},
+        )
+        mem.add_tool_result(
+            ToolResult(
+                call_id="c1",
+                output="Running suite\nAssertionError: token mismatch\n" + ("log line\n" * 240),
+                raw_log_path="/runs/logs/step_01_bash_c1.log",
+            )
+        )
+        # Old Turn 2: small tool output (< 800 chars) should NOT be tombstoned
+        mem.add_assistant(
+            "Hypothesis B: inspect config defaults.",
+            [ToolCall(id="c2", name="read_file", arguments={"path": "src/cfg.py"})],
+        )
+        mem.add_tool_result(ToolResult(call_id="c2", output="DEFAULT_TIMEOUT = 30\n"))
+        # Old Turn 3: large tool output without raw_log_path
+        mem.add_assistant(
+            "Hypothesis C: read verbose trace.",
+            [ToolCall(id="c3", name="read_file", arguments={"path": "trace.txt"})],
+        )
+        mem.add_tool_result(
+            ToolResult(
+                call_id="c3",
+                output="Header line\nTraceback: ValueError in parser\n" + ("detail\n" * 240),
+                raw_log_path=None,
+            )
+        )
+        # Recent working window (2 messages: assistant + tool) must remain untouched
+        mem.add_assistant(
+            "<think>Active thought</think>Applying final patch.",
+            [ToolCall(id="c4", name="read_file", arguments={"path": "src/auth.py"})],
+            extra_fields={"reasoning_content": "active chain"},
+        )
+        recent_big = "R" * 1200
+        mem.add_tool_result(ToolResult(call_id="c4", output=recent_big))
+
+        before_tokens = mem.estimated_tokens()
+        self.assertGreater(before_tokens, 800)
+
+        compacted = mem.compact_if_needed(force=False)
+        self.assertTrue(compacted)
+        # Tier 1 brought usage <= 650 tokens, so Tier 2 Compactor was NEVER invoked!
+        self.assertEqual(calls, [])
+        self.assertLessEqual(mem.estimated_tokens(), 650)
+
+        stats = mem.stats()
+        self.assertEqual(stats["last_compaction_tier"], 1)
+        self.assertEqual(stats["tier1_compactions"], 1)
+        self.assertEqual(stats["tier2_compactions"], 0)
+
+        msgs = mem.get_messages()
+        # All 10 messages remain (no middle collapse!); assistant plans stay intact.
+        self.assertEqual(len(msgs), 10)
+        self.assertEqual(msgs[0].content, "SYS")
+        self.assertEqual(msgs[1].content, "Fix multi-module bug")
+        self.assertEqual(msgs[2].content, "Hypothesis A: check auth middleware.")
+        self.assertEqual(msgs[2].extra_fields, {"custom_meta": "keep"})
+        self.assertTrue(msgs[3].content.startswith(TOOL_TOMBSTONE_PREFIX))
+        self.assertIn("/runs/logs/step_01_bash_c1.log", msgs[3].content)
+        self.assertIn("AssertionError: token mismatch", msgs[3].content)
+        self.assertEqual(msgs[3].raw_log_path, "/runs/logs/step_01_bash_c1.log")
+        # Small tool output kept verbatim
+        self.assertEqual(msgs[4].content, "Hypothesis B: inspect config defaults.")
+        self.assertEqual(msgs[5].content, "DEFAULT_TIMEOUT = 30\n")
+        # Large tool output without log path tombstoned with preview + error
+        self.assertEqual(msgs[6].content, "Hypothesis C: read verbose trace.")
+        self.assertTrue(msgs[7].content.startswith(TOOL_TOMBSTONE_PREFIX))
+        self.assertIn("Header line", msgs[7].content)
+        self.assertIn("Traceback: ValueError in parser", msgs[7].content)
+        # Recent working window + active assistant reasoning completely untouched
+        self.assertEqual(msgs[8].content, "<think>Active thought</think>Applying final patch.")
+        self.assertEqual(msgs[8].extra_fields, {"reasoning_content": "active chain"})
+        self.assertEqual(msgs[9].content, recent_big)
+
+        # Idempotency: calling compact_if_needed again under budget is a no-op
+        snapshot_after_t1 = [m.content for m in mem.get_messages()]
+        self.assertFalse(mem.compact_if_needed(force=False))
+        self.assertEqual([m.content for m in mem.get_messages()], snapshot_after_t1)
+
+    def test_tier2_fallback_receives_original_tool_outputs_when_tier1_insufficient(self):
+        """Invariant: when Tier 1 does not reach target ratio, Memory escalates to Tier 2 and passes un-tombstoned middle outputs to the Compactor."""
+        seen_middle_contents: list[object] = []
+
+        class InspectingCompactor:
+            def compact(self, messages, *, modified_files=(), max_context_tokens=0):
+                for m in messages:
+                    if m.role == "tool":
+                        seen_middle_contents.append(m.content)
+                return Message(
+                    role="user",
+                    content=f"{COMPACTION_SUMMARY_HEADER}\nCollapsed {len(messages)} messages.",
+                )
+
+        # max_context_tokens=600 -> trigger=480 tokens (1920 chars), target=390 tokens (1560 chars)
+        mem = Memory(
+            system_prompt="SYS",
+            user_prompt="TASK",
+            max_context_tokens=600,
+            trigger_ratio=0.80,
+            compaction_target_ratio=0.65,
+            keep_recent_turns=2,
+            compactor=InspectingCompactor(),
+        )
+        # Middle has large assistant prose + large tool output; pruning tool output alone won't get below 1560 chars.
+        raw_tool_payload = "RAW_TOOL_SENTINEL_" + ("Z" * 1200)
+        mem.add_assistant(
+            "Detailed architecture analysis: " + ("A" * 1000),
+            [ToolCall(id="c1", name="bash", arguments={"command": "pytest"})],
+        )
+        mem.add_tool_result(
+            ToolResult(call_id="c1", output=raw_tool_payload, raw_log_path="/logs/t1.log")
+        )
+        mem.add_assistant("Second long analysis: " + ("B" * 900))
+        mem.add_assistant("Recent turn")
+        mem.add_tool_result(ToolResult(call_id="c2", output="Recent ok"))
+
+        self.assertTrue(mem.compact_if_needed(force=False))
+        # Tier 2 ran and received the FULL un-tombstoned tool payload!
+        self.assertEqual(seen_middle_contents, [raw_tool_payload])
+        self.assertEqual(mem.stats()["last_compaction_tier"], 2)
+        self.assertEqual(mem.stats()["tier1_compactions"], 0)
+        self.assertEqual(mem.stats()["tier2_compactions"], 1)
+        self._assert_no_adjacent_user_or_assistant(mem.get_messages())
+
+    def test_progressive_tier1_then_tier2_escalation_across_session(self):
+        """Invariant: a growing session first soft-prunes at Tier 1, then escalates to Tier 2 once Tier 1 can no longer hit target ratio."""
+        # max_context_tokens=700 -> trigger=560 tokens (2240 chars), target=455 tokens (1820 chars)
+        mem = Memory(
+            system_prompt="SYS",
+            user_prompt="TASK",
+            max_context_tokens=700,
+            trigger_ratio=0.80,
+            compaction_target_ratio=0.65,
+            keep_recent_turns=2,
+        )
+        # Phase 1: large tool output triggers Tier 1 and easily drops below 455 tokens
+        mem.add_assistant(
+            "Step 1 plan",
+            [ToolCall(id="c1", name="read_file", arguments={"path": "big.log"})],
+        )
+        mem.add_tool_result(
+            ToolResult(call_id="c1", output="L" * 2400, raw_log_path="/logs/big.log")
+        )
+        mem.add_assistant("Step 2 recent")
+        mem.add_tool_result(ToolResult(call_id="c2", output="ok"))
+
+        self.assertTrue(mem.compact_if_needed(force=False))
+        self.assertEqual(mem.stats()["last_compaction_tier"], 1)
+        self.assertEqual(mem.stats()["tier1_compactions"], 1)
+        self.assertEqual(mem.stats()["tier2_compactions"], 0)
+        self.assertIn("/logs/big.log", mem.messages[3].content)
+
+        # Phase 2: accumulate heavy assistant turns that Tier 1 cannot shrink below 455 tokens
+        for idx in range(3):
+            mem.add_assistant(f"Long assistant synthesis {idx}: " + ("S" * 700))
+        mem.add_assistant("Latest recent step")
+        mem.add_tool_result(ToolResult(call_id="c_last", output="ok_last"))
+
+        self.assertTrue(mem.compact_if_needed(force=False))
+        self.assertEqual(mem.stats()["last_compaction_tier"], 2)
+        self.assertEqual(mem.stats()["tier1_compactions"], 1)
+        self.assertEqual(mem.stats()["tier2_compactions"], 1)
+        msgs = mem.get_messages()
+        self.assertEqual(msgs[2].role, "assistant")
+        self.assertEqual(msgs[2].content, COMPACTION_BRIDGE_CONTENT)
+        self.assertEqual(msgs[3].role, "user")
+        self.assertTrue(msgs[3].content.startswith(COMPACTION_SUMMARY_HEADER))
+        self.assertIn("/logs/big.log", msgs[3].content)
+        self._assert_no_adjacent_user_or_assistant(msgs)
+
+    def test_custom_compactor_injection_and_harness_passthrough(self):
+        """Invariant: custom Compactor receives filtered middle messages, sorted modified_files, and works through Harness."""
+        recorded_calls: list[dict[str, object]] = []
+
+        class StructuredCustomCompactor:
+            def compact(self, messages, *, modified_files=(), max_context_tokens=0):
+                recorded_calls.append(
+                    {
+                        "roles": [m.role for m in messages],
+                        "contents": [m.content for m in messages],
+                        "modified_files": list(modified_files),
+                        "max_context_tokens": max_context_tokens,
+                    }
+                )
+                return Message(
+                    role="user",
+                    content=f"CUSTOM_DIGEST(files={','.join(modified_files)}, n={len(messages)})",
+                )
+
+        compactor = StructuredCustomCompactor()
+        mem = Memory(
+            system_prompt="SYS",
+            user_prompt="GOAL",
+            max_context_tokens=500,
+            keep_recent_turns=1,
+            compactor=compactor,
+        )
+        mem.record_modified_file("b.py")
+        mem.record_modified_file("a.py")
+        mem.add_assistant("Working on a.py")
+        mem.add_tool_result(ToolResult(call_id="c1", output="done"))
+        mem.add_assistant("Recent reply")
+
+        self.assertTrue(mem.compact_if_needed(force=True))
+        self.assertEqual(len(recorded_calls), 1)
+        self.assertEqual(recorded_calls[0]["modified_files"], ["a.py", "b.py"])
+        self.assertEqual(recorded_calls[0]["max_context_tokens"], 500)
+        self.assertEqual(recorded_calls[0]["roles"], ["assistant", "tool"])
+        self.assertEqual(mem.messages[3].content, "CUSTOM_DIGEST(files=a.py,b.py, n=2)")
+
+        # Repeat force=True with no new middle turns recognizes custom summary without COMPACTION_SUMMARY_HEADER
+        self.assertFalse(mem.compact_if_needed(force=True))
+        self.assertEqual(len(recorded_calls), 1)
+
+        # Adding a new turn compacts again and does NOT feed synthetic COMPACTION_BRIDGE_CONTENT to compactor
+        mem.add_assistant("Brand new reply")
+        self.assertTrue(mem.compact_if_needed(force=True))
+        self.assertEqual(len(recorded_calls), 2)
+        self.assertNotIn(COMPACTION_BRIDGE_CONTENT, recorded_calls[1]["contents"])
+        self.assertIn("CUSTOM_DIGEST(files=a.py,b.py, n=2)", recorded_calls[1]["contents"])
+
+        # Harness pass-through wires compactor into run Memory
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            harness = Harness(
+                model=MockModel([("Finished", [])]),
+                global_dir=Path(tmp_dir) / "global",
+                runs_dir=Path(tmp_dir) / "runs",
+                sandbox=True,
+                verbose=False,
+                compactor=compactor,
+            )
+            harness.run(Task(id="compactor_wire", instruction="Do work"))
+            assert harness.active_loop is not None
+            self.assertIs(harness.active_loop.memory.compactor, compactor)
+
+    def test_role_hygiene_across_all_compaction_boundary_shapes(self):
+        """Invariant: compacted histories never contain consecutive user or consecutive assistant roles while keeping prefix immutable."""
+        # Case 1: [system, initial_user] + summary + [user(followup), assistant] -> summary emitted as assistant
+        mem_sandwiched = Memory(
+            system_prompt="SYS",
+            user_prompt="INIT",
+            max_context_tokens=500,
+            keep_recent_turns=2,
+        )
+        mem_sandwiched.add_assistant("Step 1")
+        mem_sandwiched.add_tool_result(ToolResult(call_id="c1", output="obs1"))
+        mem_sandwiched.add_user("Follow-up question")
+        mem_sandwiched.add_assistant("Recent answer")
+
+        self.assertTrue(mem_sandwiched.compact_if_needed(force=True))
+        msgs = mem_sandwiched.get_messages()
+        self.assertEqual(
+            [m.role for m in msgs],
+            ["system", "user", "assistant", "user", "assistant"],
+        )
+        self.assertEqual(msgs[0].content, "SYS")
+        self.assertEqual(msgs[1].content, "INIT")
+        self.assertTrue(msgs[2].content.startswith(COMPACTION_SUMMARY_HEADER))
+        self.assertEqual(msgs[3].content, "Follow-up question")
+        self.assertEqual(msgs[4].content, "Recent answer")
+        self._assert_no_adjacent_user_or_assistant(msgs)
+
+        # Case 2: [system, initial_user] + summary + [] (keep_recent_turns=0) -> bridge + user summary
+        mem_empty_recent = Memory(
+            system_prompt="SYS",
+            user_prompt="INIT",
+            max_context_tokens=500,
+            keep_recent_turns=0,
+        )
+        mem_empty_recent.add_assistant("Step 1")
+        self.assertTrue(mem_empty_recent.compact_if_needed(force=True))
+        msgs2 = mem_empty_recent.get_messages()
+        self.assertEqual([m.role for m in msgs2], ["system", "user", "assistant", "user"])
+        self.assertEqual(msgs2[2].content, COMPACTION_BRIDGE_CONTENT)
+        self.assertTrue(msgs2[3].content.startswith(COMPACTION_SUMMARY_HEADER))
+        self._assert_no_adjacent_user_or_assistant(msgs2)
+
+        # Case 3: [system] (no initial user) + summary + [user(followup)] -> user summary + assistant bridge
+        mem_no_init_user = Memory(
+            system_prompt="SYS",
+            user_prompt="",
+            max_context_tokens=500,
+            keep_recent_turns=1,
+        )
+        mem_no_init_user.add_assistant("Early note")
+        mem_no_init_user.add_user("Latest user message")
+        self.assertTrue(mem_no_init_user.compact_if_needed(force=True))
+        msgs3 = mem_no_init_user.get_messages()
+        self.assertEqual([m.role for m in msgs3], ["system", "user", "assistant", "user"])
+        self.assertTrue(msgs3[1].content.startswith(COMPACTION_SUMMARY_HEADER))
+        self.assertEqual(msgs3[2].content, COMPACTION_BRIDGE_CONTENT)
+        self.assertEqual(msgs3[3].content, "Latest user message")
+        self._assert_no_adjacent_user_or_assistant(msgs3)
+
+        # Case 4: Custom compactor returning role="assistant" before recent assistant -> inserts user continue bridge
+        class AssistantRoleCompactor:
+            def compact(self, messages, *, modified_files=(), max_context_tokens=0):
+                return Message(role="assistant", content=f"{COMPACTION_SUMMARY_HEADER}\nasst-mode")
+
+        mem_asst_summary = Memory(
+            system_prompt="SYS",
+            user_prompt="INIT",
+            max_context_tokens=500,
+            keep_recent_turns=1,
+            compactor=AssistantRoleCompactor(),
+        )
+        mem_asst_summary.add_assistant("Middle work")
+        mem_asst_summary.add_assistant("Recent work")
+        self.assertTrue(mem_asst_summary.compact_if_needed(force=True))
+        msgs4 = mem_asst_summary.get_messages()
+        self.assertEqual(
+            [m.role for m in msgs4],
+            ["system", "user", "assistant", "user", "assistant"],
+        )
+        self.assertEqual(msgs4[2].content, f"{COMPACTION_SUMMARY_HEADER}\nasst-mode")
+        self.assertEqual(msgs4[3].content, COMPACTION_CONTINUE_CONTENT)
+        self.assertEqual(msgs4[4].content, "Recent work")
+        self._assert_no_adjacent_user_or_assistant(msgs4)
+
+    def test_memory_and_compactor_negative_validation_cases(self):
+        """Invariant: invalid compaction parameters and misbehaving compactors fail loudly with clear errors."""
+        # Non-Compactor rejected by Memory and Harness
+        with self.assertRaises(TypeError):
+            Memory(system_prompt="SYS", user_prompt="TASK", compactor=object())  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            Harness(model=MockModel([("ok", [])]), compactor=object())  # type: ignore[arg-type]
+
+        # Invalid compaction_target_ratio
+        for bad_ratio in (0.0, -0.2, 1.1, float("nan"), float("inf"), True, "0.65"):
+            with self.assertRaises(ValueError):
+                Memory(
+                    system_prompt="SYS",
+                    user_prompt="TASK",
+                    compaction_target_ratio=bad_ratio,  # type: ignore[arg-type]
+                )
+
+        # Invalid soft_prune_min_chars
+        for bad_chars in (-1, True, 12.5, "800"):
+            with self.assertRaises(ValueError):
+                Memory(
+                    system_prompt="SYS",
+                    user_prompt="TASK",
+                    soft_prune_min_chars=bad_chars,  # type: ignore[arg-type]
+                )
+
+        # Compactor returning non-Message raises TypeError
+        class BadReturnCompactor:
+            def compact(self, messages, *, modified_files=(), max_context_tokens=0):
+                return "not a Message"  # type: ignore[return-value]
+
+        mem_bad_ret = Memory(
+            system_prompt="SYS",
+            user_prompt="TASK",
+            keep_recent_turns=1,
+            compactor=BadReturnCompactor(),
+        )
+        mem_bad_ret.add_assistant("Step 1")
+        mem_bad_ret.add_assistant("Recent")
+        with self.assertRaises(TypeError):
+            mem_bad_ret.compact_if_needed(force=True)
+
+        # Compactor returning unsupported role ("tool" / "system") raises ValueError
+        for bad_role in ("tool", "system"):
+
+            class BadRoleCompactor:
+                def __init__(self, role: str):
+                    self._role = role
+
+                def compact(self, messages, *, modified_files=(), max_context_tokens=0):
+                    return Message(role=self._role, content="bad")
+
+            mem_bad_role = Memory(
+                system_prompt="SYS",
+                user_prompt="TASK",
+                keep_recent_turns=1,
+                compactor=BadRoleCompactor(bad_role),
+            )
+            mem_bad_role.add_assistant("Step 1")
+            mem_bad_role.add_assistant("Recent")
+            with self.assertRaises(ValueError):
+                mem_bad_role.compact_if_needed(force=True)
+
+        # Low trigger_ratio (< compaction_target_ratio) caps effective target at trigger_threshold_tokens
+        mem_low_trigger = Memory(
+            system_prompt="SYS",
+            user_prompt="TASK",
+            max_context_tokens=1000,
+            trigger_ratio=0.50,
+            compaction_target_ratio=0.65,
+        )
+        self.assertEqual(mem_low_trigger.stats()["trigger_threshold_tokens"], 500)
+        self.assertEqual(mem_low_trigger.stats()["compaction_target_tokens"], 500)
+        self.assertIsInstance(mem_low_trigger.compactor, HeuristicCompactor)
+
+    def test_tier1_soft_prune_with_calibrated_prompt_tokens(self):
+        """Invariant: Tier 1 scales provider-calibrated estimates proportionally and avoids Tier 2 when target is met."""
+        mem = Memory(
+            system_prompt="SYS",
+            user_prompt="TASK",
+            max_context_tokens=1000,
+            trigger_ratio=0.80,
+            compaction_target_ratio=0.65,
+            keep_recent_turns=2,
+        )
+        mem.add_assistant(
+            "Step 1", [ToolCall(id="c1", name="read_file", arguments={"path": "a.py"})]
+        )
+        mem.add_tool_result(ToolResult(call_id="c1", output="X" * 2000, raw_log_path="/logs/a.log"))
+        mem.add_assistant("Recent")
+        mem.add_tool_result(ToolResult(call_id="c2", output="ok"))
+        # Simulate provider reporting higher actual tokens (900 > 800 trigger)
+        mem.calibrate_tokens(900)
+        self.assertEqual(mem.estimated_tokens(), 900)
+
+        self.assertTrue(mem.compact_if_needed(force=False))
+        self.assertEqual(mem.stats()["last_compaction_tier"], 1)
+        self.assertLessEqual(mem.estimated_tokens(), 650)
+        self.assertEqual(len(mem.get_messages()), 6)
+        self.assertIn("/logs/a.log", mem.messages[3].content)
 
 
 class TestFormatCompactNum(unittest.TestCase):

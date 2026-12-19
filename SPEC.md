@@ -251,16 +251,19 @@ When a command outputs excessive text (e.g. `> 2,000` chars):
 
 ---
 
-### 3.4 Context & Memory Management (`core/memory.py`)
-Maintains message history across multi-turn sessions with proactive and on-demand compaction:
+### 3.4 Context & Memory Management (`core/memory.py`, `core/protocols.py`)
+Maintains message history across multi-turn sessions with KV-cache-friendly two-tier progressive compaction and a pluggable `Compactor` protocol:
 * **Proactive 80% High-Water Mark (`trigger_ratio = 0.80`)**: Compaction triggers when cumulative tokens exceed 80% of `max_context_tokens`. This strictly preserves 20% of the window as output headroom for the model's thoughts, reasoning, and JSON tool calls, preventing mid-generation cutoffs (`finish_reason: "length"`) and provider HTTP 400 errors.
 * **Immutability of Core Prompts**: System instructions and the original task instruction are **never** pruned or modified.
-* **Recency Protection**: The last $K$ turns (`keep_recent_turns`, default: 4) are kept completely intact.
-* **Historical Reasoning Pruning**: Older assistant turns have transient `<think>...</think>` and `<thinking>...</thinking>` reasoning streams stripped out, collapsing pure-reasoning turns to lightweight placeholders while keeping final answers and tool calls fully intact.
-* **Enriched Tool Tombstones with Log Pointers**: Older tool outputs in the middle are replaced with enriched tombstone markers embedding the spilled log path (`[Tool output collapsed (N chars). Full log: <path>. Use read_file to inspect if needed.]`), allowing the model to recover full outputs if needed.
-* **Session "Files Touched" Ledger**: Tracks all files successfully modified via `write_file` or `edit_file` during the session and injects/updates an active system ledger (`[Session Files Modified: ...]`) at the safe prefix upon compaction.
-* **Manual Compaction**: Supports `/compact` (forced compaction) regardless of total character count.
-* **Context Diagnostics**: `stats()` provides real-time estimated tokens, maximum allowance, trigger threshold (`trigger_threshold_tokens`), usage percentage, and role breakdown.
+* **Recency Protection**: The last $K$ messages (`keep_recent_turns`, default: 4) are kept completely intact without splitting tool-call pairs.
+* **Two-Tier Progressive Compaction**:
+  * **Tier 1 (Soft Prune)**: First strips stale `<think>...</think>` / `<thinking>...</thinking>` blocks and reasoning `extra_fields` from older assistant turns, and replaces large older tool outputs (`>= compaction_soft_prune_min_chars`, default `800`) outside the recent working window with compact tombstones preserving `raw_log_path` pointers and prominent error lines (`[Tool output pruned (N chars). Full log: <path>. Use read_file to inspect if needed.]`). Assistant plans, conclusions, and tool-call structure remain completely intact. If token usage drops to or below `compaction_target_ratio` (default `0.65`, capped at `trigger_ratio`), compaction finishes at Tier 1.
+  * **Tier 2 (Middle Collapse)**: Only when Tier 1 does not reach `compaction_target_ratio` (or on explicit `force=True` compaction with middle turns), collapses middle turns (passing un-tombstoned observations from the current pass) through the configured `Compactor`.
+* **Pluggable `Compactor` Protocol**: `core/protocols.py` defines `@runtime_checkable class Compactor(Protocol)` (`compact(messages, *, modified_files=(), max_context_tokens=0) -> Message`). `Memory` (and `Harness(..., compactor=...)`) defaults to `HeuristicCompactor` (deterministic, zero-dependency, configured via `core/defaults.json`) while allowing callers to inject custom or LLM-assisted structured compactors without editing `core/`.
+* **Role-Boundary Hygiene**: When inserting a Tier 2 compaction summary between the immutable `[system?, initial_user?]` prefix and recent turns, `Memory` ensures no consecutive `user` or consecutive `assistant` messages are introduced (inserting a lightweight assistant bridge when followed by assistant/empty turns, or emitting the summary with `role="assistant"` when sandwiched between `user` turns) without mutating the initial prompt prefix or breaking post-compaction cache stability.
+* **Session "Files Touched" Ledger**: Tracks all files successfully modified via `write_file` or `edit_file` during the session and passes them into `Compactor.compact(...)` upon compaction.
+* **Manual Compaction**: Supports `/compact` (forced compaction) regardless of total token count.
+* **Context Diagnostics**: `stats()` provides real-time estimated tokens, maximum allowance, trigger threshold (`trigger_threshold_tokens`), target threshold (`compaction_target_tokens`), Tier 1 / Tier 2 compaction counters (`tier1_compactions`, `tier2_compactions`, `last_compaction_tier`), usage percentage, and role breakdown.
 * **Reset**: `/new` clears message history while preserving system prompt and workspace files.
 
 ---

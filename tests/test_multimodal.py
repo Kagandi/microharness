@@ -14,7 +14,7 @@ from core.discovery import discover_workspace_files, extract_inline_image_paths
 from core.harness import Harness
 from core.interactive import SKIP, TURN, CommandContext, CommandRouter, NullUI
 from core.loop import AgentLoop
-from core.memory import COMPACTION_SUMMARY_HEADER, Memory
+from core.memory import COMPACTION_BRIDGE_CONTENT, COMPACTION_SUMMARY_HEADER, Memory
 from core.model import HttpChatModel, MockModel
 from core.providers import (
     build_model_from_spec,
@@ -311,7 +311,10 @@ class TestMultimodalMemory(unittest.TestCase):
         self.assertEqual(
             mem.messages[1].content, build_multimodal_content("Initial task", [img_part])
         )
-        summary = mem.messages[2].content
+        self.assertEqual(mem.messages[2].role, "assistant")
+        self.assertEqual(mem.messages[2].content, COMPACTION_BRIDGE_CONTENT)
+        self.assertEqual(mem.messages[3].role, "user")
+        summary = mem.messages[3].content
         self.assertIsInstance(summary, str)
         assert isinstance(summary, str)
         self.assertTrue(summary.startswith(COMPACTION_SUMMARY_HEADER))

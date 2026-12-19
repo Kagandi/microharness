@@ -147,6 +147,38 @@ Implement `Evaluator.evaluate(self, env, steps) -> EvalResult` or use the built-
 
 ---
 
+## Compactor Protocol (`core/protocols.py`, `core/memory.py`)
+
+`Memory` runs two-tier progressive compaction: Tier 1 soft-prunes stale reasoning and large older tool outputs into tombstones preserving `raw_log_path` pointers; only when Tier 1 cannot bring token usage below `compaction_target_ratio` (or on forced `/compact`) does Tier 2 invoke the configured `Compactor`:
+
+```python
+from collections.abc import Sequence
+from core.memory import COMPACTION_SUMMARY_HEADER
+from core.types import Message
+
+
+class StructuredCompactor:
+    def compact(
+        self,
+        messages: Sequence[Message],
+        *,
+        modified_files: Sequence[str] = (),
+        max_context_tokens: int = 0,
+    ) -> Message:
+        # Summarize older turns (e.g. via a secondary model or custom digest)
+        return Message(
+            role="user",
+            content=f"{COMPACTION_SUMMARY_HEADER}\nModified: {', '.join(modified_files)}",
+        )
+
+
+harness = Harness(model=my_model, compactor=StructuredCompactor())
+```
+
+When omitted, `Memory` defaults to `HeuristicCompactor` (deterministic, zero-dependency, backed by `core/defaults.json`). `Memory` automatically enforces adjacent-role hygiene around the returned summary so strict OpenAI-compatible, Mistral, and Anthropic endpoints never receive consecutive `user` or `assistant` messages.
+
+---
+
 ## Custom Lifecycle Hooks (`core/hooks.py`)
 
 Pass `hooks=[...]` or a config dict to `Harness(...)`:
