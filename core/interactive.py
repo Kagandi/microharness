@@ -1094,8 +1094,17 @@ class CommandRouter:
     def _cmd_new(self, _arg: str) -> str:
         self.ctx.memory.reset()
         self.ctx.pending_images.clear()
-        if self.ctx.tracer is not None and hasattr(self.ctx.tracer, "update_meta"):
-            self.ctx.tracer.update_meta(title=None)
+        self.ctx.turns.step_index = 1
+        tracer = self.ctx.tracer
+        if tracer is not None:
+            if hasattr(tracer, "reset_session"):
+                active_model = self.ctx.harness.active_model_name()
+                tracer.reset_session(
+                    title=None,
+                    model=active_model if isinstance(active_model, str) else None,
+                )
+            elif hasattr(tracer, "update_meta"):
+                tracer.update_meta(title=None, step_count_offset=0)
         self.ctx.ui.info("✨ Started a fresh conversation context (workspace files preserved).")
         self.ctx.ui.refresh()
         return SKIP
@@ -1275,15 +1284,26 @@ class CommandRouter:
         memory = self.ctx.memory
         memory.restore_messages(messages, refresh_system_prompt=memory.system_prompt)
         resumed_steps = int(meta.get("total_steps") or 0)
-        if self.ctx.tracer is not None:
-            self.ctx.tracer.steps.clear()
-            if hasattr(self.ctx.tracer, "update_meta"):
-                active_model = self.ctx.harness.active_model_name()
-                self.ctx.tracer.update_meta(
-                    title=extract_session_title(messages, meta),
+        tracer = self.ctx.tracer
+        if tracer is not None:
+            active_model = self.ctx.harness.active_model_name()
+            model_name = active_model if isinstance(active_model, str) else None
+            title = extract_session_title(messages, meta)
+            if hasattr(tracer, "reset_for_resumed_session"):
+                tracer.reset_for_resumed_session(
+                    messages,
+                    title=title,
                     step_count_offset=resumed_steps,
-                    model=active_model if isinstance(active_model, str) else None,
+                    model=model_name,
                 )
+            else:
+                tracer.steps.clear()
+                if hasattr(tracer, "update_meta"):
+                    tracer.update_meta(
+                        title=title,
+                        step_count_offset=resumed_steps,
+                        model=model_name,
+                    )
         self.ctx.turns.step_index = resumed_steps + 1
         self.ctx.ui.success(
             f"🔄 Resumed session '{meta.get('run_id')}' ({len(messages)} messages loaded)."
@@ -1383,6 +1403,12 @@ class CommandRouter:
         if hits := render_cache_hits(stats):
             self.ctx.ui.status(hits)
         self.ctx.ui.status(CACHE_USAGE)
+
+    def _sync_runner_model(self) -> None:
+        """Keeps an attached ``TuiTurnRunner.model`` pointing at ``harness.model`` after rebuilds."""
+        runner = getattr(self.ctx, "runner", None)
+        if runner is not None:
+            runner.model = self.ctx.harness.model
 
     def _refresh_tui_providers(self) -> None:
         state = getattr(self.ctx.ui, "state", None)
@@ -1493,6 +1519,7 @@ class CommandRouter:
             )
             if saved:
                 self.ctx.ui.success(message)
+                self._sync_runner_model()
                 self._refresh_tui_providers()
             else:
                 self.ctx.ui.error(message)
@@ -1520,6 +1547,7 @@ class CommandRouter:
         saved, message = harness.login_provider(canonical, api_key)
         if saved:
             self.ctx.ui.success(message)
+            self._sync_runner_model()
             self._refresh_tui_providers()
         else:
             self.ctx.ui.error(message)
@@ -1546,6 +1574,7 @@ class CommandRouter:
         ok, message = harness.logout_provider(arg)
         if ok:
             self.ctx.ui.success(message)
+            self._sync_runner_model()
             self._refresh_tui_providers()
         else:
             self.ctx.ui.error(message)

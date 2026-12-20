@@ -391,6 +391,10 @@ class ModelSessionManager:
                     global_dir=h.global_dir,
                     model_providers=h.model_providers,
                 )
+                if h.max_completion_tokens is not None:
+                    set_limit = getattr(rebuilt, "set_max_completion_tokens", None)
+                    if callable(set_limit):
+                        set_limit(h.max_completion_tokens)
                 h.model = rebuilt
                 if h.active_loop is not None:
                     h.active_loop.model = rebuilt

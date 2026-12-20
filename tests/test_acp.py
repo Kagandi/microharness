@@ -4913,6 +4913,7 @@ class TestAcpSessionFixes(TestAcpServerIntegration):
             meta_reset = read_session_meta(run_dir / SESSION_META_FILENAME)
             assert meta_reset is not None
             self.assertIsNone(meta_reset["title"])
+            self.assertEqual(meta_reset["step_count"], 0)
 
             client.send(
                 {
@@ -4929,7 +4930,7 @@ class TestAcpSessionFixes(TestAcpServerIntegration):
             meta_turn2 = read_session_meta(run_dir / SESSION_META_FILENAME)
             assert meta_turn2 is not None
             self.assertEqual(meta_turn2["title"], "Fresh title after reset")
-            self.assertEqual(meta_turn2["step_count"], 2)
+            self.assertEqual(meta_turn2["step_count"], 1)
 
             # 5. session/fork (active) writes meta.json with forked title, inherited model, and carried step_count
             client.send(
@@ -4947,9 +4948,9 @@ class TestAcpSessionFixes(TestAcpServerIntegration):
             assert meta_fork is not None
             self.assertEqual(meta_fork["title"], "Fresh title after reset (fork)")
             self.assertEqual(meta_fork["model"], "mock-b")
-            self.assertEqual(meta_fork["step_count"], 2)
+            self.assertEqual(meta_fork["step_count"], 1)
 
-            # Prompt on forked session increments cumulative step_count to 3
+            # Prompt on forked session increments cumulative step_count to 2
             client.send(
                 {
                     "jsonrpc": "2.0",
@@ -4964,7 +4965,7 @@ class TestAcpSessionFixes(TestAcpServerIntegration):
             client.recv_until_id(8)
             meta_fork_after = read_session_meta(fork_dir / SESSION_META_FILENAME)
             assert meta_fork_after is not None
-            self.assertEqual(meta_fork_after["step_count"], 3)
+            self.assertEqual(meta_fork_after["step_count"], 2)
 
             # Close both sessions -> finish_reason="session_ended" in meta.json
             for close_id, close_sid in ((9, sid), (10, fork_sid)):
@@ -4981,7 +4982,7 @@ class TestAcpSessionFixes(TestAcpServerIntegration):
             meta_fork_closed = read_session_meta(fork_dir / SESSION_META_FILENAME)
             assert meta_fork_closed is not None
             self.assertEqual(meta_fork_closed["finish_reason"], "session_ended")
-            self.assertEqual(meta_fork_closed["step_count"], 3)
+            self.assertEqual(meta_fork_closed["step_count"], 2)
 
             # 6. session/list discovers persisted sessions via meta.json without opening trace.json or trajectory.jsonl
             real_open = Path.open
@@ -5031,9 +5032,9 @@ class TestAcpSessionFixes(TestAcpServerIntegration):
             meta_loaded = read_session_meta(loaded_dir / SESSION_META_FILENAME)
             assert meta_loaded is not None
             self.assertEqual(meta_loaded["title"], "Fresh title after reset (fork)")
-            self.assertEqual(meta_loaded["step_count"], 3)
+            self.assertEqual(meta_loaded["step_count"], 2)
 
-            # Follow-up prompt on loaded session increments cumulative step_count to 4
+            # Follow-up prompt on loaded session increments cumulative step_count to 3
             client.send(
                 {
                     "jsonrpc": "2.0",
@@ -5048,7 +5049,7 @@ class TestAcpSessionFixes(TestAcpServerIntegration):
             client.recv_until_id(13)
             meta_loaded_after = read_session_meta(loaded_dir / SESSION_META_FILENAME)
             assert meta_loaded_after is not None
-            self.assertEqual(meta_loaded_after["step_count"], 4)
+            self.assertEqual(meta_loaded_after["step_count"], 3)
             self.assertEqual(meta_loaded_after["title"], "Fresh title after reset (fork)")
 
             # 8. session/fork of a persisted (closed) session syncs meta.json with forked title and carried step_count
@@ -5066,7 +5067,125 @@ class TestAcpSessionFixes(TestAcpServerIntegration):
             meta_pfork = read_session_meta(pfork_dir / SESSION_META_FILENAME)
             assert meta_pfork is not None
             self.assertEqual(meta_pfork["title"], "Fresh title after reset (fork)")
-            self.assertEqual(meta_pfork["step_count"], 2)
+            self.assertEqual(meta_pfork["step_count"], 1)
+        finally:
+            client.close()
+
+    def test_zero_step_load_and_fork_remain_reloadable_and_new_resets_step_count(self):
+        """Invariant: closing a 0-step ACP session/load or session/fork keeps messages in trace.json for reload, and /new resets step_index and meta step_count."""
+        from core.session import SESSION_META_FILENAME, load_session_messages, read_session_meta
+
+        def _make_model() -> MockModel:
+            return MockModel(script=[("Initial reply", []), ("After new reply", [])])
+
+        client = _BidirectionalStdioHarness.start(
+            harness_factory=self._make_factory(_make_model),
+            default_cwd=self.ws,
+            runs_dir=self.runs_dir,
+        )
+        try:
+            # 1. Create and run one turn so a persisted session exists
+            client.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            client.recv_until_id(1)
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(self.ws), "mcpServers": []},
+                }
+            )
+            new_resp, _ = client.recv_until_id(2)
+            sid = new_resp["result"]["sessionId"]
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{"type": "text", "text": "Hello ACP"}],
+                    },
+                }
+            )
+            client.recv_until_id(3)
+
+            # 2. Fork active session and close with 0 new steps -> trace.json retains messages
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/fork",
+                    "params": {"sessionId": sid, "cwd": str(self.ws)},
+                }
+            )
+            fork_resp, _ = client.recv_until_id(4)
+            fork_sid = fork_resp["result"]["sessionId"]
+            fork_session = client.server._sessions[fork_sid]
+            fork_dir = fork_session.run_dir
+            fork_session.close()
+            fork_msgs, fork_meta = load_session_messages(fork_dir)
+            self.assertEqual(fork_meta["total_steps"], 1)
+            self.assertTrue(
+                any(m.get("content") == "Hello ACP" for m in fork_msgs),
+                f"Expected original prompt in forked 0-step trace.json, got {fork_msgs}",
+            )
+
+            # 3. Load session and close with 0 new steps -> reload still succeeds with full messages
+            orig_dir = client.server._sessions[sid].run_dir
+            client.server._sessions[sid].close()
+            client.server._sessions.pop(sid, None)
+            client.server._sessions.pop(fork_sid, None)
+
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "session/load",
+                    "params": {"sessionId": orig_dir.name, "cwd": str(self.ws), "mcpServers": []},
+                }
+            )
+            client.recv_until_id(5)
+            loaded_session = client.server._sessions[orig_dir.name]
+            loaded_dir = loaded_session.run_dir
+            loaded_session.close()
+            loaded_msgs, loaded_meta = load_session_messages(loaded_dir)
+            self.assertEqual(loaded_meta["total_steps"], 1)
+            self.assertTrue(
+                any(m.get("content") == "Initial reply" for m in loaded_msgs),
+                f"Expected assistant reply in loaded 0-step trace.json, got {loaded_msgs}",
+            )
+
+            # 4. /new resets step_index to 1 and meta.json step_count to 0, title to None
+            client.server._sessions.pop(orig_dir.name, None)
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "session/load",
+                    "params": {"sessionId": orig_dir.name, "cwd": str(self.ws), "mcpServers": []},
+                }
+            )
+            client.recv_until_id(6)
+            reloaded = client.server._sessions[orig_dir.name]
+            self.assertEqual(reloaded.step_index, 2)
+            client.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": orig_dir.name,
+                        "prompt": [{"type": "text", "text": "/new"}],
+                    },
+                }
+            )
+            client.recv_until_id(7)
+            self.assertEqual(reloaded.step_index, 1)
+            reset_meta = read_session_meta(reloaded.run_dir / SESSION_META_FILENAME)
+            assert reset_meta is not None
+            self.assertIsNone(reset_meta["title"])
+            self.assertEqual(reset_meta["step_count"], 0)
         finally:
             client.close()
 

@@ -623,20 +623,25 @@ class ToolBootstrapper:
         for source, scope in layer_sources:
             if not isinstance(source, Mapping):
                 continue
-            for cfg_key in ("mcpServers", "mcp_servers"):
-                raw_cfg_servers = source.get(cfg_key)
-                if not isinstance(raw_cfg_servers, Mapping):
-                    continue
-                for name, spec in raw_cfg_servers.items():
-                    if not isinstance(spec, Mapping):
+            candidates: list[Mapping[str, Any]] = [source]
+            plugins_sub = source.get("plugins")
+            if isinstance(plugins_sub, Mapping) and isinstance(plugins_sub.get("mcp"), Mapping):
+                candidates.append(plugins_sub["mcp"])
+            for candidate in candidates:
+                for cfg_key in ("mcpServers", "mcp_servers"):
+                    raw_cfg_servers = candidate.get(cfg_key)
+                    if not isinstance(raw_cfg_servers, Mapping):
                         continue
-                    key = str(name)
-                    merged_spec = (
-                        dict(configured_by_name[key][0]) if key in configured_by_name else {}
-                    )
-                    merged_spec.update(spec)
-                    entry_scope = str(spec.get("scope") or spec.get("_scope") or scope)
-                    configured_by_name[key] = (merged_spec, entry_scope)
+                    for name, spec in raw_cfg_servers.items():
+                        if not isinstance(spec, Mapping):
+                            continue
+                        key = str(name)
+                        merged_spec = (
+                            dict(configured_by_name[key][0]) if key in configured_by_name else {}
+                        )
+                        merged_spec.update(spec)
+                        entry_scope = str(spec.get("scope") or spec.get("_scope") or scope)
+                        configured_by_name[key] = (merged_spec, entry_scope)
 
         fallback_status = "disabled" if not mcp_enabled else "not started"
         fallback_detail = "MCP disabled (--no-mcp or enable_mcp=false)" if not mcp_enabled else ""
@@ -644,21 +649,30 @@ class ToolBootstrapper:
             if name in seen:
                 continue
             server_enabled = spec.get("enabled", True)
-            server_disabled = server_enabled is False or str(server_enabled).strip().lower() in (
+            server_disabled_flag = spec.get("disabled", False)
+            enabled_is_false = server_enabled is False or str(server_enabled).strip().lower() in (
                 "false",
                 "0",
                 "no",
                 "off",
             )
+            disabled_is_true = server_disabled_flag is True or (
+                isinstance(server_disabled_flag, str)
+                and server_disabled_flag.strip().lower() in ("true", "1", "yes", "on")
+            )
+            server_disabled = enabled_is_false or disabled_is_true
             transport = "http" if spec.get("url") else "stdio"
             raw_transport = spec.get("transport") or spec.get("type")
             if isinstance(raw_transport, str) and raw_transport.strip():
                 transport = raw_transport.strip().lower()
             configured_mode = str(spec.get("mode") or mcp_mode).strip().lower()
             entry_status = "disabled" if server_disabled else fallback_status
-            entry_detail = (
-                "Disabled by server config (enabled=false)" if server_disabled else fallback_detail
-            )
+            if disabled_is_true:
+                entry_detail = "Disabled by server config (disabled=true)"
+            elif enabled_is_false:
+                entry_detail = "Disabled by server config (enabled=false)"
+            else:
+                entry_detail = fallback_detail
             servers.append(
                 {
                     "name": name,

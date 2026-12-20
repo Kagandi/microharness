@@ -34,6 +34,7 @@ from core.tui.input import (
     _split_trailing_paste_prefix,
     _write_terminal_control,
     decode_terminal_sequence,
+    encode_osc52_sequence,
     write_osc52_clipboard,
 )
 from core.tui.markdown import (
@@ -202,21 +203,23 @@ class CursesTUI:
         self._mouse_enabled: bool = True
         self._curses_mouse_active: bool = False
         self._direct_sgr_mouse_active: bool = False
+        self._sel_lock = threading.Lock()
         self._sel_anchor: tuple[int, int] | None = None
         self._sel_end: tuple[int, int] | None = None
         self._sel_dragging: bool = False
+        self._sel_layout_version: int = 0
+        self._sel_width: int | None = None
+        self._ui_thread_id: int = threading.get_ident()
+        self._terminal_action_lock = threading.Lock()
+        self._pending_mouse_mode: bool | None = None
+        self._pending_osc52_writes: list[str] = []
 
-    @property
-    def mouse_enabled(self) -> bool:
-        """True when TUI mouse tracking (wheel scroll & drag-to-copy) is enabled."""
-        return self._mouse_enabled
+    def _should_marshal_terminal_action(self) -> bool:
+        """True when a live UI is running on a different thread than the caller."""
+        return self.stdscr is not None and threading.get_ident() != self._ui_thread_id
 
-    def set_mouse_enabled(self, enabled: bool) -> bool:
-        """Enables or disables TUI mouse tracking at runtime.
-
-        Disabling mouse capture lets the terminal's native click-and-drag text
-        selection work directly without holding Shift/Option.
-        """
+    def _apply_mouse_mode(self, enabled: bool) -> bool:
+        """Applies a mouse capture transition on the UI thread (or headlessly)."""
         target = bool(enabled)
         if not target:
             self._clear_selection()
@@ -243,6 +246,58 @@ class CursesTUI:
         self.request_redraw()
         return True
 
+    def _flush_pending_osc52_writes(self) -> None:
+        """Drains worker-queued OSC 52 writes under ``_draw_lock`` without touching mouse mode."""
+        with self._terminal_action_lock:
+            pending_osc = self._pending_osc52_writes
+            self._pending_osc52_writes = []
+        if not pending_osc:
+            return
+        with self._draw_lock:
+            for sequence in pending_osc:
+                _write_terminal_control(sequence)
+
+    def _flush_pending_terminal_actions(self) -> None:
+        """Drains worker-queued mouse transitions and OSC 52 writes under ``_draw_lock``."""
+        with self._terminal_action_lock:
+            pending_mouse = self._pending_mouse_mode
+            self._pending_mouse_mode = None
+            pending_osc = self._pending_osc52_writes
+            self._pending_osc52_writes = []
+        if pending_mouse is None and not pending_osc:
+            return
+        with self._draw_lock:
+            if pending_mouse is not None:
+                self._apply_mouse_mode(pending_mouse)
+            for sequence in pending_osc:
+                _write_terminal_control(sequence)
+
+    @property
+    def mouse_enabled(self) -> bool:
+        """True when TUI mouse tracking (wheel scroll & drag-to-copy) is enabled."""
+        return self._mouse_enabled
+
+    def set_mouse_enabled(self, enabled: bool) -> bool:
+        """Enables or disables TUI mouse tracking at runtime.
+
+        Disabling mouse capture lets the terminal's native click-and-drag text
+        selection work directly without holding Shift/Option. When called from a
+        background worker thread while curses is active, the terminal escape and
+        ncurses calls are marshalled onto the main UI thread.
+        """
+        target = bool(enabled)
+        if self._should_marshal_terminal_action():
+            if not target:
+                self._clear_selection()
+            with self._terminal_action_lock:
+                self._mouse_enabled = target
+                self._pending_mouse_mode = target
+            self.request_redraw()
+            return target
+        with self._terminal_action_lock:
+            self._pending_mouse_mode = None
+        return self._apply_mouse_mode(target)
+
     def toggle_mouse(self, enabled: bool | None = None) -> bool:
         """Gets or sets mouse capture state (convenience callback for ``/mouse``)."""
         if enabled is None:
@@ -257,39 +312,71 @@ class CursesTUI:
         osc_ok = False
         in_ssh = bool(os.environ.get("SSH_TTY") or os.environ.get("SSH_CONNECTION"))
         if not os_ok or in_ssh:
-            osc_ok = write_osc52_clipboard(text)
+            if self._should_marshal_terminal_action():
+                sequence = encode_osc52_sequence(text)
+                if sequence is not None:
+                    with self._terminal_action_lock:
+                        self._pending_osc52_writes.append(sequence)
+                    self.request_redraw()
+                    osc_ok = True
+            else:
+                osc_ok = write_osc52_clipboard(text)
         return os_ok or osc_ok
 
-    def _has_selection(self) -> bool:
-        """True when a non-empty transcript text selection is currently active."""
-        return (
+    def _selection_is_stale_locked(self, width: int | None = None) -> bool:
+        """True when layout version or width changed since selection started (caller holds ``_sel_lock``)."""
+        if self._sel_layout_version != self.state.layout_version:
+            return True
+        return width is not None and self._sel_width is not None and self._sel_width != width
+
+    def _clear_selection_locked(self) -> bool:
+        had_visible_selection = (
             self._sel_anchor is not None
             and self._sel_end is not None
             and self._sel_anchor != self._sel_end
         )
-
-    def _clear_selection(self) -> bool:
-        """Clears any active transcript selection; returns True if a visible selection was active."""
-        had_visible_selection = self._has_selection()
         self._sel_anchor = None
         self._sel_end = None
         self._sel_dragging = False
+        self._sel_width = None
         return had_visible_selection
 
-    def _selection_bounds(self) -> tuple[tuple[int, int], tuple[int, int]] | None:
-        """Returns ordered ``((start_row, start_col), (end_row, end_col))`` or ``None``."""
-        if not self._has_selection():
-            return None
-        assert self._sel_anchor is not None and self._sel_end is not None
-        return (
-            (self._sel_anchor, self._sel_end)
-            if self._sel_anchor <= self._sel_end
-            else (self._sel_end, self._sel_anchor)
-        )
+    def _has_selection(self) -> bool:
+        """True when a non-empty, non-stale transcript text selection is currently active."""
+        with self._sel_lock:
+            if self._selection_is_stale_locked():
+                self._clear_selection_locked()
+                return False
+            return (
+                self._sel_anchor is not None
+                and self._sel_end is not None
+                and self._sel_anchor != self._sel_end
+            )
 
-    def _row_selection_range(self, wrapped_idx: int, line_width: int) -> tuple[int, int] | None:
+    def _clear_selection(self) -> bool:
+        """Clears any active transcript selection; returns True if a visible selection was active."""
+        with self._sel_lock:
+            return self._clear_selection_locked()
+
+    def _selection_bounds(
+        self, width: int | None = None
+    ) -> tuple[tuple[int, int], tuple[int, int]] | None:
+        """Returns ordered ``((start_row, start_col), (end_row, end_col))`` or ``None``."""
+        with self._sel_lock:
+            if self._selection_is_stale_locked(width):
+                self._clear_selection_locked()
+                return None
+            anchor = self._sel_anchor
+            end = self._sel_end
+        if anchor is None or end is None or anchor == end:
+            return None
+        return (anchor, end) if anchor <= end else (end, anchor)
+
+    def _row_selection_range(
+        self, wrapped_idx: int, line_width: int, *, screen_width: int | None = None
+    ) -> tuple[int, int] | None:
         """Returns ``(start_col, end_col)`` display cells selected on ``wrapped_idx``."""
-        bounds = self._selection_bounds()
+        bounds = self._selection_bounds(width=screen_width)
         if bounds is None:
             return None
         (r0, c0), (r1, c1) = bounds
@@ -313,7 +400,7 @@ class CursesTUI:
 
     def _extract_selected_text(self, w: int) -> str:
         """Extracts clean text across the active transcript selection, joining soft wraps."""
-        bounds = self._selection_bounds()
+        bounds = self._selection_bounds(width=w)
         if bounds is None:
             return ""
         (r0, c0), (r1, c1) = bounds
@@ -444,6 +531,8 @@ class CursesTUI:
         with self._draw_lock:
             stdscr.erase()
             h, w = stdscr.getmaxyx()
+            if self._last_screen_size is not None and self._last_screen_size[1] != w:
+                self._clear_selection()
             self._last_screen_size = (h, w)
             if h < 8 or w < 20:
                 stdscr.addstr(0, 0, "Terminal window too small! Please resize.")
@@ -523,7 +612,9 @@ class CursesTUI:
                 _safe(stdscr.addstr, row, 0, glyph, g_attr)
 
             rendered_plain = self._rendered_line_text(text, tag, max_text_cols)
-            sel_range = self._row_selection_range(wrapped_idx, _dwidth(rendered_plain))
+            sel_range = self._row_selection_range(
+                wrapped_idx, _dwidth(rendered_plain), screen_width=w
+            )
             if sel_range is not None:
                 before, selected, after = split_display_selection(
                     rendered_plain, sel_range[0], sel_range[1]
@@ -1215,34 +1306,53 @@ class CursesTUI:
             return True
 
         if start_drag:
+            layout_version = self.state.layout_version
             pos = self._screen_to_transcript_pos(x, y)
             if pos is not None:
-                self._sel_anchor = pos
-                self._sel_end = pos
-                self._sel_dragging = True
+                with self._sel_lock:
+                    if layout_version == self.state.layout_version:
+                        self._sel_anchor = pos
+                        self._sel_end = pos
+                        self._sel_dragging = True
+                        self._sel_layout_version = layout_version
+                        self._sel_width = w
         return True
 
     def _handle_mouse_drag(self, x: int, y: int) -> bool:
         """Extends an active transcript drag selection."""
-        if (
-            not self._sel_dragging
-            or self._confirm_prompt is not None
-            or self._secret_prompt is not None
-        ):
+        if self._confirm_prompt is not None or self._secret_prompt is not None:
             return True
+        with self._sel_lock:
+            if not self._sel_dragging:
+                return True
+            if self._selection_is_stale_locked():
+                self._clear_selection_locked()
+                return True
         pos = self._screen_to_transcript_pos(x, y, clamp_y=True)
         if pos is not None:
-            self._sel_end = pos
+            with self._sel_lock:
+                if self._sel_dragging and not self._selection_is_stale_locked():
+                    self._sel_end = pos
         return True
 
     def _handle_mouse_release(self, x: int, y: int) -> bool:
         """Finalizes a transcript drag selection and copies the selected text to clipboard."""
-        if not self._sel_dragging:
-            return True
+        with self._sel_lock:
+            if not self._sel_dragging:
+                return True
+            if self._selection_is_stale_locked():
+                self._clear_selection_locked()
+                return True
         pos = self._screen_to_transcript_pos(x, y, clamp_y=True)
-        if pos is not None:
-            self._sel_end = pos
-        self._sel_dragging = False
+        with self._sel_lock:
+            if not self._sel_dragging:
+                return True
+            if self._selection_is_stale_locked():
+                self._clear_selection_locked()
+                return True
+            if pos is not None:
+                self._sel_end = pos
+            self._sel_dragging = False
 
         if not self._has_selection():
             self._clear_selection()
@@ -1386,7 +1496,8 @@ class CursesTUI:
         return True
 
     def _handle_resize(self) -> bool:
-        """Clears the screen on terminal resize so the next draw lays out cleanly."""
+        """Clears the screen and active selection on terminal resize."""
+        self._clear_selection()
         if self.stdscr:
             self.stdscr.clear()
         return True
@@ -1643,35 +1754,14 @@ class CursesTUI:
         self.worker_thread.start()
 
     def _configure_mouse(self) -> tuple[bool, bool]:
-        """Enables curses mouse tracking, falling back to direct SGR when wheel-down is missing."""
+        """Enables direct SGR mouse tracking with wheel (64/65) and button-drag motion (1002)."""
         if not self._mouse_enabled:
             return False, False
-        b4 = getattr(curses, "BUTTON4_PRESSED", 0)
-        b5 = getattr(curses, "BUTTON5_PRESSED", 0)
-        mouse_mask = getattr(curses, "ALL_MOUSE_EVENTS", 0) or (b4 | b5)
-        curses_mouse_enabled = False
-        if b4 and b5 and hasattr(curses, "mousemask"):
-            try:
-                avail, _ = curses.mousemask(mouse_mask)
-                if (avail & b4) and (avail & b5):
-                    curses_mouse_enabled = True
-                    if hasattr(curses, "mouseinterval"):
-                        try:
-                            curses.mouseinterval(0)
-                        except curses.error:
-                            pass
-                elif avail:
-                    curses.mousemask(0)
-            except curses.error:
-                curses_mouse_enabled = False
-
-        if not curses_mouse_enabled:
-            # macOS system ncurses (mouse version 1) lacks BUTTON5_PRESSED (0),
-            # which otherwise lets wheel-up work while silently dropping wheel-down.
-            # Enable SGR mouse tracking directly so wheel (64/65) and drag-select (1002) arrive.
-            _write_terminal_control(SGR_MOUSE_ENABLE)
-            return False, True
-        return True, False
+        # Prefer direct SGR mouse tracking (1000+1006+1002) consistently across both
+        # macOS system ncurses (mouse v1) and Linux/Homebrew ncurses (mouse v2), where
+        # curses.ALL_MOUSE_EVENTS omits REPORT_MOUSE_POSITION / button-drag motion.
+        _write_terminal_control(SGR_MOUSE_ENABLE)
+        return False, True
 
     def _configure_terminal(self, stdscr: Any) -> tuple[bool, bool, tuple[int, list[Any]] | None]:
         """Configures curses modes, mouse tracking, timeouts, and termios settings."""
@@ -1705,6 +1795,14 @@ class CursesTUI:
         self._paste_last_was_cr = False
         self._pending_escape = ""
         self._clear_selection()
+        self._finish_confirm_prompt(False)
+        self._finish_secret_prompt(None)
+        if self.worker_thread and self.worker_thread.is_alive():
+            self._cancel_requested = True
+            self.worker_thread.join(timeout=5.0)
+        with self._terminal_action_lock:
+            self._pending_mouse_mode = None
+        self._flush_pending_osc52_writes()
         _write_terminal_control(BRACKETED_PASTE_DISABLE)
         if direct_sgr_mouse_enabled or self._direct_sgr_mouse_active:
             _write_terminal_control(SGR_MOUSE_DISABLE)
@@ -1715,11 +1813,6 @@ class CursesTUI:
             except curses.error:
                 pass
             self._curses_mouse_active = False
-        self._finish_confirm_prompt(False)
-        self._finish_secret_prompt(None)
-        if self.worker_thread and self.worker_thread.is_alive():
-            self._cancel_requested = True
-            self.worker_thread.join(timeout=5.0)
         _restore_termios_attrs(saved_termios)
         _reset_key_reporting()
 
@@ -1745,6 +1838,7 @@ class CursesTUI:
 
     def _handle_read_timeout(self, stdscr: Any, submit: Callable[[str], None]) -> bool:
         """Flushes buffered escape prefixes or redraws animated/streaming state on poll timeout."""
+        self._flush_pending_terminal_actions()
         if self._pending_escape:
             pending_esc = self._pending_escape
             self._pending_escape = ""
@@ -1767,6 +1861,7 @@ class CursesTUI:
     def _event_loop(self, stdscr: Any, submit: Callable[[str], None]) -> None:
         """Main polling and input dispatch loop."""
         while True:
+            self._flush_pending_terminal_actions()
             if self._redraw_requested:
                 self._redraw_requested = False
                 self.draw(stdscr)
@@ -1807,6 +1902,7 @@ class CursesTUI:
             self._submit_in_background(text, on_user_submit)
 
         def _main(stdscr: Any) -> None:
+            self._ui_thread_id = threading.get_ident()
             curses_mouse_enabled, direct_sgr_mouse_enabled, saved_termios = (
                 self._configure_terminal(stdscr)
             )

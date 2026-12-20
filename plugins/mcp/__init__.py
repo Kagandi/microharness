@@ -1427,6 +1427,7 @@ class McpToolProvider:
         self.code_mode_capable = bool(code_mode_capable)
         self._raw_servers = {str(k): dict(v) for k, v in servers.items()}
         self.connections: dict[str, _McpServerConnection] = {}
+        self._registered_modes: dict[str, str] = {}
         self._server_statuses: dict[str, dict[str, Any]] = {
             name: self._initial_server_status(name, raw) for name, raw in self._raw_servers.items()
         }
@@ -1504,7 +1505,7 @@ class McpToolProvider:
             conn = self.connections.get(name)
             if conn is not None:
                 snap["status"] = "connected"
-                snap["mode"] = self._effective_server_mode(conn)
+                snap["mode"] = self._reported_server_mode(conn)
                 snap["tool_count"] = len(conn.tools)
                 snap["tools"] = self._serialize_conn_tools(conn)
             else:
@@ -1528,6 +1529,15 @@ class McpToolProvider:
         if raw_mode == "code_mode":
             return "code_mode" if self._code_mode_usable() else "progressive"
         return raw_mode
+
+    def _reported_server_mode(self, conn: _McpServerConnection) -> str:
+        """Reports the exposure mode actually registered in ToolRegistry, noting read-only blocks."""
+        registered = self._registered_modes.get(conn.config.name)
+        if registered is None:
+            return self._effective_server_mode(conn)
+        if registered == "code_mode" and not self._code_mode_usable():
+            return "code_mode (blocked in read-only)"
+        return registered
 
     def wants_code_mode(self) -> bool:
         """Returns ``True`` when at least one connected server resolves to ``'code_mode'``."""
@@ -1762,8 +1772,10 @@ class McpToolProvider:
         used_names: set[str] = set()
         has_progressive = False
         has_code_mode = False
+        self._registered_modes.clear()
         for conn in self.connections.values():
             server_mode = self._effective_server_mode(conn)
+            self._registered_modes[conn.config.name] = server_mode
             if server_mode == "direct":
                 for descriptor in conn.tools.values():
                     base_name = (
@@ -1938,6 +1950,7 @@ class McpToolProvider:
     def teardown(self) -> None:
         connections = list(self.connections.values())
         self.connections.clear()
+        self._registered_modes.clear()
         for entry in self._server_statuses.values():
             if entry.get("status") == "connected":
                 entry["status"] = "disconnected"

@@ -938,8 +938,24 @@ class AcpSession:
         if key in ("new", "reset"):
             self.memory.reset()
             self.title = None
+            self.step_index = 1
             self.updated_at = time.time()
-            self.sync_meta()
+            if hasattr(self.tracer, "reset_session"):
+                active_model = (
+                    self.harness.active_model_name()
+                    if hasattr(self.harness, "active_model_name")
+                    else None
+                )
+                self.tracer.reset_session(
+                    title=None,
+                    model=(
+                        active_model
+                        if isinstance(active_model, str) and active_model.strip()
+                        else None
+                    ),
+                )
+            else:
+                self.sync_meta(step_count_offset=0)
             with self.lock:
                 self._tool_exit_codes.clear()
             has_cost, raw_total = self._raw_session_cost()

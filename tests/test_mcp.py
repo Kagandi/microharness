@@ -1725,6 +1725,116 @@ for line in sys.stdin:
         self.assertEqual(alias_by_name["active_cfg"]["status"], "not started")
         self.assertEqual(alias_by_name["active_cfg"]["transport"], "http")
 
+    def test_harness_get_mcp_info_fallback_reads_plugins_mcp_and_disabled_true(self):
+        """Invariant: Harness.get_mcp_info fallback inspects plugins.mcp.mcp_servers/mcpServers and honors disabled=true."""
+        from unittest.mock import MagicMock
+
+        from core.harness import Harness
+
+        global_dir = self.temp_dir / "nested_global"
+        global_dir.mkdir()
+        (global_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "plugins": {
+                        "mcp": {
+                            "mcp_servers": {
+                                "nested_off": {
+                                    "command": "echo",
+                                    "args": ["off"],
+                                    "disabled": True,
+                                },
+                                "nested_on": {
+                                    "url": "https://example.com/nested",
+                                    "description": "Nested HTTP server",
+                                },
+                            }
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        ws_dir = self.temp_dir / "nested_ws"
+        (ws_dir / ".microharness").mkdir(parents=True)
+        (ws_dir / ".microharness" / "config.json").write_text(
+            json.dumps(
+                {
+                    "plugins": {
+                        "mcp": {
+                            "mcpServers": {
+                                "proj_off": {
+                                    "command": "echo",
+                                    "disabled": "true",
+                                }
+                            }
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        h = Harness(model=MagicMock(), global_dir=global_dir, workspace_dir=ws_dir)
+        by_name = {s["name"]: s for s in h.get_mcp_info()["servers"]}
+        self.assertEqual(set(by_name.keys()), {"nested_off", "nested_on", "proj_off"})
+        self.assertEqual(by_name["nested_off"]["status"], "disabled")
+        self.assertIn("disabled=true", by_name["nested_off"]["detail"])
+        self.assertEqual(by_name["proj_off"]["status"], "disabled")
+        self.assertIn("disabled=true", by_name["proj_off"]["detail"])
+        self.assertEqual(by_name["nested_on"]["status"], "not started")
+        self.assertEqual(by_name["nested_on"]["transport"], "http")
+
+    def test_mcp_reported_mode_tracks_registered_tools_across_permission_switches(self):
+        """Invariant: /mcp status reflects the ToolRegistry-registered mode instead of falsely switching on runtime /permissions changes."""
+        from core.environment import GuardedEnvironment
+        from plugins.mcp import (
+            McpServerConfig,
+            McpToolDescriptor,
+            McpToolProvider,
+            _McpServerConnection,
+        )
+
+        def _make_provider(
+            initial_mode: str, server_mode: str
+        ) -> tuple[McpToolProvider, GuardedEnvironment]:
+            env = GuardedEnvironment(self.env, mode=initial_mode)
+            provider = McpToolProvider(
+                {"srv": {"command": "echo", "mode": server_mode}},
+                mode=server_mode,
+                code_mode_capable=True,
+            )
+            cfg = McpServerConfig.from_mapping("srv", {"command": "echo", "mode": server_mode})
+            conn = _McpServerConnection(cfg)
+            conn.tools = {
+                "ping": McpToolDescriptor(
+                    server="srv",
+                    name="ping",
+                    description="Ping",
+                    input_schema={"type": "object", "properties": {}},
+                    read_only=True,
+                )
+            }
+            provider._env = env
+            provider.connections["srv"] = conn
+            provider._record_server_status("srv", status="connected", cfg=cfg, conn=conn)
+            provider.get_tools()
+            return provider, env
+
+        # Started in auto with code_mode registered -> switching to read-only reports blocked code_mode
+        prov_code, env_code = _make_provider("auto", "code_mode")
+        self.assertEqual(prov_code.get_server_statuses()[0]["mode"], "code_mode")
+        env_code.mode = "read-only"
+        self.assertEqual(
+            prov_code.get_server_statuses()[0]["mode"],
+            "code_mode (blocked in read-only)",
+        )
+
+        # Started in read-only with progressive registered -> switching to auto stays progressive
+        prov_ro, env_ro = _make_provider("read-only", "code_mode")
+        self.assertEqual(prov_ro.get_server_statuses()[0]["mode"], "progressive")
+        env_ro.mode = "auto"
+        self.assertEqual(prov_ro.get_server_statuses()[0]["mode"], "progressive")
+
 
 if __name__ == "__main__":
     unittest.main()

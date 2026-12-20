@@ -270,6 +270,7 @@ class TUIState:
         self._stream_reasoning: str = ""
         self._stream_text: str = ""
         self._stream_tool_calls: dict[int, tuple[str, int]] = {}
+        self.layout_version: int = 0
         self.status_notice: str = ""
         self._status_notice_until: float = 0.0
 
@@ -636,10 +637,18 @@ class TUIState:
     def end_stream(self) -> None:
         """Clears ephemeral stream buffers once the final step transcript renders."""
         with self._lock:
+            had_stream = bool(
+                self._stream_active
+                or self._stream_reasoning
+                or self._stream_text
+                or self._stream_tool_calls
+            )
             self._stream_active = False
             self._stream_reasoning = ""
             self._stream_text = ""
             self._stream_tool_calls = {}
+            if had_stream:
+                self.layout_version += 1
 
     def _build_stream_lines_locked(self) -> list[TUILine]:
         """Builds ephemeral transcript lines for the active stream (caller holds _lock)."""
