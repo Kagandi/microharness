@@ -447,6 +447,75 @@ class TestTuiTurnRunnerGuardedAndCancelProbe(TuiSessionTestCase):
             ],
         )
 
+    def test_cancel_probe_latches_across_concurrent_workers_and_resets_between_turns(self):
+        """Invariant: one-shot tui.check_cancel_requested() latches for the whole turn so every
+        concurrent worker sees True, notice is emitted once, and the next turn starts clean."""
+        import threading
+
+        oneshot_flag = True
+        check_calls = 0
+
+        def _check_cancel() -> bool:
+            nonlocal oneshot_flag, check_calls
+            check_calls += 1
+            if oneshot_flag:
+                oneshot_flag = False
+                return True
+            return False
+
+        self.tui.check_cancel_requested = _check_cancel
+        runner = self._runner([])
+        barrier = threading.Barrier(4)
+        results: list[bool] = []
+        results_lock = threading.Lock()
+
+        def _worker() -> None:
+            barrier.wait(timeout=5)
+            val = runner.cancel_probe()
+            with results_lock:
+                results.append(val)
+
+        threads = [threading.Thread(target=_worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+
+        self.assertEqual(results, [True, True, True, True])
+        self.assertEqual(check_calls, 1)
+        self.assertEqual(
+            self.state.systems,
+            ["⚠️ Cancelling… aborting the active request."],
+        )
+        # Boundary polling still observes the latched cancellation without re-consuming.
+        self.assertTrue(runner._poll_cancel(notify=False))
+        # A subsequent turn clears the latch and sees False when no new cancel is queued.
+        runner.loop.step = MagicMock(return_value=(True, _trace("Next turn ok.")))
+        runner.run_turn()
+        self.assertFalse(runner._turn_cancelled.is_set())
+        self.assertEqual(self.state.agents, ["Next turn ok."])
+
+    def test_step_once_exception_drops_incomplete_tool_turn_from_memory(self):
+        """Invariant: non-cancel exceptions after assistant(tool_calls=...) drop the dangling turn."""
+        from core.types import ToolCall
+
+        runner = self._runner([])
+        before_len = len(runner.memory.messages)
+        runner.memory.add_assistant(
+            "Calling tool",
+            tool_calls=[ToolCall(id="call_1", name="read_file", arguments={"path": "a.py"})],
+        )
+        runner.loop.step = MagicMock(side_effect=RuntimeError("boom"))
+
+        keep_going = runner._step_once()
+
+        self.assertFalse(keep_going)
+        self.assertEqual(len(runner.memory.messages), before_len)
+        self.assertEqual(
+            self.state.errors,
+            ["Step 1 error: boom Dropped 1 incomplete message(s)."],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2496,6 +2496,41 @@ class TestReadOnlyInspectionTools(unittest.TestCase):
             self.assertEqual(code_grep_allowed, 0)
             self.assertIn("allowed_link.txt", out_grep_allowed)
 
+    def test_check_python_syntax_concurrent_calls_preserve_warning_filters(self):
+        """Invariant: concurrent check_python_syntax() calls never corrupt global warnings.filters."""
+        import threading
+        import warnings
+
+        from core.editing import check_python_syntax
+
+        before_filters = list(warnings.filters)
+        barrier = threading.Barrier(8)
+        errors: list[BaseException] = []
+        results: list[str | None] = []
+        lock = threading.Lock()
+
+        def _worker(idx: int) -> None:
+            try:
+                barrier.wait(timeout=5)
+                for _ in range(20):
+                    src = "x = '\\d+'\n" if idx % 2 == 0 else "def broken(\n    pass\n"
+                    res = check_python_syntax(src, f"file_{idx}.py")
+                    with lock:
+                        results.append(res)
+            except BaseException as exc:
+                with lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(list(warnings.filters), before_filters)
+        self.assertEqual(len(results), 160)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ import difflib
 import json
 import re
 import textwrap
+import threading
 import warnings
 from collections.abc import Callable, Sequence
 
@@ -16,6 +17,7 @@ from core.defaults import load_defaults
 
 _SNIPPET_MAX_CHARS: int = int(load_defaults()["syntax_diagnostics_snippet_max_chars"])
 _TOML_POS_RE = re.compile(r"\s*\(at line (\d+), column (\d+)\)\s*$")
+_WARNINGS_LOCK = threading.Lock()
 
 
 def _exact_match_lines(content: str, target: str) -> list[int]:
@@ -281,7 +283,7 @@ def _format_line_caret_snippet(content: str, lineno: int | None, colno: int | No
 def check_python_syntax(content: str, path_label: str = "file") -> str | None:
     """Checks Python syntax with ``ast.parse`` and returns a concise line/column diagnostic, or ``None``."""
     try:
-        with warnings.catch_warnings():
+        with _WARNINGS_LOCK, warnings.catch_warnings():
             warnings.simplefilter("ignore", SyntaxWarning)
             ast.parse(content, filename=path_label)
         return None

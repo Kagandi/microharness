@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import copy
+import os
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -31,7 +33,7 @@ _DEFAULTS = load_defaults()
 _MAX_RUNAWAY_MEMORY_CHARS: int = int(_DEFAULTS["max_runaway_memory_chars"])
 _MAX_PARALLEL_TOOL_WORKERS: int = max(1, int(_DEFAULTS["max_parallel_tool_workers"]))
 _DISJOINT_WRITE_TOOL_NAMES: frozenset[str] = frozenset({"edit_file", "write_file"})
-_ASK_SERIALIZED_PARALLEL_TOOLS: frozenset[str] = frozenset({"git_read"})
+_ASK_SERIALIZED_PARALLEL_TOOLS: frozenset[str] = frozenset({"git_read", "subagent"})
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,8 @@ def _requires_interactive_confirmation(env: Any) -> bool:
         if not isinstance(mode, str):
             mode = getattr(current, "mode", None)
         if isinstance(mode, str) and mode.strip().lower() == "ask":
+            return True
+        if mode is None and getattr(current, "confirm_handler", None) is not None:
             return True
         attrs = getattr(current, "__dict__", None)
         current = attrs.get("_inner") if isinstance(attrs, dict) else None
@@ -86,12 +90,79 @@ def _resolve_disjoint_write_path(call: ToolCall, env: Any) -> Path | None:
     return None
 
 
+def _is_case_insensitive_dir(directory: Path) -> bool:
+    """Best-effort check for whether ``directory`` resides on a case-insensitive filesystem."""
+    if os.name == "nt":
+        return True
+    probe = directory
+    while not probe.exists():
+        if probe.parent == probe:
+            return False
+        probe = probe.parent
+    if probe.name and probe.name.swapcase() != probe.name:
+        alt = probe.parent / probe.name.swapcase()
+        try:
+            return os.path.samefile(probe, alt)
+        except OSError:
+            return False
+    try:
+        with os.scandir(probe) as entries:
+            for entry in entries:
+                swapped = entry.name.swapcase()
+                if swapped == entry.name:
+                    continue
+                alt = probe / swapped
+                try:
+                    return os.path.samefile(entry.path, alt)
+                except OSError:
+                    return False
+    except OSError:
+        pass
+    return sys.platform == "darwin"
+
+
+def _same_existing_path(a: Path, b: Path) -> bool:
+    if a == b:
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _canonical_overlap_key(path: Path) -> tuple[Path, tuple[str, ...]]:
+    """Splits ``path`` into its deepest existing prefix and normalized non-existent tail."""
+    existing = path
+    tail: list[str] = []
+    while not existing.exists() and existing.parent != existing:
+        tail.append(existing.name)
+        existing = existing.parent
+    case_insensitive = _is_case_insensitive_dir(existing)
+    norm_tail = tuple(part.casefold() if case_insensitive else part for part in reversed(tail))
+    return existing, norm_tail
+
+
+def _paths_overlap_pair(candidate: Path, path: Path) -> bool:
+    if candidate == path or candidate in path.parents or path in candidate.parents:
+        return True
+    if os.path.normcase(str(candidate)) == os.path.normcase(str(path)):
+        return True
+    cand_base, cand_tail = _canonical_overlap_key(candidate)
+    path_base, path_tail = _canonical_overlap_key(path)
+    if _same_existing_path(cand_base, path_base):
+        min_len = min(len(cand_tail), len(path_tail))
+        if cand_tail[:min_len] == path_tail[:min_len]:
+            return True
+    if not cand_tail and any(_same_existing_path(cand_base, anc) for anc in path_base.parents):
+        return True
+    if not path_tail and any(_same_existing_path(path_base, anc) for anc in cand_base.parents):
+        return True
+    return False
+
+
 def _paths_overlap(candidate: Path, existing: list[Path]) -> bool:
-    """Returns True when ``candidate`` equals or shares an ancestor/descendant with ``existing``."""
-    return any(
-        candidate == path or candidate in path.parents or path in candidate.parents
-        for path in existing
-    )
+    """Returns True when ``candidate`` equals or aliases/overlaps any path in ``existing``."""
+    return any(_paths_overlap_pair(candidate, path) for path in existing)
 
 
 def _truncate_runaway_text(text: str, reason: str, limit: int = _MAX_RUNAWAY_MEMORY_CHARS) -> str:
@@ -184,6 +255,12 @@ class AgentLoop:
             or self.tools.modifies_files(effective.name)
         ):
             return False
+        tool_lookup = getattr(self.tools, "registered_tools", None)
+        if callable(tool_lookup):
+            tool = tool_lookup().get(effective.name)
+            call_safe_fn = getattr(tool, "is_call_parallel_safe", None)
+            if callable(call_safe_fn) and not call_safe_fn(effective.arguments):
+                return False
         return True
 
     def _resolve_disjoint_write_call(

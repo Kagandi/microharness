@@ -8,6 +8,7 @@ turn abort handling.
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -95,6 +96,30 @@ class TuiTurnRunner:
         self.cancel_probe_setter = cancel_probe_setter
         self._last_stream_redraw: float = 0.0
         self._hit_max_steps: bool = False
+        self._cancel_lock = threading.Lock()
+        self._turn_cancelled = threading.Event()
+        self._cancel_notice_emitted: bool = False
+
+    def _reset_turn_cancel(self) -> None:
+        with self._cancel_lock:
+            self._turn_cancelled.clear()
+            self._cancel_notice_emitted = False
+
+    def _poll_cancel(self, *, notify: bool = False) -> bool:
+        """Latches ``tui.check_cancel_requested()`` for the rest of the active turn."""
+        emit_notice = False
+        with self._cancel_lock:
+            if not self._turn_cancelled.is_set() and self.tui.check_cancel_requested():
+                self._turn_cancelled.set()
+            if not self._turn_cancelled.is_set():
+                return False
+            if notify and not self._cancel_notice_emitted:
+                self._cancel_notice_emitted = True
+                emit_notice = True
+        if emit_notice:
+            self.state.add_system("⚠️ Cancelling… aborting the active request.")
+            self.refresh()
+        return True
 
     def refresh(self) -> None:
         """Updates the status area and requests a redraw from the main UI thread."""
@@ -108,6 +133,7 @@ class TuiTurnRunner:
         """Runs one agent turn, honouring Esc cancellation and Ctrl+C interrupts."""
         turn_start = self.step_index
         self._hit_max_steps = False
+        self._reset_turn_cancel()
         continuation = TurnContinuationState(
             require_finish_tool=self.require_finish_tool,
             guard_incomplete_turns=self.guard_incomplete_turns,
@@ -129,7 +155,7 @@ class TuiTurnRunner:
                     return
             stopped_early = False
             while (self.step_index - turn_start) < max_steps:
-                if self.tui.check_cancel_requested():
+                if self._poll_cancel(notify=False):
                     self.abort_turn("cancelled by user (Esc)", at_step=self.step_index)
                     stopped_early = True
                     break
@@ -152,6 +178,7 @@ class TuiTurnRunner:
             self.state.turn_active = False
             self._remove_status_reporter()
             self._remove_cancel_probe()
+            self._reset_turn_cancel()
             self.refresh()
 
     def _on_stream_event(self, event: StreamEvent) -> None:
@@ -224,7 +251,9 @@ class TuiTurnRunner:
                 self.abort_turn("interrupted by user (Ctrl+C)", at_step=self.step_index)
                 return False
             if isinstance(step_exc, Exception):
-                self.state.add_error(f"Step {self.step_index} error: {step_exc}")
+                dropped = self.memory.drop_incomplete_tool_turn()
+                suffix = f" Dropped {dropped} incomplete message(s)." if dropped else ""
+                self.state.add_error(f"Step {self.step_index} error: {step_exc}{suffix}")
                 return False
             raise step_exc
 
@@ -249,7 +278,7 @@ class TuiTurnRunner:
 
         self.refresh()
 
-        if self.tui.check_cancel_requested():
+        if self._poll_cancel(notify=False):
             self.abort_turn("cancelled by user (Esc)", at_step=self.step_index)
             return False
 
@@ -331,16 +360,11 @@ class TuiTurnRunner:
     def cancel_probe(self) -> bool:
         """Non-blocking Esc/Ctrl+C check polled across in-flight HTTP requests, retries, and tools.
 
-        Surfaces progress the moment it fires, so a user who cancels during a
-        slow TTFB wait, SSE stream, retry backoff, or running command sees the
-        request is aborting immediately. Every caller treats True as terminal,
-        so this runs at most once per turn.
+        Latches cancellation in a turn-scoped Event so every concurrent worker in
+        a parallel tool batch or subagent sees ``True`` once requested, while
+        emitting the cancellation notice at most once per turn.
         """
-        if not self.tui.check_cancel_requested():
-            return False
-        self.state.add_system("⚠️ Cancelling… aborting the active request.")
-        self.refresh()
-        return True
+        return self._poll_cancel(notify=True)
 
     def _set_cancel_probe(self, probe: Callable[[], bool] | None) -> None:
         if self.cancel_probe_setter is not None:

@@ -1556,72 +1556,75 @@ def make_finish_review_hook(
             f"Unsupported finish-review-gate max_cost_usd: {max_cost_usd!r}. Must be > 0."
         )
 
+    lock = threading.Lock()
+
     def _run(ctx: HookContext) -> HookDecision | None:
-        state = ctx.state.setdefault(
-            name,
-            {
-                "edited": False,
-                "dirty_since_review": False,
-                "reviews": 0,
-                "reviewed_digest": None,
-                "blocks_sent": 0,
-            },
-        )
-        if ctx.event == POST_TOOL:
-            code = 0 if ctx.exit_code is None else int(ctx.exit_code)
-            if code != 0:
-                return None
-            if ctx.tool_name == "subagent" and _invokes_review_agent(ctx.tool_args, agent_name):
-                state["reviews"] += 1
-                state["dirty_since_review"] = False
-                state["blocks_sent"] = 0
-                state["reviewed_digest"] = _workspace_patch_digest(ctx.env)
-            elif ctx.modifies_files:
-                state["edited"] = True
-                state["dirty_since_review"] = True
-            return None
-
-        if ctx.event != PRE_TOOL or ctx.tool_name != "finish":
-            return None
-
-        digest = _workspace_patch_digest(ctx.env)
-        if state["reviews"] == 0:
-            needs_review = bool(state["edited"] or digest)
-            reason = "no blind review has run on your changes yet"
-        else:
-            needs_review = bool(
-                state["dirty_since_review"]
-                or (digest is not None and digest != state["reviewed_digest"])
+        with lock:
+            state = ctx.state.setdefault(
+                name,
+                {
+                    "edited": False,
+                    "dirty_since_review": False,
+                    "reviews": 0,
+                    "reviewed_digest": None,
+                    "blocks_sent": 0,
+                },
             )
-            reason = "you changed files after the last blind review"
-        if not needs_review or state["blocks_sent"] >= max_blocks:
-            return None
+            if ctx.event == POST_TOOL:
+                code = 0 if ctx.exit_code is None else int(ctx.exit_code)
+                if code != 0:
+                    return None
+                if ctx.tool_name == "subagent" and _invokes_review_agent(ctx.tool_args, agent_name):
+                    state["reviews"] += 1
+                    state["dirty_since_review"] = False
+                    state["blocks_sent"] = 0
+                    state["reviewed_digest"] = _workspace_patch_digest(ctx.env)
+                elif ctx.modifies_files:
+                    state["edited"] = True
+                    state["dirty_since_review"] = True
+                return None
 
-        state["blocks_sent"] += 1
-        task_text = _original_task_text(ctx.memory, max_task_chars)
-        task_block = (
-            f"\n\n<original_task>\n{task_text}\n</original_task>"
-            if task_text
-            else " (the original task statement you were given)"
-        )
-        overrides = ""
-        if model_name:
-            overrides += f', `model="{model_name}"`'
-        if effort_name:
-            overrides += f', `effort="{effort_name}"`'
-        if max_cost_usd is not None:
-            overrides += f" (this review pass is capped at ${float(max_cost_usd):.4f})"
-        return HookDecision(
-            block=True,
-            message=(
-                f"[Review gate] Cannot finish yet: {reason}. Call the `subagent` tool with "
-                f'agent="{agent_name}"{overrides} and `task` set to the USER INSTRUCTIONS below, verbatim '
-                "(do not summarize your work or hint at what you tested): it reviews with a "
-                "clean context from the task and `git diff`, writes and runs adversarial "
-                "tests, and fixes missed edge cases in place. When it returns, address "
-                f"anything it marks UNRESOLVED, then call `finish` again.{task_block}"
-            ),
-        )
+            if ctx.event != PRE_TOOL or ctx.tool_name != "finish":
+                return None
+
+            digest = _workspace_patch_digest(ctx.env)
+            if state["reviews"] == 0:
+                needs_review = bool(state["edited"] or digest)
+                reason = "no blind review has run on your changes yet"
+            else:
+                needs_review = bool(
+                    state["dirty_since_review"]
+                    or (digest is not None and digest != state["reviewed_digest"])
+                )
+                reason = "you changed files after the last blind review"
+            if not needs_review or state["blocks_sent"] >= max_blocks:
+                return None
+
+            state["blocks_sent"] += 1
+            task_text = _original_task_text(ctx.memory, max_task_chars)
+            task_block = (
+                f"\n\n<original_task>\n{task_text}\n</original_task>"
+                if task_text
+                else " (the original task statement you were given)"
+            )
+            overrides = ""
+            if model_name:
+                overrides += f', `model="{model_name}"`'
+            if effort_name:
+                overrides += f', `effort="{effort_name}"`'
+            if max_cost_usd is not None:
+                overrides += f" (this review pass is capped at ${float(max_cost_usd):.4f})"
+            return HookDecision(
+                block=True,
+                message=(
+                    f"[Review gate] Cannot finish yet: {reason}. Call the `subagent` tool with "
+                    f'agent="{agent_name}"{overrides} and `task` set to the USER INSTRUCTIONS below, verbatim '
+                    "(do not summarize your work or hint at what you tested): it reviews with a "
+                    "clean context from the task and `git diff`, writes and runs adversarial "
+                    "tests, and fixes missed edge cases in place. When it returns, address "
+                    f"anything it marks UNRESOLVED, then call `finish` again.{task_block}"
+                ),
+            )
 
     return Hook(name=name, event=PRE_TOOL, events=(PRE_TOOL, POST_TOOL), fn=_run)
 
@@ -1672,19 +1675,22 @@ def make_review_loop_guard_hook(
         raise ValueError("review-loop agents must contain at least one subagent name.")
     target_agents = tuple(normalized_agents)
 
+    lock = threading.Lock()
+
     def _run(ctx: HookContext) -> HookDecision | None:
-        state = ctx.state.setdefault(
-            name,
-            {
-                "reviews_in_turn": 0,
-                "turn_sig": None,
-                "lock": threading.Lock(),
-            },
-        )
-        lock: threading.Lock = state["lock"]
         with lock:
+            state = ctx.state.setdefault(
+                name,
+                {
+                    "reviews_in_turn": 0,
+                    "in_flight": 0,
+                    "turn_sig": None,
+                },
+            )
+            state.setdefault("in_flight", 0)
             if ctx.event == PRE_TURN:
                 state["reviews_in_turn"] = 0
+                state["in_flight"] = 0
                 state["turn_sig"] = _genuine_user_turn_signature(ctx.memory)
                 return None
 
@@ -1697,28 +1703,32 @@ def make_review_loop_guard_hook(
             if sig is not None:
                 if state["turn_sig"] is not None and sig != state["turn_sig"]:
                     state["reviews_in_turn"] = 0
+                    state["in_flight"] = 0
                 state["turn_sig"] = sig
 
             if ctx.event == POST_TOOL:
+                if state["in_flight"] > 0:
+                    state["in_flight"] -= 1
                 code = 0 if ctx.exit_code is None else int(ctx.exit_code)
                 if code == 0:
                     state["reviews_in_turn"] += 1
                 return None
 
-            if (
-                ctx.event == PRE_TOOL
-                and max_per_turn > 0
-                and state["reviews_in_turn"] >= max_per_turn
-            ):
-                return HookDecision(
-                    block=True,
-                    message=(
-                        f"[Review loop guard] Already completed {state['reviews_in_turn']} review "
-                        f"pass(es) in the current user turn (limit: {max_per_turn}). Do not "
-                        "re-invoke the review subagent again this turn; resolve any remaining "
-                        "valid issues directly, verify with tests/checks, and finish or respond."
-                    ),
-                )
+            if ctx.event == PRE_TOOL and max_per_turn > 0:
+                if state["reviews_in_turn"] + state["in_flight"] >= max_per_turn:
+                    in_flight_note = (
+                        f" and {state['in_flight']} in flight" if state["in_flight"] > 0 else ""
+                    )
+                    return HookDecision(
+                        block=True,
+                        message=(
+                            f"[Review loop guard] Already completed {state['reviews_in_turn']} review "
+                            f"pass(es){in_flight_note} in the current user turn (limit: {max_per_turn}). "
+                            "Do not re-invoke the review subagent again this turn; resolve any remaining "
+                            "valid issues directly, verify with tests/checks, and finish or respond."
+                        ),
+                    )
+                state["in_flight"] += 1
             return None
 
     return Hook(name=name, event=PRE_TOOL, events=(PRE_TURN, PRE_TOOL, POST_TOOL), fn=_run)
