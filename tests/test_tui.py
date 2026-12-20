@@ -384,10 +384,9 @@ class TestTUIInterrupt(unittest.TestCase):
         ]
         joined = " ".join(rendered_texts)
         self.assertIn("running", joined)
-        # Esc is deferred to the next step boundary, so the hint must not claim otherwise.
-        self.assertIn("Esc cancels after current step", joined)
-        self.assertIn("Ctrl+C cancels now", joined)
-        self.assertNotIn("Esc to cancel]", joined)
+        # Esc and Ctrl+C share unified immediate cancellation semantics.
+        self.assertIn("[Esc / Ctrl+C to cancel]", joined)
+        self.assertNotIn("Esc cancels after current step", joined)
 
     def test_status_bar_starts_with_spinner_frame_and_running_when_turn_active(self):
         """Invariant: the first status field is the spinner frame followed by the word running."""
@@ -403,8 +402,8 @@ class TestTUIInterrupt(unittest.TestCase):
         status = status_bar_text(mock_stdscr)
         # 1. The spinner leads the bar so a narrow terminal cannot truncate it away.
         self.assertTrue(status.startswith(f" {SPINNER_FRAMES[0]} running "))
-        # 2. The cancel hint keeps both timings and drops the duplicated word.
-        self.assertIn("[Esc cancels after current step · Ctrl+C cancels now]", status)
+        # 2. The cancel hint uses the unified Esc / Ctrl+C copy without duplicating 'running'.
+        self.assertIn("[Esc / Ctrl+C to cancel]", status)
         self.assertNotIn("[running ·", status)
 
     def test_status_bar_has_no_spinner_when_no_turn_active(self):
@@ -2123,7 +2122,8 @@ class TestTUI(unittest.TestCase):
             self.assertEqual(
                 len(announcing), 1, f"expected exactly one announcement, got {announcing}"
             )
-            self.assertIn("Ctrl+C cancels immediately", announcing[0])
+            self.assertIn("aborting the active request", announcing[0])
+            self.assertNotIn("Ctrl+C cancels immediately", announcing[0])
 
             # The turn was cancelled, not aborted: the session still responds afterwards.
             self.assertTrue(

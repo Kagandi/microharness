@@ -51,7 +51,7 @@ flowchart LR
 
 - **[Getting Started](getting-started.md)** — Install with `pip` or `uv`, configure provider credentials, and run your first interactive or Docker-sandboxed session.
 - **[Configuration & Extensibility](configuration.md)** — Layered JSONC configs, `AGENTS.md`, progressive skills, custom slash commands, and Python tool plugins.
-- **[Interactive CLI & TUI](interactive-tui.md)** — Built-in slash commands, `@file` tagging, session resumption, and `Ctrl+C` vs `Esc` cancellation.
+- **[Interactive CLI & TUI](interactive-tui.md)** — Built-in slash commands, `@file` tagging, session resumption, and mid-request `Esc` / `Ctrl+C` cancellation.
 - **[Subagents](subagents.md)** — Built-in `explore`, `reviewer`, and `worker` presets, custom `.md` subagents, and parallel delegation.
 - **[Agent Config Presets](presets.md)** — Self-contained portable agent bundles (`agent.md` + subagents, tools, skills, commands).
 - **[MCP & Python Code Mode](mcp.md)** — Lazy-loaded stdlib MCP client (`stdio`, Streamable HTTP, `/sse`) and loopback Python batching.

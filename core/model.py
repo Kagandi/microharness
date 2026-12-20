@@ -15,6 +15,7 @@ from typing import Any
 from core import config
 from core.auth import get_signer
 from core.defaults import load_defaults
+from core.http_transport import DEFAULT_CANCEL_POLL_INTERVAL_S, open_http_request
 from core.protocols import (
     AssistantMetadataModel,
     CacheAwareModel,
@@ -862,7 +863,7 @@ class HttpChatModel(UsageTelemetry):
         self.deadline = deadline
 
     def set_cancel_probe(self, probe: Callable[[], bool] | None) -> None:
-        """Installs a non-blocking predicate consulted while waiting between retry attempts."""
+        """Installs a non-blocking predicate polled across in-flight HTTP I/O, SSE reads, and retries."""
         self._cancel_probe = probe
 
     def _cancelled(self) -> bool:
@@ -882,10 +883,6 @@ class HttpChatModel(UsageTelemetry):
         ``time.sleep`` so the retry path keeps its original cost and timing.
         Only interactive sessions slice the wait, which is what makes a cancel
         during a backoff responsive.
-
-        This governs time spent *waiting* between attempts. It cannot interrupt a
-        socket already blocked in ``urlopen``; that limit is documented in
-        SPEC.md section 5.
         """
         if self._cancel_probe is None:
             if seconds > 0:
@@ -902,7 +899,17 @@ class HttpChatModel(UsageTelemetry):
             remaining = deadline_at - time.monotonic()
             if remaining <= 0:
                 return
-            time.sleep(min(0.1, remaining))
+            time.sleep(min(DEFAULT_CANCEL_POLL_INTERVAL_S, remaining))
+
+    def _open_request(self, request: urllib.request.Request, *, timeout: float) -> Any:
+        """Opens an HTTP request using the cancellable stdlib transport when a probe is active."""
+        probe = self._cancelled if self._cancel_probe is not None else None
+        return open_http_request(
+            request,
+            timeout=timeout,
+            cancel_probe=probe,
+            deadline=self.deadline,
+        )
 
     def set_reasoning_effort(self, effort: str | None) -> str | None:
         """Dynamically switches reasoning effort level ('low', 'medium', 'high', numeric budget, or 'off'/None)."""
@@ -1182,9 +1189,7 @@ class HttpChatModel(UsageTelemetry):
             self._raise_if_cancelled("before retry attempt")
             request = self._build_signed_request(body_bytes, headers)
             try:
-                with urllib.request.urlopen(
-                    request, timeout=self._request_timeout(attempt)
-                ) as resp:
+                with self._open_request(request, timeout=self._request_timeout(attempt)) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
                 self._handle_http_error(exc, attempt)
@@ -1708,9 +1713,7 @@ class HttpChatModel(UsageTelemetry):
             request = self._build_signed_request(body_bytes, headers)
             acc = _StreamAccumulator(has_tools=bool(tools))
             try:
-                with urllib.request.urlopen(
-                    request, timeout=self._request_timeout(attempt)
-                ) as resp:
+                with self._open_request(request, timeout=self._request_timeout(attempt)) as resp:
                     return self._consume_sse_response(resp, on_event, acc)
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode("utf-8", errors="replace")

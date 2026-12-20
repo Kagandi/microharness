@@ -84,6 +84,8 @@
   "http_retry_max_attempts": 6,
   "http_retry_base_delay": 2.0,
   "http_retry_max_delay": 60.0,
+  "http_max_redirects": 5,
+  "http_read_chunk_bytes": 8192,
   "doom_loop_threshold": 3,
   "doom_loop_thrash_threshold": 4,
   "doom_loop_repeat_threshold": 5,

@@ -519,7 +519,7 @@ class CursesTUI:
         if state.scroll_offset > 0:
             parts.append(f"[scrolled +{state.scroll_offset}]")
         if state.turn_active:
-            parts.append("[Esc cancels after current step · Ctrl+C cancels now]")
+            parts.append("[Esc / Ctrl+C to cancel]")
         return parts
 
     def _model_label(self) -> str:

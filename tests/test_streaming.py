@@ -9,6 +9,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -1660,6 +1661,618 @@ class TestStreamingFrontendsAndLoop(unittest.TestCase):
             )
         self.assertIsNone(default_rep_model.get_last_runaway_abort())
         self.assertIn("FINAL_VALID_END", out_normal)
+
+
+class TestCancellableHttpTransport(unittest.TestCase):
+    """End-to-end real socket / HTTP server tests for true mid-request Esc cancellation."""
+
+    def _start_stalling_tcp_server(
+        self,
+        *,
+        read_request: bool = True,
+    ) -> tuple[
+        int, threading.Event, threading.Event, threading.Event, list[int], Callable[[], None]
+    ]:
+        """Starts a raw loopback TCP server that accepts a connection and stalls before replying."""
+        import socket
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        srv.settimeout(5.0)
+        port = srv.getsockname()[1]
+
+        accepted = threading.Event()
+        client_closed = threading.Event()
+        stop_server = threading.Event()
+        accepted_count = [0]
+
+        def _serve() -> None:
+            while not stop_server.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                accepted_count[0] += 1
+                try:
+                    conn.settimeout(2.0)
+                    if read_request:
+                        buf = b""
+                        while b"\r\n\r\n" not in buf:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            buf += chunk
+                    accepted.set()
+                    # Stall without sending status line/headers until client closes or stop_server triggers.
+                    conn.settimeout(0.05)
+                    while not stop_server.is_set():
+                        try:
+                            data = conn.recv(1024)
+                            if data == b"":
+                                client_closed.set()
+                                break
+                        except TimeoutError:
+                            continue
+                        except OSError:
+                            client_closed.set()
+                            break
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+        thread = threading.Thread(target=_serve, daemon=True)
+        thread.start()
+
+        def _cleanup() -> None:
+            stop_server.set()
+            try:
+                srv.close()
+            except OSError:
+                pass
+            thread.join(timeout=2.0)
+
+        return port, accepted, client_closed, stop_server, accepted_count, _cleanup
+
+    def test_mid_request_ttfb_stall_aborts_promptly_for_streaming_and_blocking(self):
+        """Invariant: cancel_probe aborts a request stalled before HTTP headers/TTFB in <0.5s."""
+        import time
+
+        for mode in ("stream", "blocking"):
+            with self.subTest(mode=mode):
+                port, accepted, client_closed, _stop, accepted_count, cleanup = (
+                    self._start_stalling_tcp_server(read_request=True)
+                )
+                try:
+                    cancel_event = threading.Event()
+                    m = HttpChatModel(
+                        base_url=f"http://127.0.0.1:{port}/v1",
+                        model="slow-reasoning",
+                        timeout=30.0,
+                        retry=RetryPolicy(max_attempts=3, base_delay=0.0, max_delay=0.0),
+                    )
+                    m.set_cancel_probe(cancel_event.is_set)
+
+                    cancel_triggered_at = [0.0]
+
+                    def _trigger_after_request_arrives() -> None:
+                        if accepted.wait(timeout=3.0):
+                            cancel_triggered_at[0] = time.monotonic()
+                            cancel_event.set()
+
+                    trigger = threading.Thread(target=_trigger_after_request_arrives, daemon=True)
+                    trigger.start()
+
+                    memory = Memory(system_prompt="sys", user_prompt="go")
+                    loop = AgentLoop(model=m, memory=memory, tools=ToolRegistry(env=MagicMock()))
+                    with self.assertRaises(ModelCancelledError):
+                        if mode == "stream":
+                            loop.step(1, on_stream=lambda _ev: None)
+                        else:
+                            loop.step(1)
+
+                    elapsed = time.monotonic() - cancel_triggered_at[0]
+                    trigger.join(timeout=2.0)
+                    self.assertGreater(cancel_triggered_at[0], 0.0)
+                    self.assertLess(elapsed, 0.5)
+                    self.assertEqual(accepted_count[0], 1)
+                    self.assertTrue(client_closed.wait(timeout=1.0))
+                    # Memory must remain untouched (no assistant message committed on mid-request cancel).
+                    self.assertEqual(
+                        [msg.role for msg in memory.get_messages()], ["system", "user"]
+                    )
+                finally:
+                    cleanup()
+
+    def test_mid_sse_stream_inter_chunk_stall_aborts_promptly(self):
+        """Invariant: cancel_probe aborts an SSE stream stalled between chunks in <0.5s."""
+        import time
+
+        release = threading.Event()
+        cancel_event = threading.Event()
+        cancel_set_at = [0.0]
+
+        class StallingSSEHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b'data: {"choices": [{"delta": {"content": "Hel"}}]}\n\n')
+                self.wfile.flush()
+                # Stall indefinitely waiting before second chunk.
+                release.wait(timeout=10.0)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return None
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StallingSSEHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            m = HttpChatModel(
+                base_url=f"http://127.0.0.1:{port}/v1",
+                model="stalling-sse",
+                timeout=30.0,
+            )
+            m.set_cancel_probe(cancel_event.is_set)
+            events: list[StreamEvent] = []
+
+            def _on_event(ev: StreamEvent) -> None:
+                events.append(ev)
+                if ev.kind == STREAM_TEXT and not cancel_event.is_set():
+                    cancel_set_at[0] = time.monotonic()
+                    cancel_event.set()
+
+            with self.assertRaises(ModelCancelledError):
+                m.generate_stream(
+                    [Message(role="user", content="hi")],
+                    [],
+                    on_event=_on_event,
+                )
+
+            elapsed = time.monotonic() - cancel_set_at[0]
+            self.assertGreater(cancel_set_at[0], 0.0)
+            self.assertLess(elapsed, 0.5)
+            self.assertEqual(events, [StreamEvent(kind=STREAM_TEXT, text="Hel")])
+        finally:
+            release.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_tls_handshake_stall_aborts_promptly_on_cancel_probe(self):
+        """Invariant: cancel_probe aborts a stalled TLS handshake in <0.5s."""
+        import time
+        import urllib.request
+
+        from core.http_transport import open_cancellable_request
+
+        port, accepted, client_closed, _stop, accepted_count, cleanup = (
+            self._start_stalling_tcp_server(read_request=False)
+        )
+        try:
+            cancel_event = threading.Event()
+            cancel_set_at = [0.0]
+
+            def _trigger() -> None:
+                if accepted.wait(timeout=3.0):
+                    cancel_set_at[0] = time.monotonic()
+                    cancel_event.set()
+
+            trigger = threading.Thread(target=_trigger, daemon=True)
+            trigger.start()
+
+            req = urllib.request.Request(
+                f"https://127.0.0.1:{port}/v1/chat/completions",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(ModelCancelledError):
+                open_cancellable_request(req, timeout=30.0, cancel_probe=cancel_event.is_set)
+
+            elapsed = time.monotonic() - cancel_set_at[0]
+            trigger.join(timeout=2.0)
+            self.assertGreater(cancel_set_at[0], 0.0)
+            self.assertLess(elapsed, 0.5)
+            self.assertEqual(accepted_count[0], 1)
+            self.assertTrue(client_closed.wait(timeout=1.0))
+        finally:
+            cleanup()
+
+    def test_cancellable_transport_200_chunked_sse_4xx_5xx_retry_timeout_and_redirects(self):
+        """Invariant: cancellable transport preserves 200 JSON, chunked SSE, 4xx, 5xx retry, timeout, and redirects."""
+        import time
+
+        state = {"transient_hits": 0, "redirect_hits": 0, "seen_auth_after_cross_origin": None}
+        release_timeout = threading.Event()
+
+        class MultiHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def _read_body(self) -> bytes:
+                length = int(self.headers.get("Content-Length", "0"))
+                return self.rfile.read(length) if length > 0 else b""
+
+            def do_POST(self) -> None:
+                body = self._read_body()
+                if self.path == "/json/chat/completions":
+                    payload = json.dumps(
+                        {
+                            "choices": [
+                                {
+                                    "finish_reason": "stop",
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "json-ok:" + ("x" * 24576),
+                                    },
+                                }
+                            ],
+                            "usage": {"prompt_tokens": 11, "completion_tokens": 4},
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    # Flush in multiple writes to exercise multi-packet reads across Connection: close.
+                    for i in range(0, len(payload), 4096):
+                        self.wfile.write(payload[i : i + 4096])
+                        self.wfile.flush()
+                    return
+
+                if self.path == "/chunked/chat/completions":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    for chunk in (
+                        b'data: {"choices": [{"delta": {"content": "Chunked "}}]}\n\n',
+                        b'data: {"choices": [{"delta": {"content": "SSE!"}}]}\n\n',
+                        b'data: {"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 3}}\n\n',
+                        b"data: [DONE]\n\n",
+                    ):
+                        self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                        self.wfile.flush()
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                    return
+
+                if self.path == "/err401/chat/completions":
+                    err = b'{"error": {"message": "unauthorized"}}'
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+
+                if self.path == "/retry503/chat/completions":
+                    state["transient_hits"] += 1
+                    if state["transient_hits"] == 1:
+                        err = b"upstream busy"
+                        self.send_response(503)
+                        self.send_header("Content-Length", str(len(err)))
+                        self.end_headers()
+                        self.wfile.write(err)
+                        return
+                    ok = json.dumps(
+                        {"choices": [{"message": {"role": "assistant", "content": "recovered"}}]}
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(ok)))
+                    self.end_headers()
+                    self.wfile.write(ok)
+                    return
+
+                if self.path == "/timeout/chat/completions":
+                    release_timeout.wait(timeout=5.0)
+                    return
+
+                if self.path == "/redir307/chat/completions":
+                    state["redirect_hits"] += 1
+                    self.send_response(307)
+                    self.send_header("Location", "/redir-target/chat/completions")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                if self.path == "/redir-target/chat/completions":
+                    parsed = json.loads(body.decode("utf-8"))
+                    ok = json.dumps(
+                        {
+                            "choices": [
+                                {
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": f"redirected:{parsed['model']}",
+                                    }
+                                }
+                            ]
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(ok)))
+                    self.end_headers()
+                    self.wfile.write(ok)
+                    return
+
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                if self.path == "/cross-target":
+                    state["seen_auth_after_cross_origin"] = self.headers.get("Authorization")
+                    ok = b"ok"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(ok)))
+                    self.end_headers()
+                    self.wfile.write(ok)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                return None
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MultiHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # 1. Normal 200 JSON over cancellable transport
+            m_json = HttpChatModel(
+                base_url=f"http://127.0.0.1:{port}/json",
+                model="m-json",
+                retry=RetryPolicy(max_attempts=2, base_delay=0.0, max_delay=0.0),
+            )
+            m_json.set_cancel_probe(lambda: False)
+            content, calls = m_json.generate([Message(role="user", content="hi")], [])
+            self.assertEqual(content, "json-ok:" + ("x" * 24576))
+            self.assertEqual(calls, [])
+            self.assertEqual(m_json.get_last_step_usage()["prompt_tokens"], 11)
+
+            # 2. Chunked Transfer-Encoding SSE streaming over cancellable transport
+            m_sse = HttpChatModel(
+                base_url=f"http://127.0.0.1:{port}/chunked",
+                model="m-sse",
+            )
+            m_sse.set_cancel_probe(lambda: False)
+            sse_events: list[StreamEvent] = []
+            sse_text, sse_calls = m_sse.generate_stream(
+                [Message(role="user", content="hi")],
+                [],
+                on_event=sse_events.append,
+            )
+            self.assertEqual(sse_text, "Chunked SSE!")
+            self.assertEqual(sse_calls, [])
+            self.assertEqual(
+                [e.text for e in sse_events if e.kind == STREAM_TEXT],
+                ["Chunked ", "SSE!"],
+            )
+            self.assertEqual(m_sse.get_last_step_usage()["prompt_tokens"], 9)
+
+            # 3. 401 NonRetryableModelError fails immediately
+            m_401 = HttpChatModel(
+                base_url=f"http://127.0.0.1:{port}/err401",
+                model="m-401",
+                retry=RetryPolicy(max_attempts=3, base_delay=0.0, max_delay=0.0),
+            )
+            m_401.set_cancel_probe(lambda: False)
+            with self.assertRaises(NonRetryableModelError) as ctx_401:
+                m_401.generate([Message(role="user", content="hi")], [])
+            self.assertEqual(ctx_401.exception.status_code, 401)
+            self.assertIn("unauthorized", str(ctx_401.exception))
+
+            # 4. 503 transient failure retries and recovers cleanly
+            m_503 = HttpChatModel(
+                base_url=f"http://127.0.0.1:{port}/retry503",
+                model="m-503",
+                retry=RetryPolicy(max_attempts=3, base_delay=0.0, max_delay=0.0),
+            )
+            m_503.set_cancel_probe(lambda: False)
+            rec_text, _ = m_503.generate([Message(role="user", content="hi")], [])
+            self.assertEqual(rec_text, "recovered")
+            self.assertEqual(state["transient_hits"], 2)
+
+            # 5. Socket timeout raises TimeoutError promptly when stalled
+            m_to = HttpChatModel(
+                base_url=f"http://127.0.0.1:{port}/timeout",
+                model="m-to",
+                timeout=0.15,
+                retry=RetryPolicy(max_attempts=1, base_delay=0.0, max_delay=0.0),
+            )
+            m_to.set_cancel_probe(lambda: False)
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                m_to.generate([Message(role="user", content="hi")], [])
+            self.assertLess(time.monotonic() - t0, 1.5)
+
+            # 6. 307 redirect preserves POST method and JSON body
+            m_redir = HttpChatModel(
+                base_url=f"http://127.0.0.1:{port}/redir307",
+                model="m-redir",
+            )
+            m_redir.set_cancel_probe(lambda: False)
+            redir_text, _ = m_redir.generate([Message(role="user", content="hi")], [])
+            self.assertEqual(redir_text, "redirected:m-redir")
+            self.assertEqual(state["redirect_hits"], 1)
+
+            # 7. Cross-origin 301 redirect strips Authorization header
+            import urllib.request
+
+            from core.http_transport import open_cancellable_request
+
+            class Origin1Handler(http.server.BaseHTTPRequestHandler):
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length:
+                        self.rfile.read(length)
+                    self.send_response(301)
+                    self.send_header("Location", f"http://127.0.0.1:{port}/cross-target")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+                def log_message(self, format: str, *args: object) -> None:
+                    return None
+
+            srv2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin1Handler)
+            port2 = srv2.server_address[1]
+            t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+            t2.start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port2}/start",
+                    data=b"{}",
+                    headers={"Authorization": "Bearer secret-token"},
+                    method="POST",
+                )
+                with open_cancellable_request(req, timeout=5.0, cancel_probe=lambda: False) as r:
+                    self.assertEqual(r.read(), b"ok")
+                self.assertIsNone(state["seen_auth_after_cross_origin"])
+            finally:
+                srv2.shutdown()
+                srv2.server_close()
+                t2.join(timeout=2.0)
+        finally:
+            release_timeout.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_cancellable_transport_http_proxy_no_proxy_and_connect_cancel(self):
+        """Invariant: HTTP_PROXY / NO_PROXY routing works and stalled HTTPS CONNECT tunnels cancel in <0.5s."""
+        import os
+        import time
+        import urllib.request
+
+        from core.http_transport import open_cancellable_request
+
+        seen_proxy_reqs: list[tuple[str, str | None]] = []
+
+        class ProxyHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                seen_proxy_reqs.append((self.path, self.headers.get("Proxy-Authorization")))
+                body = b'{"proxied": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return None
+
+        proxy_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+        proxy_port = proxy_srv.server_address[1]
+        proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+        proxy_thread.start()
+        try:
+            env_patch = {
+                "HTTP_PROXY": f"http://alice:s3cr3t@127.0.0.1:{proxy_port}",
+                "http_proxy": f"http://alice:s3cr3t@127.0.0.1:{proxy_port}",
+                "NO_PROXY": "",
+                "no_proxy": "",
+            }
+            with patch.dict(os.environ, env_patch, clear=False):
+                req = urllib.request.Request(
+                    "http://upstream.example.invalid:8080/v1/chat/completions",
+                    data=b"{}",
+                    method="POST",
+                )
+                with open_cancellable_request(req, timeout=5.0, cancel_probe=lambda: False) as resp:
+                    self.assertEqual(json.loads(resp.read().decode("utf-8")), {"proxied": True})
+
+            self.assertEqual(len(seen_proxy_reqs), 1)
+            self.assertEqual(
+                seen_proxy_reqs[0][0], "http://upstream.example.invalid:8080/v1/chat/completions"
+            )
+            self.assertTrue((seen_proxy_reqs[0][1] or "").startswith("Basic "))
+
+            # NO_PROXY bypasses the proxy and talks directly to the loopback target.
+            with patch.dict(
+                os.environ,
+                {
+                    "HTTP_PROXY": "http://127.0.0.1:1",
+                    "http_proxy": "http://127.0.0.1:1",
+                    "NO_PROXY": "127.0.0.1",
+                    "no_proxy": "127.0.0.1",
+                },
+                clear=False,
+            ):
+                req_direct = urllib.request.Request(
+                    f"http://127.0.0.1:{proxy_port}/direct",
+                    data=b"{}",
+                    method="POST",
+                )
+                with open_cancellable_request(
+                    req_direct, timeout=5.0, cancel_probe=lambda: False
+                ) as resp:
+                    self.assertEqual(json.loads(resp.read().decode("utf-8")), {"proxied": True})
+            self.assertEqual(seen_proxy_reqs[-1][0], "/direct")
+        finally:
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+            proxy_thread.join(timeout=2.0)
+
+        # Stalled HTTPS proxy CONNECT tunnel aborts promptly on cancel_probe.
+        stall_port, accepted, client_closed, _stop, _count, cleanup = (
+            self._start_stalling_tcp_server(read_request=True)
+        )
+        try:
+            cancel_event = threading.Event()
+            cancel_set_at = [0.0]
+
+            def _trigger() -> None:
+                if accepted.wait(timeout=3.0):
+                    cancel_set_at[0] = time.monotonic()
+                    cancel_event.set()
+
+            trigger = threading.Thread(target=_trigger, daemon=True)
+            trigger.start()
+            with patch.dict(
+                os.environ,
+                {
+                    "HTTPS_PROXY": f"http://127.0.0.1:{stall_port}",
+                    "https_proxy": f"http://127.0.0.1:{stall_port}",
+                    "NO_PROXY": "",
+                    "no_proxy": "",
+                },
+                clear=False,
+            ):
+                req_https = urllib.request.Request(
+                    "https://upstream.example.invalid/v1/chat/completions",
+                    data=b"{}",
+                    method="POST",
+                )
+                with self.assertRaises(ModelCancelledError):
+                    open_cancellable_request(
+                        req_https, timeout=30.0, cancel_probe=cancel_event.is_set
+                    )
+
+            elapsed = time.monotonic() - cancel_set_at[0]
+            trigger.join(timeout=2.0)
+            self.assertGreater(cancel_set_at[0], 0.0)
+            self.assertLess(elapsed, 0.5)
+            self.assertTrue(client_closed.wait(timeout=1.0))
+        finally:
+            cleanup()
 
 
 if __name__ == "__main__":

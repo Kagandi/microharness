@@ -1230,6 +1230,88 @@ class DockerEnvironment(Environment):
         except Exception:
             return None
 
+    def _cancel_container_exec(self, proc: subprocess.Popen[str], exec_id: str) -> None:
+        """Signals in-container processes for ``exec_id`` and terminates the host ``docker exec``."""
+        signaled = self.signal_exec(exec_id, signal.SIGTERM)
+        if signaled > 0 and proc.poll() is None:
+            try:
+                proc.wait(timeout=_CANCEL_POLL_INTERVAL_S)
+            except subprocess.TimeoutExpired:
+                self.signal_exec(exec_id, signal.SIGKILL)
+        if proc.poll() is None:
+            self._kill_process_tree(proc)
+            try:
+                proc.wait(timeout=0.5)
+            except Exception:
+                pass
+
+    def _run_cancellable_docker_exec(
+        self,
+        cmd: list[str],
+        *,
+        exec_id: str,
+        timeout: float,
+        cancel_probe: Callable[[], bool],
+    ) -> tuple[int, str]:
+        if cancel_probe():
+            raise ModelCancelledError("Session cancelled.")
+
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        chunks: list[str] = []
+
+        def _drain() -> None:
+            if proc.stdout is None:
+                return
+            try:
+                chunks.append(proc.stdout.read())
+            except Exception:
+                pass
+
+        reader = threading.Thread(target=_drain, daemon=True)
+        reader.start()
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        try:
+            while True:
+                if cancel_probe():
+                    self._cancel_container_exec(proc, exec_id)
+                    reader.join(timeout=0.5)
+                    raise ModelCancelledError("Session cancelled.")
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._kill_process_tree(proc)
+                    try:
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        pass
+                    reader.join(timeout=1.0)
+                    raise subprocess.TimeoutExpired(cmd, timeout, output="".join(chunks))
+
+                try:
+                    proc.wait(timeout=min(_CANCEL_POLL_INTERVAL_S, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except (ModelCancelledError, subprocess.TimeoutExpired):
+            raise
+        except Exception:
+            self._kill_process_tree(proc)
+            raise
+
+        reader.join(timeout=1.0)
+        return proc.returncode, "".join(chunks)
+
     def execute_bash(self, command: str, timeout: float = 30.0) -> tuple[int, str]:
         """Execute a shell command inside the Docker container at /workspace."""
         if not self._container_started:
@@ -1248,21 +1330,43 @@ class DockerEnvironment(Environment):
             "-c",
             command,
         ]
+        cancel_probe = getattr(self, "_cancel_probe", None)
         try:
-            process = _run_command_process(cmd, timeout=timeout)
-            # If bash doesn't exist in the target image (e.g. alpine), fall back to sh
-            if process.returncode == 127 and "bash: not found" in (process.stdout or ""):
-                cmd[cmd.index("/bin/bash")] = "/bin/sh"
+            if callable(cancel_probe):
+                started_at = time.monotonic()
+                returncode, output = self._run_cancellable_docker_exec(
+                    cmd,
+                    exec_id=exec_id,
+                    timeout=timeout,
+                    cancel_probe=cancel_probe,
+                )
+                if returncode == 127 and "bash: not found" in output:
+                    exec_id = f"mh_{uuid.uuid4().hex[:12]}"
+                    cmd[cmd.index("-e") + 1] = f"_MH_EXEC_ID={exec_id}"
+                    cmd[cmd.index("/bin/bash")] = "/bin/sh"
+                    remaining_timeout = max(0.1, timeout - (time.monotonic() - started_at))
+                    returncode, output = self._run_cancellable_docker_exec(
+                        cmd,
+                        exec_id=exec_id,
+                        timeout=remaining_timeout,
+                        cancel_probe=cancel_probe,
+                    )
+            else:
                 process = _run_command_process(cmd, timeout=timeout)
-            output = process.stdout or ""
-            if process.returncode == 125 or (
-                process.returncode != 0 and _looks_like_docker_infra_error(output)
-            ):
+                # If bash doesn't exist in the target image (e.g. alpine), fall back to sh
+                if process.returncode == 127 and "bash: not found" in (process.stdout or ""):
+                    cmd[cmd.index("/bin/bash")] = "/bin/sh"
+                    process = _run_command_process(cmd, timeout=timeout)
+                returncode = process.returncode
+                output = process.stdout or ""
+            if returncode == 125 or (returncode != 0 and _looks_like_docker_infra_error(output)):
                 if self._confirm_container_stopped():
                     cleaned = output.rstrip()
                     marker = "[Error: Docker container is not running]"
-                    return process.returncode, f"{cleaned}\n{marker}" if cleaned else marker
-            return process.returncode, output
+                    return returncode, f"{cleaned}\n{marker}" if cleaned else marker
+            return returncode, output
+        except ModelCancelledError:
+            raise
         except subprocess.TimeoutExpired as exc:
             note = self._cleanup_timed_out_exec(exec_id)
             return _decode_timeout_output(exc, timeout, note=note)

@@ -1215,6 +1215,161 @@ class TestDockerResourceLimitsAndGuardedEnvironment(unittest.TestCase):
                 timer.cancel()
             self.assertLess(time.monotonic() - t0, 3.0)
 
+    def test_docker_execute_bash_aborts_promptly_on_cancel_probe(self):
+        """Invariant: DockerEnvironment.execute_bash honors cancel_probe, signals container exec, and preserves timeout/fallback/infra semantics."""
+        import signal
+        import subprocess
+        import sys
+        import threading
+        import time
+        from unittest.mock import MagicMock, patch
+
+        from core.environment import DockerEnvironment, GuardedEnvironment
+        from core.protocols import ModelCancelledError
+
+        def _make_docker_env() -> DockerEnvironment:
+            d_env = DockerEnvironment.__new__(DockerEnvironment)
+            d_env.container_name = "cancel_test_container"
+            d_env._container_started = True
+            d_env.workspace_dir = self.inner.workspace_dir
+            d_env.logs_dir = self.inner.logs_dir
+            d_env.allowed_read_dirs = []
+            d_env._cancel_probe = None
+            return d_env
+
+        real_popen = subprocess.Popen
+
+        # 1. Pre-cancelled probe aborts immediately before spawning docker exec.
+        d_pre = _make_docker_env()
+        guarded_pre = GuardedEnvironment(d_pre)
+        guarded_pre.set_cancel_probe(lambda: True)
+        with (
+            patch("subprocess.Popen") as mock_popen,
+            patch.object(d_pre, "signal_exec") as mock_sig,
+        ):
+            with self.assertRaises(ModelCancelledError):
+                guarded_pre.execute_bash("echo never", timeout=10.0)
+        mock_popen.assert_not_called()
+        mock_sig.assert_not_called()
+
+        # 2. Normal non-cancelled command runs and returns output with cancel_probe installed.
+        d_ok = _make_docker_env()
+        d_ok.set_cancel_probe(lambda: False)
+
+        def fake_popen_ok(cmd, **kwargs):
+            return real_popen([sys.executable, "-c", "print('docker-ok')"], **kwargs)
+
+        with patch("subprocess.Popen", side_effect=fake_popen_ok):
+            code, out = d_ok.execute_bash("echo docker-ok", timeout=5.0)
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "docker-ok")
+
+        # 3. Mid-execution cancel signals exec_id (SIGTERM -> SIGKILL when still alive),
+        #    terminates host process, and raises ModelCancelledError promptly.
+        d_mid = _make_docker_env()
+        guarded_mid = GuardedEnvironment(d_mid)
+        cancel_event = threading.Event()
+        guarded_mid.set_cancel_probe(cancel_event.is_set)
+        observed_signals: list[tuple[str, int | str]] = []
+        observed_exec_ids: list[str] = []
+
+        def fake_popen_sleep(cmd, **kwargs):
+            env_idx = cmd.index("-e") + 1
+            observed_exec_ids.append(cmd[env_idx].split("=", 1)[1])
+            return real_popen([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+
+        def fake_signal_exec(exec_id, sig=signal.SIGTERM, timeout=5.0):
+            observed_signals.append((exec_id, sig))
+            return 1
+
+        timer = threading.Timer(0.15, cancel_event.set)
+        timer.start()
+        t0 = time.monotonic()
+        try:
+            with (
+                patch("subprocess.Popen", side_effect=fake_popen_sleep),
+                patch.object(d_mid, "signal_exec", side_effect=fake_signal_exec),
+            ):
+                with self.assertRaises(ModelCancelledError):
+                    guarded_mid.execute_bash("sleep 30", timeout=30.0)
+        finally:
+            timer.cancel()
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(len(observed_exec_ids), 1)
+        self.assertEqual(
+            observed_signals,
+            [
+                (observed_exec_ids[0], signal.SIGTERM),
+                (observed_exec_ids[0], signal.SIGKILL),
+            ],
+        )
+
+        # 4. /bin/bash exit 127 ("bash: not found") falls back to /bin/sh when cancel_probe is set.
+        d_sh = _make_docker_env()
+        d_sh.set_cancel_probe(lambda: False)
+        seen_shells: list[str] = []
+
+        def fake_popen_fallback(cmd, **kwargs):
+            shell_bin = cmd[cmd.index("-c") - 1]
+            seen_shells.append(shell_bin)
+            if shell_bin == "/bin/bash":
+                return real_popen(
+                    [sys.executable, "-c", "import sys; print('bash: not found'); sys.exit(127)"],
+                    **kwargs,
+                )
+            return real_popen([sys.executable, "-c", "print('sh-fallback-ok')"], **kwargs)
+
+        with patch("subprocess.Popen", side_effect=fake_popen_fallback):
+            code_sh, out_sh = d_sh.execute_bash("echo hi", timeout=5.0)
+        self.assertEqual(seen_shells, ["/bin/bash", "/bin/sh"])
+        self.assertEqual(code_sh, 0)
+        self.assertEqual(out_sh.strip(), "sh-fallback-ok")
+
+        # 5. Timeout under cancellable mode returns exit 124 and runs _cleanup_timed_out_exec.
+        d_to = _make_docker_env()
+        d_to.set_cancel_probe(lambda: False)
+        cleanup_calls: list[str] = []
+
+        def fake_popen_to(cmd, **kwargs):
+            return real_popen([sys.executable, "-c", "import time; time.sleep(10)"], **kwargs)
+
+        with (
+            patch("subprocess.Popen", side_effect=fake_popen_to),
+            patch.object(
+                d_to,
+                "_cleanup_timed_out_exec",
+                side_effect=lambda eid: (cleanup_calls.append(eid), None)[1],
+            ),
+        ):
+            code_to, out_to = d_to.execute_bash("sleep 10", timeout=0.15)
+        self.assertEqual(code_to, 124)
+        self.assertIn("timed out", out_to)
+        self.assertEqual(len(cleanup_calls), 1)
+
+        # 6. Docker daemon exit 125 triggers _confirm_container_stopped under cancellable mode.
+        d_dead = _make_docker_env()
+        d_dead.set_cancel_probe(lambda: False)
+
+        def fake_popen_125(cmd, **kwargs):
+            return real_popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; print('Container is not running'); sys.exit(125)",
+                ],
+                **kwargs,
+            )
+
+        with (
+            patch("subprocess.Popen", side_effect=fake_popen_125),
+            patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="false\n")),
+        ):
+            code_dead, out_dead = d_dead.execute_bash("pytest", timeout=5.0)
+        self.assertEqual(code_dead, 125)
+        self.assertIn("[Error: Docker container is not running]", out_dead)
+        self.assertFalse(d_dead.is_running)
+
 
 if __name__ == "__main__":
     unittest.main()

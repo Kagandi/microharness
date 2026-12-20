@@ -70,21 +70,21 @@ class DeadlineAwareModel(Model, Protocol):
 
 
 class ModelCancelledError(RuntimeError):
-    """Raised when a cancel probe reports that the user aborted the request.
+    """Raised when a cancel probe reports that the user aborted the operation.
 
-    Raised while waiting (retry backoff) or cooperatively between chunks of an
-    active SSE stream. An unchunked blocking HTTP read cannot be interrupted
-    this way; see SPEC.md section 5.
+    Raised across in-flight HTTP requests (DNS/connect/TLS/TTFB/body/SSE reads),
+    retry/backoff waits, tool/subprocess execution, and step boundaries.
     """
 
 
 @runtime_checkable
 class CancellableModel(Model, Protocol):
-    """Can abandon a pending wait or active SSE stream when the user cancels.
+    """Can abort an in-flight request, retry wait, or active SSE stream on cancel.
 
-    The probe is invoked from the model's retry/backoff path and between SSE
-    stream lines, so it must be cheap and must not block. ``None`` disables
-    probing entirely, which is the default outside interactive sessions.
+    The probe is polled across non-blocking socket waits (``cancel_poll_interval``),
+    retry/backoff waits, and SSE stream lines, so it must be cheap and must not
+    block. ``None`` disables probing entirely, which is the default outside
+    interactive sessions.
     """
 
     def set_cancel_probe(self, probe: Callable[[], bool] | None) -> None: ...
