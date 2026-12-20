@@ -246,6 +246,17 @@ class CursesTUI:
         self.request_redraw()
         return True
 
+    def _flush_pending_osc52_writes(self) -> None:
+        """Drains worker-queued OSC 52 writes under ``_draw_lock`` without touching mouse mode."""
+        with self._terminal_action_lock:
+            pending_osc = self._pending_osc52_writes
+            self._pending_osc52_writes = []
+        if not pending_osc:
+            return
+        with self._draw_lock:
+            for sequence in pending_osc:
+                _write_terminal_control(sequence)
+
     def _flush_pending_terminal_actions(self) -> None:
         """Drains worker-queued mouse transitions and OSC 52 writes under ``_draw_lock``."""
         with self._terminal_action_lock:
@@ -283,6 +294,8 @@ class CursesTUI:
                 self._pending_mouse_mode = target
             self.request_redraw()
             return target
+        with self._terminal_action_lock:
+            self._pending_mouse_mode = None
         return self._apply_mouse_mode(target)
 
     def toggle_mouse(self, enabled: bool | None = None) -> bool:
@@ -1293,14 +1306,16 @@ class CursesTUI:
             return True
 
         if start_drag:
+            layout_version = self.state.layout_version
             pos = self._screen_to_transcript_pos(x, y)
             if pos is not None:
                 with self._sel_lock:
-                    self._sel_anchor = pos
-                    self._sel_end = pos
-                    self._sel_dragging = True
-                    self._sel_layout_version = self.state.layout_version
-                    self._sel_width = w
+                    if layout_version == self.state.layout_version:
+                        self._sel_anchor = pos
+                        self._sel_end = pos
+                        self._sel_dragging = True
+                        self._sel_layout_version = layout_version
+                        self._sel_width = w
         return True
 
     def _handle_mouse_drag(self, x: int, y: int) -> bool:
@@ -1780,7 +1795,14 @@ class CursesTUI:
         self._paste_last_was_cr = False
         self._pending_escape = ""
         self._clear_selection()
-        self._flush_pending_terminal_actions()
+        self._finish_confirm_prompt(False)
+        self._finish_secret_prompt(None)
+        if self.worker_thread and self.worker_thread.is_alive():
+            self._cancel_requested = True
+            self.worker_thread.join(timeout=5.0)
+        with self._terminal_action_lock:
+            self._pending_mouse_mode = None
+        self._flush_pending_osc52_writes()
         _write_terminal_control(BRACKETED_PASTE_DISABLE)
         if direct_sgr_mouse_enabled or self._direct_sgr_mouse_active:
             _write_terminal_control(SGR_MOUSE_DISABLE)
@@ -1791,11 +1813,6 @@ class CursesTUI:
             except curses.error:
                 pass
             self._curses_mouse_active = False
-        self._finish_confirm_prompt(False)
-        self._finish_secret_prompt(None)
-        if self.worker_thread and self.worker_thread.is_alive():
-            self._cancel_requested = True
-            self.worker_thread.join(timeout=5.0)
         _restore_termios_attrs(saved_termios)
         _reset_key_reporting()
 

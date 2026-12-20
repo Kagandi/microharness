@@ -3750,6 +3750,33 @@ class TestTUIFixesMcpCopyEscOverflow(unittest.TestCase):
             self.assertTrue(headless_tui.copy_text("hi"))
         self.assertEqual(headless_out.getvalue(), "\x1b]52;c;aGk=\x07")
 
+        # Direct UI-thread set_mouse_enabled clears any stale worker-queued transition
+        tui._pending_mouse_mode = True
+        tui._direct_sgr_mouse_active = True
+        override_out = io.StringIO()
+        with contextlib.redirect_stdout(override_out):
+            self.assertFalse(tui.set_mouse_enabled(False))
+            tui._flush_pending_terminal_actions()
+        self.assertFalse(tui.mouse_enabled)
+        self.assertFalse(tui._direct_sgr_mouse_active)
+        self.assertNotIn(SGR_MOUSE_ENABLE, override_out.getvalue())
+
+        # _restore_terminal flushes OSC 52 queued by worker during shutdown without re-enabling mouse
+        shutdown_out = io.StringIO()
+
+        def _late_copy() -> None:
+            with patch("core.tui.runner.write_clipboard_text", return_value=False):
+                tui.set_mouse_enabled(True)
+                tui.copy_text("bye")
+
+        tui.worker_thread = threading.Thread(target=_late_copy)
+        tui.worker_thread.start()
+        with contextlib.redirect_stdout(shutdown_out):
+            tui._restore_terminal(False, True, None)
+        self.assertIn("\x1b]52;c;Ynll\x07", shutdown_out.getvalue())
+        self.assertNotIn(SGR_MOUSE_ENABLE, shutdown_out.getvalue())
+        self.assertIn(SGR_MOUSE_DISABLE, shutdown_out.getvalue())
+
     def test_selection_clears_on_resize_width_change_and_end_stream(self):
         """Invariant: stale wrapped-row selections clear on KEY_RESIZE, width change, and end_stream()."""
         import curses as _curses
@@ -3799,3 +3826,16 @@ class TestTUIFixesMcpCopyEscOverflow(unittest.TestCase):
         state.end_stream()
         self.assertFalse(tui._has_selection())
         self.assertIsNone(tui._selection_bounds(width=80))
+
+        # 4. Drag start discards stale pos when layout_version bumps mid-_screen_to_transcript_pos
+        orig_screen_to_pos = tui._screen_to_transcript_pos
+
+        def _bumped_pos(x: int, y: int, *, clamp_y: bool = False):
+            pos = orig_screen_to_pos(x, y, clamp_y=clamp_y)
+            state.layout_version += 1
+            return pos
+
+        with patch.object(tui, "_screen_to_transcript_pos", side_effect=_bumped_pos):
+            tui.handle_key(f"\x1b[<0;3;{y_1based}M", lambda _: None)
+        self.assertFalse(tui._sel_dragging)
+        self.assertIsNone(tui._sel_anchor)
