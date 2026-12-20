@@ -7,7 +7,7 @@
 1. **Zero External Runtime Dependencies**: The core harness relies strictly on Python's standard library (`dataclasses`, `typing.Protocol`, `subprocess`, `urllib.request`, `pathlib`, `json`).
 2. **Strict Separation of Concerns**:
    * The **Agent Loop** (`core/loop.py`, ~40 LOC) is purely the tool-calling execution engine. It knows nothing of filesystems, benchmarks, or models.
-   * The **Harness** (`core/harness.py`) is the chassis providing workspace management, guardrails/budgets, memory compaction, telemetry/tracing, project steering, and evaluation.
+   * The **Harness** (`core/harness/`) is the chassis providing workspace management, guardrails/budgets, memory compaction, telemetry/tracing, project steering, and evaluation.
 3. **True Pluggability**: Models, Tools, Evaluators, and Compaction strategies implement clean interfaces. Any custom model or tool can be plugged in from the outside without modifying harness code or writing provider-specific subclasses.
 4. **Resilience & Pragmatism**:
    * Massive command outputs are head/tail truncated and spilled to disk.
@@ -91,7 +91,13 @@ microharness/
 │   │   ├── runtime.py          # Isolated uv/venv runtime & stdio JSON-RPC tool host
 │   │   ├── manager.py          # Plugin install, list, enable/disable, update & remove
 │   │   └── loader.py           # Component/provider loading, auth signers & CLI flag wiring
-│   └── harness.py              # Harness orchestrator (batch, CLI chat & TUI)
+│   └── harness/                # Modular Harness subpackage (orchestrator + collaborators)
+│       ├── __init__.py         # Backwards-compatible facade re-exports (`core.harness`)
+│       ├── orchestrator.py     # Thin Harness chassis (config, environment & batch execution)
+│       ├── models.py           # ModelSessionManager (model switching, context caps & auth flows)
+│       ├── tools.py            # ToolBootstrapper (plugin discovery, ToolRegistry & code-mode wiring)
+│       ├── checkpoint.py       # Checkpoint replay execution (`run_from_checkpoint`)
+│       └── interactive.py      # Interactive CommandRouter & TUI session bootstrap helpers
 ├── plugins/                    # Bundled first-party ToolProvider plugins (optional/swappable)
 │   ├── mcp/                    # Zero-dependency stdlib MCP client (stdio, Streamable HTTP & SSE)
 │   │   ├── __init__.py         # MCP client, transports & progressive/direct/code-mode tools
@@ -373,7 +379,7 @@ while not done:
 
 ---
 
-### 3.8 Telemetry, Git Patch Export & Interactive Chat (`core/tracer.py`, `core/session.py`, `core/interactive.py`, `core/harness.py`)
+### 3.8 Telemetry, Git Patch Export & Interactive Chat (`core/tracer.py`, `core/session.py`, `core/interactive.py`, `core/harness/`)
 * **Real-time Terminal Streaming**: Clean emoji indicators for Thoughts (`🧠`), Actions (`⚡`), Observations (`👁️`), Compactions (`🧹`), and User Input (`👤`).
 * **Artifact Persistence & Crash Recovery**: Every run writes:
   * `meta.json`: Lightweight (<1 KB) session index sidecar written atomically (same-directory temporary file + `os.replace`) on run start, step/title/model updates, resume/fork, and finalization (`schema_version`, `task_id`, `workspace`, `model`, `title`, `started_at`, `updated_at`, `step_count`, `finish_reason`, and `passed` when evaluated). `_describe_session()` prefers `meta.json` without opening `trace.json` or `trajectory.jsonl`, enabling fast `/resume` and ACP `session/list` discovery with transparent fallback on missing or corrupt sidecars.
@@ -424,7 +430,7 @@ while not done:
 
 ---
 
-### 3.10 Prompt Caching Economics & Dynamic TTL Architecture (`core/config.py`, `core/model.py`, `core/usage.py`, `core/harness.py`)
+### 3.10 Prompt Caching Economics & Dynamic TTL Architecture (`core/config.py`, `core/model.py`, `core/usage.py`, `core/harness/`)
 Modern coding agent transcripts regularly start at **25,000 to 60,000+ tokens** on step 1 due to extensive system instructions, `AGENTS.md` conventions, tool schemas, skills, git history, and directory trees. Because Anthropic/OpenRouter caching triggers at just **1,024 tokens**, every coding turn operates in high-stakes context territory.
 
 #### 1. Provider Cache Tiers & Breakeven Economics

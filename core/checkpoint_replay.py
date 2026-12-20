@@ -13,9 +13,9 @@ import re
 import shutil
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from core.defaults import get_default
 from core.environment import (
@@ -24,7 +24,10 @@ from core.environment import (
     validate_read_only_bash,
 )
 from core.session import _read_jsonl_steps, reconstruct_messages_from_steps
-from core.types import render_content_text
+from core.types import Message, Task, render_content_text
+
+if TYPE_CHECKING:
+    from core.memory import Memory
 
 WORKSPACE_SNAPSHOT_DIRNAME = "workspace_snapshot"
 STEP_SNAPSHOTS_DIRNAME = "step_snapshots"
@@ -955,3 +958,88 @@ def make_leak_guard_handler(
         return not bash_references_outside_workspace(detail, workspace, extra_markers=extra_markers)
 
     return _handler
+
+
+def parse_subagent_finish_reason(exit_code: int, output: str) -> str:
+    """Extracts a normalized finish reason from a subagent replay invocation."""
+    if exit_code == 0:
+        return "completed"
+    match = re.match(r"^\[Subagent:[^\]]+\]\s*\(([^\s)]+)\s+in\b", (output or "").strip())
+    if match:
+        reason = match.group(1).strip()
+        if reason:
+            return reason
+    return "error"
+
+
+def resolve_checkpoint_task(
+    checkpoint: RunCheckpoint,
+    task: Task | None,
+    *,
+    default_require_finish_tool: bool = False,
+) -> Task:
+    """Resolves the effective :class:`Task` to execute on top of ``checkpoint``."""
+    if task is None:
+        return Task(
+            id=checkpoint.task_id,
+            instruction=checkpoint.instruction,
+            require_finish_tool=default_require_finish_tool,
+        )
+    resolved = replace(task, initial_files=dict(task.initial_files))
+    if not (resolved.instruction or "").strip():
+        resolved.instruction = checkpoint.instruction
+    return resolved
+
+
+def restore_parent_checkpoint_memory(
+    memory: Memory,
+    checkpoint: RunCheckpoint,
+    followup_instruction: str | None,
+) -> int:
+    """Restores parent conversation messages from ``checkpoint`` and returns the next step index."""
+    if checkpoint.messages:
+        restored = [Message.from_dict(dict(m)) for m in checkpoint.messages]
+        memory.restore_messages(restored, refresh_system_prompt=memory.system_prompt)
+    clean_followup = (followup_instruction or "").strip()
+    if clean_followup:
+        memory.add_user(clean_followup)
+    elif memory.messages and memory.messages[-1].role == "assistant":
+        memory.add_user(DEFAULT_CONTINUATION_PROMPT)
+    if checkpoint.from_step is not None:
+        return checkpoint.from_step + 1
+    return max(1, checkpoint.total_steps + 1)
+
+
+def build_subagent_replay_task(
+    base_instruction: str,
+    followup_instruction: str | None,
+) -> str:
+    """Combines a checkpoint's base task instruction with an optional follow-up instruction."""
+    base_inst = (base_instruction or "").strip()
+    clean_followup = (followup_instruction or "").strip()
+    if clean_followup and base_inst:
+        return f"{base_inst}\n\nFollow-up instruction:\n{clean_followup}"
+    return clean_followup or base_inst
+
+
+def build_checkpoint_tracer_metadata(
+    checkpoint: RunCheckpoint,
+    *,
+    agent_name: str,
+    workspace_source: str,
+    followup_instruction: str | None,
+) -> dict[str, Any]:
+    """Builds the structured ``tracer.checkpoint_metadata`` lineage payload."""
+    clean_followup = (followup_instruction or "").strip()
+    return {
+        "source_run_dir": str(checkpoint.run_dir),
+        "task_id": checkpoint.task_id,
+        "from_step": checkpoint.from_step,
+        "agent": agent_name,
+        "workspace_mode": checkpoint.workspace_reconstruction_mode,
+        "workspace_source": workspace_source,
+        "source_passed": checkpoint.source_passed,
+        "source_score": checkpoint.source_score,
+        "source_finish_reason": checkpoint.source_finish_reason,
+        "followup_instruction": clean_followup if clean_followup else None,
+    }

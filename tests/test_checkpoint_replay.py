@@ -1055,5 +1055,128 @@ class TestCheckpointReplayCli(unittest.TestCase):
             self.assertEqual(csv_rows[0]["replay_agent"], "parent")
 
 
+class TestCheckpointReplayExecutionHelpers(unittest.TestCase):
+    def test_parse_subagent_finish_reason(self):
+        from core.checkpoint_replay import parse_subagent_finish_reason
+
+        self.assertEqual(parse_subagent_finish_reason(0, "anything"), "completed")
+        self.assertEqual(
+            parse_subagent_finish_reason(1, "[Subagent:review-fix] (cost_limit in 4 steps)"),
+            "cost_limit",
+        )
+        self.assertEqual(
+            parse_subagent_finish_reason(1, "[Subagent:worker] (max_steps_exceeded in 10 steps)"),
+            "max_steps_exceeded",
+        )
+        self.assertEqual(parse_subagent_finish_reason(1, "unstructured error"), "error")
+        self.assertEqual(parse_subagent_finish_reason(2, ""), "error")
+
+    def test_resolve_checkpoint_task_defaults_and_isolation(self):
+        from core.checkpoint_replay import RunCheckpoint, resolve_checkpoint_task
+        from core.types import Task
+
+        cp = RunCheckpoint(
+            task_id="cp_task",
+            instruction="Original task instruction",
+            patch_diff=None,
+            run_dir=Path("/tmp/fake_run"),
+        )
+        default_task = resolve_checkpoint_task(cp, None, default_require_finish_tool=True)
+        self.assertEqual(default_task.id, "cp_task")
+        self.assertEqual(default_task.instruction, "Original task instruction")
+        self.assertTrue(default_task.require_finish_tool)
+
+        caller_files = {"a.py": "x = 1\n"}
+        override = Task(id="custom_id", instruction="   ", initial_files=caller_files)
+        resolved = resolve_checkpoint_task(cp, override, default_require_finish_tool=False)
+        self.assertEqual(resolved.id, "custom_id")
+        self.assertEqual(resolved.instruction, "Original task instruction")
+        resolved.initial_files["b.py"] = "y = 2\n"
+        self.assertEqual(caller_files, {"a.py": "x = 1\n"})
+
+    def test_restore_parent_checkpoint_memory_and_step_calculation(self):
+        from core.checkpoint_replay import (
+            DEFAULT_CONTINUATION_PROMPT,
+            RunCheckpoint,
+            restore_parent_checkpoint_memory,
+        )
+        from core.memory import Memory
+
+        cp = RunCheckpoint(
+            task_id="t_mem",
+            instruction="Solve",
+            patch_diff=None,
+            run_dir=Path("/tmp/fake_run"),
+            from_step=3,
+            total_steps=7,
+            messages=(
+                {"role": "system", "content": "old sys"},
+                {"role": "user", "content": "Solve"},
+                {"role": "assistant", "content": "Partial answer"},
+            ),
+        )
+        mem = Memory(system_prompt="new sys", user_prompt="Solve")
+        next_step = restore_parent_checkpoint_memory(mem, cp, followup_instruction=None)
+        self.assertEqual(next_step, 4)
+        self.assertEqual(mem.messages[0].content, "new sys")
+        self.assertEqual(mem.messages[-1].role, "user")
+        self.assertEqual(mem.messages[-1].content, DEFAULT_CONTINUATION_PROMPT)
+
+        cp_end = RunCheckpoint(
+            task_id="t_end",
+            instruction="Solve",
+            patch_diff=None,
+            run_dir=Path("/tmp/fake_run"),
+            from_step=None,
+            total_steps=5,
+            messages=cp.messages,
+        )
+        mem2 = Memory(system_prompt="sys2", user_prompt="Solve")
+        next_step2 = restore_parent_checkpoint_memory(mem2, cp_end, followup_instruction="Try B")
+        self.assertEqual(next_step2, 6)
+        self.assertEqual(mem2.messages[-1].content, "Try B")
+
+    def test_build_subagent_replay_task_and_tracer_metadata(self):
+        from core.checkpoint_replay import (
+            RunCheckpoint,
+            build_checkpoint_tracer_metadata,
+            build_subagent_replay_task,
+        )
+
+        self.assertEqual(build_subagent_replay_task("Base", None), "Base")
+        self.assertEqual(build_subagent_replay_task("", "Only followup"), "Only followup")
+        self.assertEqual(
+            build_subagent_replay_task("Base", "Extra"),
+            "Base\n\nFollow-up instruction:\nExtra",
+        )
+
+        cp = RunCheckpoint(
+            task_id="t_meta",
+            instruction="Base",
+            patch_diff=None,
+            run_dir=Path("/tmp/run_1"),
+            from_step=2,
+            workspace_reconstruction_mode="mid_run_replay_edits",
+            source_passed=False,
+            source_score=0.5,
+            source_finish_reason="max_steps_exceeded",
+        )
+        meta = build_checkpoint_tracer_metadata(
+            cp,
+            agent_name="review-fix",
+            workspace_source="mid_run_replay_edits",
+            followup_instruction="   ",
+        )
+        self.assertEqual(meta["source_run_dir"], "/tmp/run_1")
+        self.assertEqual(meta["task_id"], "t_meta")
+        self.assertEqual(meta["from_step"], 2)
+        self.assertEqual(meta["agent"], "review-fix")
+        self.assertEqual(meta["workspace_source"], "mid_run_replay_edits")
+        self.assertEqual(meta["source_passed"], False)
+        self.assertEqual(meta["source_score"], 0.5)
+        self.assertEqual(meta["source_finish_reason"], "max_steps_exceeded")
+        self.assertIsNone(meta["followup_instruction"])
+
+
 if __name__ == "__main__":
     unittest.main()
