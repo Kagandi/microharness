@@ -235,6 +235,13 @@ def _connect_socket(
     raise urllib.error.URLError(OSError(f"Could not connect to {host}:{port}"))
 
 
+def _default_ssl_context() -> ssl.SSLContext:
+    """Builds a default TLS client context enforcing TLS 1.2 or newer."""
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
 def _wrap_tls_socket(
     raw_sock: socket.socket,
     *,
@@ -246,7 +253,7 @@ def _wrap_tls_socket(
     ssl_context: ssl.SSLContext | None = None,
 ) -> ssl.SSLSocket:
     """Wraps ``raw_sock`` with TLS and performs a non-blocking cancellable handshake."""
-    ctx = ssl_context or ssl.create_default_context()
+    ctx = ssl_context or _default_ssl_context()
     op_deadline = time.monotonic() + max(0.0, timeout)
     ssl_sock = ctx.wrap_socket(
         raw_sock,

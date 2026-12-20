@@ -1849,6 +1849,15 @@ class TestCancellableHttpTransport(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2.0)
 
+    def test_default_ssl_context_enforces_tls_1_2_minimum(self):
+        """Invariant: default TLS client context disallows TLSv1 / TLSv1.1 (minimum TLSv1.2)."""
+        import ssl
+
+        from core.http_transport import _default_ssl_context
+
+        ctx = _default_ssl_context()
+        self.assertGreaterEqual(ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+
     def test_tls_handshake_stall_aborts_promptly_on_cancel_probe(self):
         """Invariant: cancel_probe aborts a stalled TLS handshake in <0.5s."""
         import time
