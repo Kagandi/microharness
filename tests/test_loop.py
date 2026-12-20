@@ -1060,5 +1060,121 @@ class TestAgentLoopParallelBatches(unittest.TestCase):
         self.assertEqual(trace.tool_results[0]["output"], "ok")
 
 
+class TestAuditLoopFixes(unittest.TestCase):
+    def test_partition_serializes_subagent_in_ask_mode_and_respects_call_parallel_safety(self):
+        """Invariant: subagent is serialized in ask mode, and write-capable subagent calls are
+        never batched alongside read tools even in auto mode."""
+        from core.environment import Environment, GuardedEnvironment
+
+        class _CallAwareSubagent:
+            name = "subagent"
+            parallel_safe = True
+            modifies_files = False
+            terminates_loop = False
+            description = "subagent"
+            parameters = {"type": "object", "properties": {}}
+
+            def is_call_parallel_safe(self, arguments):
+                return isinstance(arguments, dict) and arguments.get("agent") in (
+                    "explore",
+                    "reviewer",
+                )
+
+            def execute(self, **kwargs):
+                return 0, "ok"
+
+        class _ReadTool:
+            name = "read_file"
+            parallel_safe = True
+            modifies_files = False
+            terminates_loop = False
+            description = "read"
+            parameters = {"type": "object", "properties": {}}
+
+            def execute(self, **kwargs):
+                return 0, "ok"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_env = Environment(workspace_dir=root / "ws", logs_dir=root / "logs")
+            ask_env = GuardedEnvironment(base_env, mode="ask", confirm_handler=lambda a, d: True)
+            auto_env = GuardedEnvironment(base_env, mode="auto")
+
+            for env, expect_explore_parallel in ((ask_env, False), (auto_env, True)):
+                reg = ToolRegistry(env=env)
+                reg.register(_ReadTool())
+                reg.register(_CallAwareSubagent())
+                loop = AgentLoop(
+                    model=MockModel([]),
+                    memory=Memory(system_prompt="sys", user_prompt="test"),
+                    tools=reg,
+                )
+                read_call = ToolCall(id="r1", name="read_file", arguments={"path": "a.py"})
+                explore_call = ToolCall(
+                    id="s1", name="subagent", arguments={"agent": "explore", "task": "scan"}
+                )
+                worker_call = ToolCall(
+                    id="s2", name="subagent", arguments={"agent": "worker", "task": "edit"}
+                )
+                review_fix_call = ToolCall(
+                    id="s3", name="subagent", arguments={"agent": "review-fix", "task": "fix"}
+                )
+
+                batches_ro = loop._partition_tool_calls([read_call, explore_call], env)
+                if expect_explore_parallel:
+                    self.assertEqual(len(batches_ro), 1)
+                    self.assertTrue(batches_ro[0].parallel)
+                else:
+                    self.assertEqual(len(batches_ro), 2)
+                    self.assertFalse(batches_ro[0].parallel)
+                    self.assertFalse(batches_ro[1].parallel)
+
+                batches_rw = loop._partition_tool_calls(
+                    [read_call, worker_call, explore_call, review_fix_call], env
+                )
+                self.assertEqual([b.parallel for b in batches_rw], [False, False, False, False])
+                self.assertEqual(
+                    [[c.id for c in b.calls] for b in batches_rw],
+                    [["r1"], ["s2"], ["s1"], ["s3"]],
+                )
+
+    def test_paths_overlap_detects_hardlinks_case_aliases_and_keeps_disjoint_new_files(self):
+        """Invariant: _paths_overlap catches hard links and case-insensitive aliases without
+        falsely overlapping a new file against a sibling existing subdirectory file."""
+        import os
+        from unittest import mock
+
+        from core.loop import _paths_overlap
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target.py"
+            target.write_text("x = 1\n", encoding="utf-8")
+            hardlink = root / "hardlink.py"
+            os.link(target, hardlink)
+            existing_dir = root / "pkg"
+            existing_dir.mkdir()
+            existing_sub = existing_dir / "mod.py"
+            existing_sub.write_text("y = 2\n", encoding="utf-8")
+
+            self.assertTrue(_paths_overlap(hardlink, [target]))
+            self.assertFalse(_paths_overlap(root / "new_a.py", [existing_sub]))
+            self.assertTrue(_paths_overlap(existing_dir, [existing_sub]))
+
+            # Simulate case-insensitive filesystem (e.g. macOS APFS / Windows) portably on Linux too.
+            with mock.patch("core.loop._is_case_insensitive_dir", return_value=True):
+                self.assertTrue(_paths_overlap(root / "Foo.py", [root / "foo.py"]))
+                self.assertTrue(_paths_overlap(root / "DIR" / "a.py", [root / "dir" / "A.py"]))
+                self.assertTrue(_paths_overlap(root / "dir", [root / "DIR" / "nested.py"]))
+                self.assertFalse(_paths_overlap(root / "foo.py", [root / "bar.py"]))
+
+            # On a case-sensitive filesystem, distinct-case non-existent names remain disjoint.
+            with (
+                mock.patch("core.loop._is_case_insensitive_dir", return_value=False),
+                mock.patch("core.loop.os.path.normcase", side_effect=lambda s: s),
+            ):
+                self.assertFalse(_paths_overlap(root / "NewA.py", [root / "newa.py"]))
+
+
 if __name__ == "__main__":
     unittest.main()

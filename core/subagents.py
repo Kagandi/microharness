@@ -33,7 +33,7 @@ from core.config import (
 )
 from core.discovery import discover_resources
 from core.environment import Environment, ReadOnlyEnvironment
-from core.loop import AgentLoop
+from core.loop import AgentLoop, _requires_interactive_confirmation
 from core.memory import Memory
 from core.prompts import DEFAULT_SYSTEM_PROMPT, build_system_prompt
 from core.protocols import (
@@ -664,6 +664,8 @@ class _ChildExecutionContext:
     child_budget_usd: float | None
     committed_before_child: float
     child_start_cost: float | None
+    prev_status_reporter: Callable[[str], None] | None = None
+    status_reporter_propagated: bool = False
 
     def compute_cost(self) -> float | None:
         stats = (
@@ -810,6 +812,35 @@ class SubagentTool:
         self.total_cost_usd: float = 0.0
         self.has_reported_cost: bool = False
 
+    def is_call_parallel_safe(self, arguments: Mapping[str, Any] | None) -> bool:
+        """Returns True only when a ``subagent`` call targets read-only preset(s)."""
+        if not isinstance(arguments, Mapping) or "_raw_arguments" in arguments:
+            return False
+        tasks = arguments.get("tasks")
+        if tasks is not None:
+            if not isinstance(tasks, list) or not tasks:
+                return False
+            for item in tasks:
+                if not isinstance(item, Mapping):
+                    return False
+                raw_agent = item.get("agent")
+                if raw_agent is None:
+                    raw_agent = "worker"
+                if not isinstance(raw_agent, str):
+                    return False
+                spec, _ = self._resolve_agent(raw_agent)
+                if spec is None or self._is_write_capable(spec):
+                    return False
+            return True
+
+        raw_agent = arguments.get("agent")
+        if raw_agent is None:
+            raw_agent = "worker"
+        if not isinstance(raw_agent, str):
+            return False
+        spec, _ = self._resolve_agent(raw_agent)
+        return spec is not None and not self._is_write_capable(spec)
+
     def execute(
         self,
         task: str = "",
@@ -883,8 +914,11 @@ class SubagentTool:
                 "or use read-only presets (e.g. 'explore', 'reviewer') for parallel `tasks`.",
             )
 
-        with ThreadPoolExecutor(max_workers=min(len(normalized_items), 4)) as pool:
-            results = list(pool.map(lambda kw: self._run_single(**kw), normalized_items))
+        if _requires_interactive_confirmation(self.env):
+            results = [self._run_single(**kw) for kw in normalized_items]
+        else:
+            with ThreadPoolExecutor(max_workers=min(len(normalized_items), 4)) as pool:
+                results = list(pool.map(lambda kw: self._run_single(**kw), normalized_items))
 
         overall_exit = 0 if all(code == 0 for code, _ in results) else 1
         combined = "\n\n---\n\n".join(output for _, output in results)
@@ -1199,6 +1233,10 @@ class SubagentTool:
         parent_probe = getattr(parent_model, "_cancel_probe", None)
         if isinstance(child_model, CancellableModel) and callable(parent_probe):
             child_model.set_cancel_probe(parent_probe)
+        parent_reporter = getattr(parent_model, "_status_reporter", None)
+        child_setter = getattr(child_model, "set_status_reporter", None)
+        if callable(parent_reporter) and callable(child_setter):
+            child_setter(parent_reporter)
 
     def _prepare_child_context(
         self,
@@ -1288,6 +1326,12 @@ class SubagentTool:
             model=child_model_name if isinstance(child_model_name, str) else None,
         )
         parent_deadline = getattr(parent_model, "deadline", None)
+        prev_status_reporter = getattr(child_model, "_status_reporter", None)
+        status_reporter_propagated = (
+            child_model is not parent_model
+            and callable(getattr(parent_model, "_status_reporter", None))
+            and callable(getattr(child_model, "set_status_reporter", None))
+        )
         self._propagate_model_controls(parent_model, child_model, parent_deadline)
 
         child_start_cost = (
@@ -1310,6 +1354,8 @@ class SubagentTool:
             child_budget_usd=child_budget_usd,
             committed_before_child=committed_before_child,
             child_start_cost=child_start_cost,
+            prev_status_reporter=prev_status_reporter,
+            status_reporter_propagated=status_reporter_propagated,
         )
         return ctx, None
 
@@ -1373,6 +1419,10 @@ class SubagentTool:
                         ctx.child_model.set_deadline(None)
                     if isinstance(ctx.child_model, CancellableModel):
                         ctx.child_model.set_cancel_probe(None)
+                    if ctx.status_reporter_propagated:
+                        child_setter = getattr(ctx.child_model, "set_status_reporter", None)
+                        if callable(child_setter):
+                            child_setter(ctx.prev_status_reporter)
                 if self.on_file_modified is not None:
                     for path in sorted(ctx.child_memory.modified_files):
                         self.on_file_modified(path)

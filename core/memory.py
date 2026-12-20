@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
@@ -43,6 +44,7 @@ COMPACTION_SUMMARY_HEADER = "[Context Compaction Summary]"
 COMPACTION_BRIDGE_CONTENT = "[Earlier context compacted — see summary below.]"
 COMPACTION_CONTINUE_CONTENT = "[Continue from the compacted summary above.]"
 TOOL_TOMBSTONE_PREFIX = "[Tool output pruned"
+TOOL_IMAGE_MESSAGE_PREFIX = "Image(s) returned by tool call"
 _REASONING_TAG_RE = re.compile(r"<(think|thinking)>.*?</\1>\s*", flags=re.DOTALL)
 _ERROR_LINE_RE = re.compile(
     r"(error|exception|traceback|failed|assertionerror|permissionerror|filenotfounderror|exit code\s+[1-9])",
@@ -402,9 +404,34 @@ class HeuristicCompactor:
             rendered = _render()
 
         if len(rendered) > budget_chars:
-            rendered = rendered[: budget_chars - 3].rstrip() + "..."
+            if budget_chars <= 3:
+                rendered = rendered[: max(0, budget_chars)]
+            else:
+                rendered = rendered[: budget_chars - 3].rstrip() + "..."
 
         return Message(role="user", content=rendered)
+
+
+def _is_tool_image_followup(msg: Message) -> bool:
+    """Returns True when ``msg`` is a synthetic user message carrying tool-returned images."""
+    if msg.role != "user" or not isinstance(msg.content, list):
+        return False
+    if not any(isinstance(part, dict) and is_image_part(part) for part in msg.content):
+        return False
+    text = render_content_text(msg.content)
+    return text.startswith(f"{TOOL_IMAGE_MESSAGE_PREFIX}(s):") or text.startswith(
+        f"{TOOL_IMAGE_MESSAGE_PREFIX}:"
+    )
+
+
+def _is_attached_tool_image_followup(messages: Sequence[Message], idx: int) -> bool:
+    """Returns True when ``messages[idx]`` is a tool-image follow-up attached to tool results."""
+    if idx <= 0 or not _is_tool_image_followup(messages[idx]):
+        return False
+    prev = idx - 1
+    while prev >= 0 and _is_tool_image_followup(messages[prev]):
+        prev -= 1
+    return prev >= 0 and messages[prev].role == "tool"
 
 
 def _validate_ratio(value: Any, name: str) -> float:
@@ -677,7 +704,7 @@ class Memory:
         for idx, msg in enumerate(messages):
             if msg.role == "assistant":
                 last_assistant_idx = idx
-            elif msg.role == "user":
+            elif msg.role == "user" and not _is_attached_tool_image_followup(messages, idx):
                 last_user_idx = idx
 
         if last_assistant_idx is None:
@@ -784,6 +811,15 @@ class Memory:
 
         if not force:
             orig_tool_contents = [(msg, msg.content) for msg in middle_slice if msg.role == "tool"]
+            orig_assistant_states = [
+                (
+                    msg,
+                    copy.deepcopy(msg.content),
+                    copy.deepcopy(msg.extra_fields) if msg.extra_fields is not None else None,
+                )
+                for msg in self.messages[prefix_len:]
+                if msg.role == "assistant"
+            ]
             reasoning_pruned = self._prune_stale_reasoning(self.messages[prefix_len:])
             tools_pruned = self._soft_prune_tool_outputs(middle_slice)
             tier1_changed = reasoning_pruned or tools_pruned
@@ -800,9 +836,13 @@ class Memory:
                     self._last_compaction_tier = 1
                 return tier1_changed
 
-            # Restore pre-Tier-1 tool outputs so Tier 2 summarizes full observations.
+            # Restore pre-Tier-1 tool outputs and pruned assistant state so Tier 2 summarizes
+            # full turns and leaves memory unchanged if the compactor fails.
             for msg, orig_content in orig_tool_contents:
                 msg.content = orig_content
+            for msg, orig_content, orig_extra_fields in orig_assistant_states:
+                msg.content = orig_content
+                msg.extra_fields = orig_extra_fields
         elif not has_compaction_work:
             pruned = self._prune_stale_reasoning(recent_slice)
             if pruned:
@@ -838,26 +878,31 @@ class Memory:
     def drop_incomplete_tool_turn(self) -> int:
         """Removes a trailing assistant turn whose tool results were never recorded.
 
-        An interruption between recording the assistant message and appending its
-        tool results leaves a tool_call with no matching tool message, which
-        chat-completions APIs reject. Returns the number of messages removed.
+        Only scans backward through trailing ``tool`` messages (and any attached
+        tool-image follow-up ``user`` messages) to reach the immediately preceding
+        ``assistant(tool_calls=...)`` turn. Never scans past an intervening normal
+        ``user`` prompt or non-tool ``assistant`` turn, so later completed turns
+        are never wiped. Returns the number of messages removed.
         """
-        last_assistant = None
-        for i in range(len(self.messages) - 1, -1, -1):
-            if self.messages[i].role == "assistant" and self.messages[i].tool_calls:
-                last_assistant = i
-                break
-        if last_assistant is None:
+        idx = len(self.messages) - 1
+        while idx >= 0:
+            msg = self.messages[idx]
+            if msg.role == "tool":
+                idx -= 1
+                continue
+            if _is_attached_tool_image_followup(self.messages, idx):
+                idx -= 1
+                continue
+            if msg.role == "assistant" and msg.tool_calls:
+                answered = {m.tool_call_id for m in self.messages[idx + 1 :] if m.role == "tool"}
+                expected = {tc.id for tc in msg.tool_calls}
+                if expected <= answered:
+                    return 0
+                removed = len(self.messages) - idx
+                del self.messages[idx:]
+                return removed
             return 0
-
-        answered = {m.tool_call_id for m in self.messages[last_assistant + 1 :] if m.role == "tool"}
-        expected = {tc.id for tc in (self.messages[last_assistant].tool_calls or [])}
-        if expected <= answered:
-            return 0
-
-        removed = len(self.messages) - last_assistant
-        del self.messages[last_assistant:]
-        return removed
+        return 0
 
     def get_messages(self) -> list[Message]:
         return list(self.messages)

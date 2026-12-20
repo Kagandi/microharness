@@ -2316,6 +2316,122 @@ class TestGenericHooks(unittest.TestCase):
         self.assertIn("[Post-edit diagnostics]", out_t)
         self.assertIn("expected package, found BAD_GO", out_t)
 
+    def test_review_loop_guard_blocks_parallel_toctou_burst(self):
+        """Invariant: concurrent PRE_TOOL review calls reserve slots atomically so max_per_turn=2
+        allows exactly 2 and blocks the 3rd and 4th."""
+        import threading
+
+        from core.hooks import HookContext, make_review_loop_guard_hook
+
+        hook = make_review_loop_guard_hook(max_per_turn=2)
+        mem = Memory(system_prompt="sys", user_prompt="Implement feature")
+        state: dict = {}
+        hook.fn(HookContext(event=PRE_TURN, memory=mem, state=state))
+
+        barrier = threading.Barrier(4)
+        decisions: list[bool] = []
+        dec_lock = threading.Lock()
+
+        def _invoke() -> None:
+            barrier.wait(timeout=5)
+            d = hook.fn(
+                HookContext(
+                    event=PRE_TOOL,
+                    tool_name="subagent",
+                    tool_args={"agent": "reviewer", "task": "review"},
+                    memory=mem,
+                    state=state,
+                )
+            )
+            with dec_lock:
+                decisions.append(bool(d is not None and d.block))
+
+        threads = [threading.Thread(target=_invoke) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+
+        self.assertEqual(decisions.count(False), 2)
+        self.assertEqual(decisions.count(True), 2)
+
+        # Failed review releases its reservation so a retry is allowed.
+        hook.fn(
+            HookContext(
+                event=POST_TOOL,
+                tool_name="subagent",
+                tool_args={"agent": "reviewer", "task": "review"},
+                exit_code=1,
+                memory=mem,
+                state=state,
+            )
+        )
+        retry = hook.fn(
+            HookContext(
+                event=PRE_TOOL,
+                tool_name="subagent",
+                tool_args={"agent": "reviewer", "task": "review"},
+                memory=mem,
+                state=state,
+            )
+        )
+        self.assertIsNone(retry)
+
+        # New turn clears both completed count and in-flight reservations.
+        hook.fn(HookContext(event=PRE_TURN, memory=mem, state=state))
+        self.assertEqual(state["review_loop_guard"]["in_flight"], 0)
+        self.assertEqual(state["review_loop_guard"]["reviews_in_turn"], 0)
+
+    def test_finish_review_hook_serializes_patch_digest_and_state_updates(self):
+        """Invariant: concurrent finish_review_gate hook calls serialize get_git_patch() access
+        and preserve review counts without lost updates."""
+        import threading
+        import time
+
+        from core.hooks import FINISH_REVIEW_HOOK_NAME, HookContext, make_finish_review_hook
+
+        active = 0
+        max_active = 0
+        counter_lock = threading.Lock()
+
+        class _PatchEnv:
+            def get_git_patch(self) -> str:
+                nonlocal active, max_active
+                with counter_lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                time.sleep(0.02)
+                with counter_lock:
+                    active -= 1
+                return "diff --git a/x b/x\n"
+
+        hook = make_finish_review_hook()
+        env = _PatchEnv()
+        state: dict = {}
+        barrier = threading.Barrier(4)
+
+        def _post() -> None:
+            barrier.wait(timeout=5)
+            hook.fn(
+                HookContext(
+                    event=POST_TOOL,
+                    env=env,
+                    tool_name="subagent",
+                    tool_args={"agent": "review-fix", "task": "review"},
+                    exit_code=0,
+                    state=state,
+                )
+            )
+
+        threads = [threading.Thread(target=_post) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+
+        self.assertEqual(max_active, 1)
+        self.assertEqual(state[FINISH_REVIEW_HOOK_NAME]["reviews"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

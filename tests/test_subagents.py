@@ -1605,6 +1605,152 @@ class TestSubagentInteractiveAndTUI(unittest.TestCase):
             self.assertIn("cost_limit in 0 step(s)", out)
             self.assertIn("Spend budget exhausted", out)
 
+    def test_is_call_parallel_safe_only_allows_read_only_subagents(self):
+        """Invariant: SubagentTool.is_call_parallel_safe returns True only for read-only presets."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = Environment(workspace_dir=root / "ws", logs_dir=root / "logs")
+            tool = SubagentTool(
+                env=env,
+                parent_registry=ToolRegistry(env=env),
+                subagents=discover_subagents(root / "ws", None),
+                model_getter=lambda: MockModel([]),
+            )
+            self.assertTrue(tool.is_call_parallel_safe({"agent": "explore", "task": "a"}))
+            self.assertTrue(tool.is_call_parallel_safe({"agent": "reviewer", "task": "a"}))
+            self.assertTrue(
+                tool.is_call_parallel_safe(
+                    {
+                        "tasks": [
+                            {"agent": "explore", "task": "a"},
+                            {"agent": "reviewer", "task": "b"},
+                        ]
+                    }
+                )
+            )
+            self.assertFalse(tool.is_call_parallel_safe({"agent": "worker", "task": "a"}))
+            self.assertFalse(tool.is_call_parallel_safe({"agent": "review-fix", "task": "a"}))
+            self.assertFalse(tool.is_call_parallel_safe({"task": "default is worker"}))
+            self.assertFalse(
+                tool.is_call_parallel_safe(
+                    {"tasks": [{"agent": "explore", "task": "a"}, {"agent": "worker", "task": "b"}]}
+                )
+            )
+            self.assertFalse(
+                tool.is_call_parallel_safe({"agent": "explore", "_raw_arguments": "{}"})
+            )
+            self.assertFalse(tool.is_call_parallel_safe({"tasks": []}))
+            self.assertFalse(tool.is_call_parallel_safe({"agent": "does-not-exist", "task": "a"}))
+
+    def test_run_parallel_serializes_when_env_requires_interactive_ask(self):
+        """Invariant: SubagentTool._run_parallel runs sequentially in interactive ask mode."""
+        import threading
+        import time
+
+        from core.environment import GuardedEnvironment
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_env = Environment(workspace_dir=root / "ws", logs_dir=root / "logs")
+            ask_env = GuardedEnvironment(base_env, mode="ask", confirm_handler=lambda a, d: True)
+            auto_env = GuardedEnvironment(base_env, mode="auto")
+
+            for env, expect_max_active in ((ask_env, 1), (auto_env, 2)):
+                active = 0
+                max_active = 0
+                lock = threading.Lock()
+                both_entered = threading.Event()
+
+                tool = SubagentTool(
+                    env=env,
+                    parent_registry=ToolRegistry(env=env),
+                    subagents=discover_subagents(root / "ws", None),
+                    model_getter=lambda: MockModel([]),
+                )
+
+                def _fake_run_single(**kwargs):
+                    nonlocal active, max_active
+                    with lock:
+                        active += 1
+                        max_active = max(max_active, active)
+                        if active >= 2:
+                            both_entered.set()
+                    if env is auto_env:
+                        both_entered.wait(timeout=1.0)
+                    else:
+                        time.sleep(0.05)
+                    with lock:
+                        active -= 1
+                    return 0, f"done:{kwargs['task']}"
+
+                tool._run_single = _fake_run_single  # type: ignore[method-assign]
+                code, out = tool.execute(
+                    tasks=[
+                        {"agent": "explore", "task": "t1"},
+                        {"agent": "explore", "task": "t2"},
+                    ]
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual(out, "done:t1\n\n---\n\ndone:t2")
+                self.assertEqual(max_active, expect_max_active)
+
+    def test_propagate_and_restore_status_reporter_on_child_model(self):
+        """Invariant: child model receives parent _status_reporter and restores prior value in finally."""
+
+        class _ReporterModel(MockModel):
+            def __init__(self, script):
+                super().__init__(script)
+                self._status_reporter = None
+
+            def set_status_reporter(self, reporter):
+                self._status_reporter = reporter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = Environment(workspace_dir=root / "ws", logs_dir=root / "logs")
+            parent_events = []
+            prev_child_events = []
+
+            def _parent_reporter(msg: str) -> None:
+                parent_events.append(msg)
+
+            def _prev_child_reporter(msg: str) -> None:
+                prev_child_events.append(msg)
+
+            parent_model = _ReporterModel([])
+            parent_model.set_status_reporter(_parent_reporter)
+            child_model = _ReporterModel([("ok", [])])
+            child_model.set_status_reporter(_prev_child_reporter)
+
+            seen_inside = []
+            orig_generate = child_model.generate
+
+            def _recording_generate(messages, tools):
+                seen_inside.append(child_model._status_reporter)
+                if child_model._status_reporter is not None:
+                    child_model._status_reporter("429 retry notice")
+                return orig_generate(messages, tools)
+
+            child_model.generate = _recording_generate  # type: ignore[method-assign]
+
+            tool = SubagentTool(
+                env=env,
+                parent_registry=ToolRegistry(env=env),
+                subagents=discover_subagents(root / "ws", None),
+                model_getter=lambda: parent_model,
+                run_dir_getter=lambda: root / "runs",
+                max_retries=0,
+            )
+            tool._resolve_child_model = lambda *args, **kwargs: (child_model, "")  # type: ignore[method-assign]
+
+            code, out = tool.execute(agent="explore", task="Inspect")
+            self.assertEqual(code, 0)
+            self.assertIn("ok", out)
+            self.assertEqual(seen_inside, [_parent_reporter])
+            self.assertEqual(parent_events, ["429 retry notice"])
+            self.assertEqual(prev_child_events, [])
+            self.assertIs(child_model._status_reporter, _prev_child_reporter)
+
 
 if __name__ == "__main__":
     unittest.main()

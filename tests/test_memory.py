@@ -1169,6 +1169,122 @@ class TestMemory(unittest.TestCase):
         self.assertEqual(len(mem.get_messages()), 6)
         self.assertIn("/logs/a.log", mem.messages[3].content)
 
+    def test_drop_incomplete_tool_turn_handles_tool_images_and_never_wipes_later_turns(self):
+        """Invariant: drop_incomplete_tool_turn scans through attached tool-image follow-ups
+        but stops at any normal user or non-tool assistant message."""
+        img = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+
+        # Incomplete turn with tool result + attached tool images IS dropped.
+        mem_img = Memory(system_prompt="sys", user_prompt="task")
+        mem_img.add_assistant(
+            "inspect",
+            tool_calls=[
+                ToolCall(id="c1", name="read_file", arguments={"path": "a.png"}),
+                ToolCall(id="c2", name="read_file", arguments={"path": "b.png"}),
+            ],
+        )
+        mem_img.add_tool_result(ToolResult(call_id="c1", output="ok"))
+        mem_img.add_tool_images([img], sources=["read_file (c1)"])
+        self.assertEqual(mem_img.drop_incomplete_tool_turn(), 3)
+        self.assertEqual(len(mem_img.messages), 2)
+
+        # Intervening completed user + assistant turn MUST stop backward scan.
+        mem_later = Memory(system_prompt="sys", user_prompt="turn 1")
+        mem_later.add_assistant(
+            "dangling",
+            tool_calls=[ToolCall(id="c_old", name="bash", arguments={"command": "ls"})],
+        )
+        mem_later.add_user("turn 2")
+        mem_later.add_assistant("completed turn 2")
+        self.assertEqual(mem_later.drop_incomplete_tool_turn(), 0)
+        self.assertEqual(len(mem_later.messages), 5)
+
+        # Intervening normal user prompt alone MUST stop backward scan.
+        mem_user = Memory(system_prompt="sys", user_prompt="turn 1")
+        mem_user.add_assistant(
+            "dangling",
+            tool_calls=[ToolCall(id="c_old", name="bash", arguments={"command": "ls"})],
+        )
+        mem_user.add_user("turn 2")
+        self.assertEqual(mem_user.drop_incomplete_tool_turn(), 0)
+        self.assertEqual(len(mem_user.messages), 4)
+
+    def test_prune_stale_reasoning_preserves_active_tool_turn_with_tool_images(self):
+        """Invariant: tool-image follow-up messages after tool results do not count as a new
+        user boundary that strips signed reasoning_details from the active assistant turn."""
+        img = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+        signed = [{"type": "thinking", "thinking": "keep me", "signature": "sig123"}]
+        mem = Memory(system_prompt="sys", user_prompt="task")
+        mem.add_assistant(
+            "",
+            tool_calls=[ToolCall(id="c1", name="read_file", arguments={"path": "img.png"})],
+            extra_fields={"reasoning_details": signed},
+        )
+        mem.add_tool_result(ToolResult(call_id="c1", output="loaded image"))
+        mem.add_tool_images([img], sources=["read_file (c1)"])
+
+        changed = mem._prune_stale_reasoning(mem.messages[2:])
+        self.assertFalse(changed)
+        self.assertEqual(mem.messages[2].extra_fields, {"reasoning_details": signed})
+
+        # Once a genuine follow-up user message arrives, the prior turn IS stale.
+        mem.add_user("Now describe it")
+        changed_after = mem._prune_stale_reasoning(mem.messages[2:])
+        self.assertTrue(changed_after)
+        self.assertIsNone(mem.messages[2].extra_fields)
+
+    def test_tier2_fallback_restores_assistant_reasoning_for_compactor_and_on_error(self):
+        """Invariant: when Tier 1 does not reach target and Tier 2 runs, pruned assistant
+        content and extra_fields are restored before compactor.compact() and stay restored on error."""
+        seen_middle_extras = []
+
+        class _FailingCompactor:
+            def compact(self, messages, *, modified_files=(), max_context_tokens=0):
+                for m in messages:
+                    if m.role == "assistant":
+                        seen_middle_extras.append((m.content, m.extra_fields))
+                raise RuntimeError("compactor failed")
+
+        mem = Memory(
+            system_prompt="sys",
+            user_prompt="TASK",
+            max_context_tokens=200,
+            trigger_ratio=0.5,
+            compaction_target_ratio=0.3,
+            keep_recent_turns=1,
+            compactor=_FailingCompactor(),
+        )
+        old_extra = {"reasoning": "deep thought " * 20, "reasoning_details": [{"sig": "abc"}]}
+        mem.add_assistant(
+            "<thinking>secret plan</thinking>Step 1",
+            tool_calls=[ToolCall(id="c1", name="read_file", arguments={"path": "a.py"})],
+            extra_fields=old_extra,
+        )
+        mem.add_tool_result(ToolResult(call_id="c1", output="Z" * 1000))
+        mem.add_assistant("Recent answer " * 40)
+
+        with self.assertRaisesRegex(RuntimeError, "compactor failed"):
+            mem.compact_if_needed(force=False)
+
+        self.assertEqual(len(seen_middle_extras), 1)
+        self.assertEqual(seen_middle_extras[0][0], "<thinking>secret plan</thinking>Step 1")
+        self.assertEqual(seen_middle_extras[0][1], old_extra)
+        self.assertEqual(mem.messages[2].content, "<thinking>secret plan</thinking>Step 1")
+        self.assertEqual(mem.messages[2].extra_fields, old_extra)
+
+    def test_heuristic_compactor_tiny_budget_chars_does_not_negative_slice(self):
+        """Invariant: HeuristicCompactor.compact() respects budget_chars < 3 without negative slicing."""
+        msgs = [
+            Message(role="user", content="Follow up request with lots of detail"),
+            Message(role="assistant", content="Detailed findings " * 20),
+        ]
+        for budget in (1, 2):
+            compactor = HeuristicCompactor(min_summary_chars=budget, max_summary_chars=budget)
+            summary = compactor.compact(msgs, max_context_tokens=0)
+            self.assertIsInstance(summary.content, str)
+            self.assertLessEqual(len(summary.content), budget)
+            self.assertEqual(len(summary.content), budget)
+
 
 class TestFormatCompactNum(unittest.TestCase):
     def test_small_numbers(self):
