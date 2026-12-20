@@ -59,7 +59,7 @@ The harness checks `isinstance(model, ...)` against optional `@runtime_checkable
 | `CacheAwareModel` | `set_cache_ttl(ttl)`, `get_cache_stats()` | Dynamic cache TTL switching & cache hit stats |
 | `ReasoningAwareModel` | `set_reasoning_effort(effort)`, `get_reasoning_effort()` | Dynamic reasoning/thinking effort control |
 | `DeadlineAwareModel` | `set_deadline(deadline)` | Bound in-flight HTTP calls to task deadline |
-| `CancellableModel` | `set_cancel_probe(probe)` | Abort retry/backoff waits and active SSE streams on user cancel (`Esc`) |
+| `CancellableModel` | `set_cancel_probe(probe)` | Abort in-flight HTTP requests (connect/TLS/TTFB/SSE) and retry/backoff waits on user cancel (`Esc` / `session/cancel`) |
 | `RateLimitAwareModel` | `total_rate_limit_wait_s` | Track cumulative rate-limit throttling wait time |
 | `UsageReportingModel` | `get_last_step_usage()` | Normalized token & cache counts per step |
 | `AssistantMetadataModel` | `get_last_assistant_fields()` | Opaque replay fields (e.g. `reasoning_content`) |

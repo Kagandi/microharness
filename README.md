@@ -364,12 +364,11 @@ You can inspect or control the harness runtime directly:
 
 ### Cancelling a Running Turn
 
-The two cancel keys are **not** equivalent, and the status bar says so while a turn runs:
+Both **`Esc`** and **`Ctrl+C`** immediately cancel an active turn (status bar: `[Esc / Ctrl+C to cancel]`):
 
-* **`Ctrl+C`** aborts the active step immediately, including a request that is already in flight. The incomplete tool turn is dropped and the session stays usable.
-* **`Esc`** is a cooperative cancel. It takes effect between SSE stream chunks, during retry/backoff waits (for example during a throttle backoff), inside local `bash` subprocesses and stdio/SSE MCP calls, between sequential tool calls, and at the next step boundary. The moment it is seen the UI prints `Cancelling… aborting the pending model request` and abandons the wait.
-
-`Esc` cannot abort a request that is currently waiting on the provider, because the HTTP timeout covers time-to-first-byte and shortening it would break slow models. Use `Ctrl+C` for that. See SPEC.md §5.2 for the planned work to unify the two.
+* **Mid-request HTTP cancellation**: When an interactive cancel probe is active, `HttpChatModel` uses a zero-dependency stdlib `http.client` + `selectors` transport (`core/http_transport.py`) that aborts requests stalled in DNS, TCP connect, proxy `CONNECT`, TLS handshake, HTTP response headers / TTFB, body reads, SSE chunks, or retry/backoff waits within `cancel_poll_interval` (`0.05s`) and closes the socket cleanly.
+* **Tool & subprocess cancellation**: Active local `bash` subprocess groups, Docker `execute_bash` commands (signaled in-container via `signal_exec`), stdio/SSE MCP calls, parallel tool batches, and child subagents abort cleanly.
+* **Rollback semantics**: Incomplete tool-call assistant turns are dropped automatically from `Memory` (`drop_incomplete_tool_turn()`) so the session stays valid and usable; any completed file edits from earlier steps remain on disk and can be reverted via `/undo`. See SPEC.md §5.1–§5.2.
 
 ---
 
@@ -613,6 +612,7 @@ microharness/
 │   ├── usage.py        # Token normalization, per-model telemetry & run-level totals
 │   ├── providers.py    # Provider registry, model-spec resolution & client construction
 │   ├── auth_store.py   # Per-provider global credential store (~/.microharness/auth.json)
+│   ├── http_transport.py # Cancellable stdlib http.client + selectors HTTP/HTTPS transport
 │   ├── model.py        # Generic HttpChatModel & MockModel clients
 │   ├── config.py       # Cascading configuration, JSONC reading & setting resolution
 │   ├── presets.py      # Named agent preset bundles (agent.md + subagents/tools/skills)

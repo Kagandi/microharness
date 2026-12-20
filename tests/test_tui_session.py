@@ -291,7 +291,8 @@ class TestCancellation(TuiSessionTestCase):
 
         self.assertTrue(runner.cancel_probe())
         self.assertIn("Cancelling", self.state.systems[0])
-        self.assertIn("Ctrl+C cancels immediately", self.state.systems[0])
+        self.assertIn("aborting the active request", self.state.systems[0])
+        self.assertNotIn("Ctrl+C cancels immediately", self.state.systems[0])
 
     def test_cancel_probe_is_false_while_no_cancel_is_pending(self):
         """Invariant: the probe stays quiet during a normal request."""
@@ -339,6 +340,7 @@ class TestAbortTurn(TuiSessionTestCase):
 
     def test_reports_dropped_incomplete_messages(self):
         """Invariant: a half-finished tool exchange is reported so the user is not misled."""
+        self.memory.add_user("run ls")
         self.memory.add_assistant(
             "calling", tool_calls=[ToolCall(id="1", name="bash", arguments={"command": "ls"})]
         )
@@ -347,6 +349,26 @@ class TestAbortTurn(TuiSessionTestCase):
         runner.abort_turn("cancelled by user (Esc)", at_step=2)
 
         self.assertIn("Dropped 1 incomplete message(s)", self.state.systems[0])
+        self.assertEqual([m.role for m in self.memory.get_messages()], ["system", "user"])
+
+    def test_mid_tool_batch_cancellation_drops_incomplete_tool_turn_and_preserves_session(self):
+        """Invariant: ModelCancelledError raised mid-tool-batch rolls back dangling tool_calls."""
+        self.memory.add_user("run tools")
+        self.memory.add_assistant(
+            "running tools",
+            tool_calls=[
+                ToolCall(id="c1", name="bash", arguments={"command": "sleep 30"}),
+                ToolCall(id="c2", name="bash", arguments={"command": "echo after"}),
+            ],
+        )
+        runner = self._runner([ModelCancelledError("Turn cancelled (before tool call).")])
+
+        runner.run_turn()
+
+        self.assertIn("cancelled by user (Esc)", self.state.systems[0])
+        self.assertIn("Dropped 1 incomplete message(s)", self.state.systems[0])
+        self.assertEqual([m.role for m in self.memory.get_messages()], ["system", "user"])
+        self.assertFalse(self.state.turn_active)
 
 
 class TestReplayMessages(TuiSessionTestCase):

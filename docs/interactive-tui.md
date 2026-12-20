@@ -66,10 +66,8 @@ All built-in slash commands execute locally with **zero model calls**:
 
 ## Cancelling a Running Turn
 
-The two cancel keys behave differently while a turn is active:
+Both **`Esc`** and **`Ctrl+C`** immediately cancel an active turn (status bar: `[Esc / Ctrl+C to cancel]`):
 
-- **`Ctrl+C` (Immediate Abort)**: Aborts the active step immediately, including an in-flight model request. The incomplete tool turn is dropped cleanly and the session remains usable.
-- **`Esc` (Cooperative Cancel)**: Takes effect between SSE stream chunks (closing the active HTTP stream cleanly), during retry/backoff waits (for example during rate-limit throttling), inside local `bash` subprocesses and stdio/SSE MCP calls, between sequential tool calls, and at step boundaries, printing `Cancelling… aborting the pending model request`.
-
-!!! info "Why `Esc` cannot interrupt before the first byte of a blocking read"
-    The HTTP socket timeout covers time-to-first-byte for slow reasoning models, so shortening it would break legitimate responses. Once an SSE stream begins delivering lines or keepalives, `Esc` aborts cooperatively between chunks; use `Ctrl+C` when you want to kill a stalled request immediately.
+- **In-flight HTTP requests**: Whenever an interactive cancel probe is active, `HttpChatModel` executes requests over the zero-dependency stdlib `http.client` + `selectors` transport (`core/http_transport.py`), polling `cancel_probe` every `cancel_poll_interval` (`0.05s`) across DNS resolution, TCP connect, proxy `CONNECT`, TLS handshake, waiting for HTTP headers / TTFB, body reads, SSE chunks, and retry/backoff waits—closing the socket cleanly and printing `Cancelling… aborting the active request.`
+- **Tools, subprocesses & subagents**: Active local `bash` subprocess groups, Docker `execute_bash` commands (signaled in-container via `signal_exec`), stdio/SSE MCP calls, queued parallel tool calls, and child subagents abort cleanly.
+- **Rollback semantics**: Cancelling mid-request leaves `Memory` unchanged; cancelling mid-tool-batch drops the incomplete assistant tool-call turn cleanly via `Memory.drop_incomplete_tool_turn()` so the session remains valid and responsive. Workspace file edits from earlier completed steps stay on disk and can be reverted explicitly with `/undo`.

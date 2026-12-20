@@ -327,19 +327,16 @@ class TuiTurnRunner:
         self.refresh()
 
     def cancel_probe(self) -> bool:
-        """Non-blocking Esc check invoked from the model's retry/backoff path.
+        """Non-blocking Esc/Ctrl+C check polled across in-flight HTTP requests, retries, and tools.
 
-        Surfaces progress the moment it fires, so a user who pressed Esc during
-        a long rate-limit backoff sees the request is aborting rather than
-        assuming the key did nothing. Every caller treats True as terminal, so
-        this runs at most once per turn.
+        Surfaces progress the moment it fires, so a user who cancels during a
+        slow TTFB wait, SSE stream, retry backoff, or running command sees the
+        request is aborting immediately. Every caller treats True as terminal,
+        so this runs at most once per turn.
         """
         if not self.tui.check_cancel_requested():
             return False
-        self.state.add_system(
-            "⚠️ Cancelling… aborting the pending model request "
-            "(Ctrl+C cancels immediately, even mid-request)."
-        )
+        self.state.add_system("⚠️ Cancelling… aborting the active request.")
         self.refresh()
         return True
 
