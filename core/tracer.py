@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import warnings
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable
 
@@ -415,6 +416,7 @@ class Tracer:
         self.finished_at: str | None = None
         self.steps: list[StepTrace] = []
         self.base_step_count: int = 0
+        self.restored_messages: list[dict[str, Any]] = []
         self.eval_result: EvalResult | None = None
         self.finish_reason: str = "running"
         self.patch_diff: str | None = None
@@ -471,6 +473,52 @@ class Tracer:
         if finish_reason is not None:
             self.finish_reason = finish_reason
         self._write_meta(updated_at=updated_at)
+
+    def _clear_jsonl(self) -> None:
+        """Removes ``trajectory.jsonl`` so abandoned steps cannot resurface on fallback."""
+        try:
+            self.jsonl_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def set_restored_messages(self, messages: Sequence[Any] | None) -> None:
+        """Records seed messages (``Message`` or ``dict``) from a resumed/loaded/forked session."""
+        normalized: list[dict[str, Any]] = []
+        for msg in messages or ():
+            if hasattr(msg, "to_dict"):
+                raw = msg.to_dict()
+            elif isinstance(msg, dict):
+                raw = dict(msg)
+            else:
+                continue
+            normalized.append(sanitize_message_for_trace(raw))
+        self.restored_messages = normalized
+
+    def reset_for_resumed_session(
+        self,
+        messages: Sequence[Any] | None,
+        *,
+        title: str | None | Any = _UNSET,
+        model: str | None | Any = _UNSET,
+        step_count_offset: int = 0,
+    ) -> None:
+        """Replaces live trace state with a resumed session and clears stale ``trajectory.jsonl``."""
+        self.steps.clear()
+        self._clear_jsonl()
+        self.set_restored_messages(messages)
+        self.update_meta(title=title, model=model, step_count_offset=step_count_offset)
+
+    def reset_session(
+        self,
+        *,
+        title: str | None = None,
+        model: str | None | Any = _UNSET,
+    ) -> None:
+        """Resets trace state for ``/new`` so stale steps, counts, and JSONL cannot persist."""
+        self.steps.clear()
+        self._clear_jsonl()
+        self.restored_messages = []
+        self.update_meta(title=title, model=model, step_count_offset=0)
 
     def log(self, text: str) -> None:
         if self.verbose:
@@ -630,6 +678,8 @@ class Tracer:
         return json_path, md_path
 
     def _reconstruct_final_messages(self) -> list[dict[str, Any]]:
+        if not self.steps:
+            return [dict(m) for m in self.restored_messages]
         reconstructed = reconstruct_messages_from_steps(
             [
                 {

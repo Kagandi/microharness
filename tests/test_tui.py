@@ -3677,3 +3677,125 @@ class TestTUIFixesMcpCopyEscOverflow(unittest.TestCase):
         self.assertEqual(len(notices), 1)
         self.assertIn("Rate Limit 429", notices[0])
         mock_wait.assert_called_once_with(1.0)
+
+    def test_worker_thread_marshals_mouse_and_osc52_and_prefers_sgr_on_ncurses_v2(self):
+        """Invariant: worker-thread /mouse and OSC 52 writes marshal to UI thread, and direct SGR enables drag on ncurses v2."""
+        import curses as _curses
+        import threading
+
+        from core.tui import SGR_MOUSE_DISABLE, SGR_MOUSE_ENABLE
+
+        state = TUIState()
+        tui = CursesTUI(state)
+        mock_stdscr = MagicMock()
+        mock_stdscr.getmaxyx.return_value = (24, 80)
+        tui.stdscr = mock_stdscr
+
+        # Direct SGR mouse mode is enabled even when BUTTON4_PRESSED and BUTTON5_PRESSED are both non-zero
+        cfg_buf = io.StringIO()
+        with (
+            contextlib.redirect_stdout(cfg_buf),
+            patch.object(_curses, "BUTTON4_PRESSED", 0x10000, create=True),
+            patch.object(_curses, "BUTTON5_PRESSED", 0x200000, create=True),
+            patch.object(_curses, "mousemask") as mock_mousemask,
+        ):
+            curses_on, sgr_on = tui._configure_mouse()
+        self.assertFalse(curses_on)
+        self.assertTrue(sgr_on)
+        mock_mousemask.assert_not_called()
+        self.assertEqual(cfg_buf.getvalue(), SGR_MOUSE_ENABLE)
+        tui._curses_mouse_active = curses_on
+        tui._direct_sgr_mouse_active = sgr_on
+
+        # Worker-thread calls marshal mouse disable/enable and OSC 52 without touching stdout off-thread
+        worker_out = io.StringIO()
+        worker_results: list[bool] = []
+
+        def _worker() -> None:
+            with (
+                contextlib.redirect_stdout(worker_out),
+                patch("core.tui.runner.write_clipboard_text", return_value=False),
+                patch.object(_curses, "mousemask") as w_mousemask,
+            ):
+                worker_results.append(tui.set_mouse_enabled(False))
+                worker_results.append(tui.copy_text("hello"))
+                worker_results.append(tui.copy_text(""))  # negative: empty rejected
+                w_mousemask.assert_not_called()
+
+        t = threading.Thread(target=_worker)
+        t.start()
+        t.join(timeout=2.0)
+
+        self.assertEqual(worker_results, [False, True, False])
+        self.assertEqual(worker_out.getvalue(), "")
+        self.assertFalse(tui.mouse_enabled)
+        self.assertTrue(tui._direct_sgr_mouse_active)  # not yet torn down until UI thread drains
+        self.assertTrue(tui._redraw_requested)
+
+        # UI thread drains pending mouse transition and OSC 52 write during read timeout
+        ui_out = io.StringIO()
+        with contextlib.redirect_stdout(ui_out), patch.object(tui, "draw"):
+            self.assertTrue(tui._handle_read_timeout(mock_stdscr, lambda _s: None))
+        self.assertFalse(tui._direct_sgr_mouse_active)
+        self.assertIn(SGR_MOUSE_DISABLE, ui_out.getvalue())
+        self.assertIn("\x1b]52;c;aGVsbG8=\x07", ui_out.getvalue())
+
+        # Headless mode (stdscr is None) still executes immediately on caller thread
+        headless_tui = CursesTUI(TUIState())
+        headless_out = io.StringIO()
+        with (
+            contextlib.redirect_stdout(headless_out),
+            patch("core.tui.runner.write_clipboard_text", return_value=False),
+        ):
+            self.assertTrue(headless_tui.copy_text("hi"))
+        self.assertEqual(headless_out.getvalue(), "\x1b]52;c;aGk=\x07")
+
+    def test_selection_clears_on_resize_width_change_and_end_stream(self):
+        """Invariant: stale wrapped-row selections clear on KEY_RESIZE, width change, and end_stream()."""
+        import curses as _curses
+
+        state = TUIState()
+        state.add_agent("Alpha beta gamma delta")
+        tui = CursesTUI(state)
+        mock_stdscr = MagicMock()
+        mock_stdscr.getmaxyx.return_value = (24, 80)
+        tui.stdscr = mock_stdscr
+        tui.draw(mock_stdscr)
+
+        wrapped = state.get_wrapped_lines(80)
+        alpha_idx = next(i for i, (t, _tag) in enumerate(wrapped) if "Alpha" in t)
+        y_1based = 2 + alpha_idx + 1
+
+        # 1. Selection clears on KEY_RESIZE
+        tui.handle_key(f"\x1b[<0;3;{y_1based}M", lambda _: None)
+        tui.handle_key(f"\x1b[<32;10;{y_1based}M", lambda _: None)
+        self.assertTrue(tui._has_selection())
+        tui.handle_key(_curses.KEY_RESIZE, lambda _: None)
+        self.assertFalse(tui._has_selection())
+
+        # 2. Selection clears when draw() observes a changed terminal width
+        tui.handle_key(f"\x1b[<0;3;{y_1based}M", lambda _: None)
+        tui.handle_key(f"\x1b[<32;10;{y_1based}M", lambda _: None)
+        self.assertTrue(tui._has_selection())
+        mock_stdscr.getmaxyx.return_value = (24, 60)
+        tui.draw(mock_stdscr)
+        self.assertFalse(tui._has_selection())
+
+        # 3. Idle end_stream() does NOT invalidate selection; active end_stream() DOES
+        mock_stdscr.getmaxyx.return_value = (24, 80)
+        tui.draw(mock_stdscr)
+        tui.handle_key(f"\x1b[<0;3;{y_1based}M", lambda _: None)
+        tui.handle_key(f"\x1b[<32;10;{y_1based}M", lambda _: None)
+        self.assertTrue(tui._has_selection())
+        state.end_stream()
+        self.assertTrue(tui._has_selection())
+
+        state.begin_stream()
+        state.append_stream_text("streaming chunk")
+        tui.draw(mock_stdscr)
+        tui.handle_key(f"\x1b[<0;3;{y_1based}M", lambda _: None)
+        tui.handle_key(f"\x1b[<32;10;{y_1based}M", lambda _: None)
+        self.assertTrue(tui._has_selection())
+        state.end_stream()
+        self.assertFalse(tui._has_selection())
+        self.assertIsNone(tui._selection_bounds(width=80))

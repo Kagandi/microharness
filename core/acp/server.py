@@ -350,6 +350,8 @@ class AcpServer:
         session.step_index = resumed_steps + 1
         if loaded_title:
             session.title = loaded_title[:60]
+        if hasattr(session.tracer, "set_restored_messages"):
+            session.tracer.set_restored_messages(messages)
         session.sync_meta(step_count_offset=resumed_steps)
         if tool_exit_codes:
             with session.lock:
@@ -498,6 +500,8 @@ class AcpServer:
         forked.always_allow_actions = snapshot["always_allow"]
         forked.always_reject_actions = snapshot["always_reject"]
         forked._tool_exit_codes = snapshot["tool_exit_codes"]
+        if hasattr(forked.tracer, "set_restored_messages"):
+            forked.tracer.set_restored_messages(snapshot["messages"])
         forked.sync_meta(step_count_offset=max(0, forked.step_index - 1))
 
     def _fork_active_session(
@@ -563,6 +567,8 @@ class AcpServer:
         forked.title = self._forked_title(loaded_title)
         if tool_exit_codes:
             forked._tool_exit_codes.update(tool_exit_codes)
+        if hasattr(forked.tracer, "set_restored_messages"):
+            forked.tracer.set_restored_messages(messages)
         forked.sync_meta(step_count_offset=resumed_steps)
         return new_session_id, forked
 

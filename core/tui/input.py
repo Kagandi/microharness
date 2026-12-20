@@ -345,18 +345,26 @@ def _write_terminal_control(sequence: str) -> None:
         pass
 
 
+def encode_osc52_sequence(text: str, *, max_bytes: int = DEFAULT_OSC52_MAX_BYTES) -> str | None:
+    """Encodes ``text`` as an OSC 52 escape sequence, or ``None`` if empty or oversized."""
+    if not text:
+        return None
+    encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    if max_bytes > 0 and len(encoded) > max_bytes:
+        return None
+    return f"\x1b]52;c;{encoded}\x07"
+
+
 def write_osc52_clipboard(text: str, *, max_bytes: int = DEFAULT_OSC52_MAX_BYTES) -> bool:
     """Copies ``text`` to the terminal clipboard via an OSC 52 escape sequence.
 
     Works even over SSH/tmux when the terminal supports OSC 52. Returns ``False``
     if ``text`` is empty or its UTF-8 base64 payload exceeds ``max_bytes``.
     """
-    if not text:
+    sequence = encode_osc52_sequence(text, max_bytes=max_bytes)
+    if sequence is None:
         return False
-    encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
-    if max_bytes > 0 and len(encoded) > max_bytes:
-        return False
-    _write_terminal_control(f"\x1b]52;c;{encoded}\x07")
+    _write_terminal_control(sequence)
     return True
 
 

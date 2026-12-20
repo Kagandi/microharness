@@ -1197,6 +1197,86 @@ class TestTracer(unittest.TestCase):
             self.assertIs(eval_pass_meta["passed"], True)
             self.assertEqual(list(out_dir.glob("*.tmp")), [])
 
+    def test_resumed_zero_step_session_exports_messages_and_clears_stale_jsonl(self):
+        """Invariant: 0-step resumed finalize writes restored messages (never empty trace.json) and clears abandoned trajectory.jsonl."""
+        from core.session import load_session_messages, read_session_meta
+        from core.types import StepTrace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "run_resume"
+            tracer = Tracer(
+                task=Task(id="interactive_session", instruction=""),
+                output_dir=out_dir,
+                workspace=tmp,
+                verbose=False,
+            )
+            # Record an abandoned pre-resume step so trajectory.jsonl exists on disk
+            tracer.record_step(
+                StepTrace(
+                    step_index=1,
+                    duration_s=0.1,
+                    prompt_messages=[{"role": "user", "content": "ABANDONED prompt"}],
+                    model_response={"content": "ABANDONED answer"},
+                    tool_results=[],
+                )
+            )
+            self.assertTrue(tracer.jsonl_path.is_file())
+
+            # Mid-session resume replaces state with restored messages and removes trajectory.jsonl
+            resumed_messages = [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "Saved question"},
+                {"role": "assistant", "content": "Saved answer"},
+            ]
+            tracer.reset_for_resumed_session(
+                resumed_messages,
+                title="Saved question",
+                model="mock/model",
+                step_count_offset=3,
+            )
+            self.assertEqual(tracer.steps, [])
+            self.assertFalse(tracer.jsonl_path.exists())
+
+            # Exit with 0 new steps -> trace.json keeps resumed messages & total_steps == 3
+            json_path, _ = tracer.finalize(finish_reason="session_ended")
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["total_steps"], 3)
+            self.assertEqual(data["steps"], [])
+            self.assertEqual(
+                [m["content"] for m in data["messages"]],
+                ["sys", "Saved question", "Saved answer"],
+            )
+            loaded_msgs, loaded_meta = load_session_messages(out_dir)
+            self.assertEqual(loaded_meta["total_steps"], 3)
+            self.assertEqual(loaded_meta["title"], "Saved question")
+            self.assertEqual(
+                [m["content"] for m in loaded_msgs],
+                ["sys", "Saved question", "Saved answer"],
+            )
+            self.assertNotIn("ABANDONED", json.dumps(loaded_msgs))
+
+            # /new reset clears steps, restored_messages, jsonl, title, and step_count_offset
+            tracer.record_step(
+                StepTrace(
+                    step_index=4,
+                    duration_s=0.1,
+                    prompt_messages=[{"role": "user", "content": "After resume"}],
+                    model_response={"content": "Done"},
+                    tool_results=[],
+                )
+            )
+            self.assertTrue(tracer.jsonl_path.is_file())
+            tracer.reset_session(title=None, model="mock/model")
+            self.assertEqual(tracer.steps, [])
+            self.assertEqual(tracer.restored_messages, [])
+            self.assertEqual(tracer.base_step_count, 0)
+            self.assertEqual(tracer.step_count, 0)
+            self.assertFalse(tracer.jsonl_path.exists())
+            meta_after_new = read_session_meta(tracer.meta_path)
+            assert meta_after_new is not None
+            self.assertIsNone(meta_after_new["title"])
+            self.assertEqual(meta_after_new["step_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

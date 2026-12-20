@@ -638,6 +638,76 @@ class TestHarnessAuthIntegration(unittest.TestCase):
                 self.assertIn("Removed stored credentials for 'vercel'", rm_msg)
                 self.assertIsNone(harness.model.api_key)
                 self.assertNotIn("api_key", harness.model.auth_secrets)
+
+    def test_login_logout_sync_runner_model_and_preserve_max_completion_tokens(self):
+        """Invariant: /login and /logout rebuilds preserve max_completion_tokens and update runner.model."""
+        from types import SimpleNamespace
+
+        from core.harness import Harness
+        from core.model import MockModel
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            global_dir = root / "global"
+            workspace_dir = root / "workspace"
+            runs_dir = root / "runs"
+            for d in (global_dir, workspace_dir, runs_dir):
+                d.mkdir()
+
+            rebuilt_tokens: list[int] = []
+
+            class FakeRebuiltModel:
+                provider = "vercel"
+                auth_scheme = "api_key"
+                model = "openai/gpt-4o"
+
+                def set_max_completion_tokens(self, value: int) -> None:
+                    rebuilt_tokens.append(value)
+
+            initial_model = MockModel([])
+            initial_model.provider = "vercel"
+            initial_model.auth_scheme = "api_key"
+            initial_model.model = "openai/gpt-4o"
+
+            harness = Harness(
+                model=initial_model,
+                workspace_dir=workspace_dir,
+                global_dir=global_dir,
+                runs_dir=runs_dir,
+                max_completion_tokens=4096,
+                sandbox=False,
+                verbose=False,
+            )
+            fake_runner = SimpleNamespace(model=initial_model)
+            ctx = CommandContext(
+                harness=harness,
+                memory=Memory(system_prompt="sys", user_prompt=""),
+                ui=RecordingUI(),
+                workspace=workspace_dir,
+                commands={},
+                skills={},
+                subagents={},
+                tracer=None,
+                turns=TurnState(step_index=1),
+                runner=fake_runner,
+            )
+            router = CommandRouter(ctx)
+
+            rebuilt_login = FakeRebuiltModel()
+            rebuilt_logout = FakeRebuiltModel()
+            with patch(
+                "core.harness.models.build_model_from_spec",
+                side_effect=[rebuilt_login, rebuilt_logout],
+            ):
+                self.assertEqual(router.dispatch("/login vercel vck-secret-123"), SKIP)
+                self.assertIs(harness.model, rebuilt_login)
+                self.assertIs(fake_runner.model, rebuilt_login)
+                self.assertEqual(rebuilt_tokens, [4096])
+
+                self.assertEqual(router.dispatch("/logout vercel"), SKIP)
+                self.assertIs(harness.model, rebuilt_logout)
+                self.assertIs(fake_runner.model, rebuilt_logout)
+                self.assertEqual(rebuilt_tokens, [4096, 4096])
                 removed_again, _ = harness.logout_provider("vercel")
                 self.assertFalse(removed_again)
 
@@ -882,6 +952,93 @@ class TestMcpCopyAndMouseCommands(RouterTestCase):
 
         self.assertEqual(router.dispatch("/mouse invalid"), SKIP)
         self.assertEqual(tui_state.lines[-1].text, "error: Usage: /mouse [on|off]")
+
+    def test_new_resets_tracer_step_index_and_mid_session_resume_clears_jsonl(self):
+        """Invariant: /new clears tracer steps/JSONL/meta/step_index, and mid-session /resume clears abandoned JSONL."""
+        from core.session import read_session_meta
+        from core.tracer import Tracer
+        from core.types import Message, StepTrace, Task
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "run"
+            tracer = Tracer(
+                task=Task(id="interactive_session", instruction=""),
+                output_dir=out_dir,
+                workspace=tmp,
+                verbose=False,
+            )
+            tracer.record_step(
+                StepTrace(
+                    step_index=1,
+                    duration_s=0.1,
+                    prompt_messages=[{"role": "user", "content": "Old task"}],
+                    model_response={"content": "Old reply"},
+                    tool_results=[],
+                )
+            )
+            turns = TurnState(step_index=5)
+            self.harness.load_session.return_value = (
+                [
+                    Message(role="user", content="Resumed prompt"),
+                    Message(role="assistant", content="Resumed reply"),
+                ],
+                {"run_id": "run_prev", "total_steps": 4},
+            )
+            router = CommandRouter(
+                CommandContext(
+                    harness=self.harness,
+                    memory=self.memory,
+                    ui=self.ui,
+                    workspace=Path(tmp),
+                    commands={},
+                    skills={},
+                    subagents={},
+                    tracer=tracer,
+                    turns=turns,
+                )
+            )
+
+            self.assertEqual(router.dispatch("/resume run_prev"), SKIP)
+            self.assertEqual(turns.step_index, 5)
+            self.assertFalse(tracer.jsonl_path.exists())
+            self.assertEqual(tracer.base_step_count, 4)
+            self.assertEqual(
+                [m["content"] for m in tracer.restored_messages],
+                ["Resumed prompt", "Resumed reply"],
+            )
+
+            # 0-step finalize after mid-session /resume keeps resumed messages (never resurrects Old task)
+            json_path, _ = tracer.finalize(finish_reason="session_ended")
+            from core.session import load_session_messages
+
+            reloaded, reloaded_meta = load_session_messages(out_dir)
+            self.assertEqual(reloaded_meta["total_steps"], 4)
+            self.assertEqual(
+                [m["content"] for m in reloaded],
+                ["Resumed prompt", "Resumed reply"],
+            )
+            self.assertTrue(json_path.is_file())
+
+            # /new resets tracer steps, restored_messages, base_step_count, JSONL, title, and turns.step_index
+            tracer.record_step(
+                StepTrace(
+                    step_index=5,
+                    duration_s=0.1,
+                    prompt_messages=[{"role": "user", "content": "Stale before new"}],
+                    model_response={"content": "Stale reply"},
+                    tool_results=[],
+                )
+            )
+            self.assertEqual(router.dispatch("/new"), SKIP)
+            self.assertEqual(turns.step_index, 1)
+            self.assertEqual(tracer.steps, [])
+            self.assertEqual(tracer.restored_messages, [])
+            self.assertEqual(tracer.base_step_count, 0)
+            self.assertFalse(tracer.jsonl_path.exists())
+            meta = read_session_meta(tracer.meta_path)
+            assert meta is not None
+            self.assertIsNone(meta["title"])
+            self.assertEqual(meta["step_count"], 0)
 
 
 if __name__ == "__main__":

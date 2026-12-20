@@ -168,11 +168,21 @@ def replay_resumed_session(
     resumed_steps = int(meta.get("total_steps") or 0)
     step_index = resumed_steps + 1
     if tracer is not None:
-        tracer.update_meta(
-            title=extract_session_title(messages, meta),
-            step_count_offset=resumed_steps,
-            model=harness.active_model_name() or None,
-        )
+        title = extract_session_title(messages, meta)
+        model_name = harness.active_model_name() or None
+        if hasattr(tracer, "reset_for_resumed_session"):
+            tracer.reset_for_resumed_session(
+                messages,
+                title=title,
+                step_count_offset=resumed_steps,
+                model=model_name,
+            )
+        else:
+            tracer.update_meta(
+                title=title,
+                step_count_offset=resumed_steps,
+                model=model_name,
+            )
     replay_messages(state, messages)
     state.add_system(
         f"🔄 Resumed session '{meta.get('run_id')}' "
