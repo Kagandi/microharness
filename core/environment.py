@@ -370,9 +370,21 @@ class Environment:
             return _decode_timeout_output(exc, timeout, stdout_override="".join(chunks))
         except Exception:
             self._kill_process_tree(proc)
+            try:
+                proc.wait(timeout=0.5)
+            except Exception:
+                pass
+            reader.join(timeout=0.5)
             raise
+        else:
+            reader.join(timeout=1.0)
+        finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
 
-        reader.join(timeout=1.0)
         return proc.returncode, "".join(chunks)
 
     def execute_bash(self, command: str, timeout: float = 30.0) -> tuple[int, str]:
@@ -1233,7 +1245,14 @@ class DockerEnvironment(Environment):
     def _cancel_container_exec(self, proc: subprocess.Popen[str], exec_id: str) -> None:
         """Signals in-container processes for ``exec_id`` and terminates the host ``docker exec``."""
         signaled = self.signal_exec(exec_id, signal.SIGTERM)
-        if signaled > 0 and proc.poll() is None:
+        if signaled <= 0 and proc.poll() is None:
+            # Brief grace + retry in case the exec process has not appeared in /proc yet
+            # or the initial signal call hit a transient error.
+            try:
+                proc.wait(timeout=_CANCEL_POLL_INTERVAL_S)
+            except subprocess.TimeoutExpired:
+                self.signal_exec(exec_id, signal.SIGTERM)
+        if proc.poll() is None:
             try:
                 proc.wait(timeout=_CANCEL_POLL_INTERVAL_S)
             except subprocess.TimeoutExpired:
@@ -1307,9 +1326,21 @@ class DockerEnvironment(Environment):
             raise
         except Exception:
             self._kill_process_tree(proc)
+            try:
+                proc.wait(timeout=0.5)
+            except Exception:
+                pass
+            reader.join(timeout=0.5)
             raise
+        else:
+            reader.join(timeout=1.0)
+        finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
 
-        reader.join(timeout=1.0)
         return proc.returncode, "".join(chunks)
 
     def execute_bash(self, command: str, timeout: float = 30.0) -> tuple[int, str]:

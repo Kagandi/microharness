@@ -40,6 +40,27 @@ STDLIB_URLOPEN = urllib.request.urlopen
 
 _DEFAULT_USER_AGENT = f"Python-urllib/{sys.version_info.major}.{sys.version_info.minor}"
 _REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+_CROSS_ORIGIN_STRIP_HEADERS: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "cookie2",
+        "set-cookie",
+        "host",
+    }
+)
+_CROSS_ORIGIN_STRIP_PREFIXES: tuple[str, ...] = ("x-amz-", "x-aws-", "aws-")
+_CROSS_ORIGIN_STRIP_SUBSTRINGS: tuple[str, ...] = (
+    "auth",
+    "key",
+    "token",
+    "secret",
+    "credential",
+    "cookie",
+    "password",
+    "passwd",
+)
 _CONNECT_IN_PROGRESS_ERRNOS: frozenset[int] = frozenset(
     code
     for code in (
@@ -52,6 +73,25 @@ _CONNECT_IN_PROGRESS_ERRNOS: frozenset[int] = frozenset(
     )
     if code is not None
 )
+
+
+def _is_sensitive_header(name: str) -> bool:
+    """Returns True for credential, session, or host headers that must not cross origins."""
+    lower = name.lower()
+    if lower in _CROSS_ORIGIN_STRIP_HEADERS:
+        return True
+    if lower.startswith(_CROSS_ORIGIN_STRIP_PREFIXES):
+        return True
+    return any(sub in lower for sub in _CROSS_ORIGIN_STRIP_SUBSTRINGS)
+
+
+def _parse_url_port(parsed: urllib.parse.SplitResult, default_port: int) -> int:
+    """Extracts a validated TCP port from a parsed URL, wrapping malformed values as ``URLError``."""
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise urllib.error.URLError(exc) from exc
+    return port if port is not None else default_port
 
 
 def _probe_cancelled(cancel_probe: Callable[[], bool] | None) -> bool:
@@ -184,6 +224,7 @@ def _connect_socket(
             raise TimeoutError(f"HTTP request timed out connecting to {host}:{port}")
 
         sock: socket.socket | None = None
+        connected = False
         try:
             sock = socket.socket(af, socktype, proto)
             sock.setblocking(False)
@@ -203,30 +244,22 @@ def _connect_socket(
                     raise OSError(so_err, os.strerror(so_err))
             elif err != 0:
                 raise OSError(err, os.strerror(err))
+            connected = True
             return sock
-        except ModelCancelledError:
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+        except (ModelCancelledError, KeyboardInterrupt):
             raise
         except TimeoutError as exc:
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
             last_err = exc
             if _remaining_seconds(op_deadline, wall_deadline) <= 0:
                 raise
         except OSError as exc:
-            if sock is not None:
+            last_err = exc
+        finally:
+            if not connected and sock is not None:
                 try:
                     sock.close()
                 except OSError:
                     pass
-            last_err = exc
 
     if isinstance(last_err, TimeoutError):
         raise last_err
@@ -255,13 +288,15 @@ def _wrap_tls_socket(
     """Wraps ``raw_sock`` with TLS and performs a non-blocking cancellable handshake."""
     ctx = ssl_context or _default_ssl_context()
     op_deadline = time.monotonic() + max(0.0, timeout)
-    ssl_sock = ctx.wrap_socket(
-        raw_sock,
-        server_hostname=server_hostname,
-        do_handshake_on_connect=False,
-    )
-    ssl_sock.setblocking(False)
+    ssl_sock: ssl.SSLSocket | None = None
+    succeeded = False
     try:
+        ssl_sock = ctx.wrap_socket(
+            raw_sock,
+            server_hostname=server_hostname,
+            do_handshake_on_connect=False,
+        )
+        ssl_sock.setblocking(False)
         while True:
             if _probe_cancelled(cancel_probe):
                 raise ModelCancelledError("Cancelled by user during TLS handshake.")
@@ -270,6 +305,7 @@ def _wrap_tls_socket(
                 raise TimeoutError(f"TLS handshake timed out for {server_hostname}")
             try:
                 ssl_sock.do_handshake()
+                succeeded = True
                 return ssl_sock
             except ssl.SSLWantReadError:
                 _wait_raw_socket(
@@ -292,23 +328,22 @@ def _wrap_tls_socket(
                     context="during TLS handshake",
                 )
     except (ModelCancelledError, TimeoutError):
-        try:
-            ssl_sock.close()
-        except OSError:
-            pass
         raise
     except OSError as exc:
-        try:
-            ssl_sock.close()
-        except OSError:
-            pass
         raise urllib.error.URLError(exc) from exc
+    finally:
+        if not succeeded:
+            target: socket.socket = ssl_sock if ssl_sock is not None else raw_sock
+            try:
+                target.close()
+            except OSError:
+                pass
 
 
 class _CancellableRawIO(io.RawIOBase):
-    """RawIOBase adapter backed by ``_CancellableSocket`` for ``http.client.HTTPResponse``."""
+    """RawIOBase adapter backed by a cancellable socket wrapper for ``http.client.HTTPResponse``."""
 
-    def __init__(self, csock: _CancellableSocket):
+    def __init__(self, csock: _CancellableSocket | _TLSTunnelSocket):
         super().__init__()
         self._csock = csock
 
@@ -508,6 +543,185 @@ class _CancellableSocket:
             self.force_close()
 
 
+class _TLSTunnelSocket:
+    """TLS-in-TLS socket wrapper using stdlib ``ssl.MemoryBIO`` over an outer ``_CancellableSocket``.
+
+    Used when connecting to an ``https://`` target through an ``https://`` proxy so the
+    inner TLS session never detaches or corrupts the outer proxy TLS socket.
+    """
+
+    def __init__(
+        self,
+        outer: _CancellableSocket,
+        *,
+        server_hostname: str,
+        timeout: float,
+        wall_deadline: float | None,
+        cancel_probe: Callable[[], bool] | None,
+        read_chunk_bytes: int = DEFAULT_HTTP_READ_CHUNK_BYTES,
+        ssl_context: ssl.SSLContext | None = None,
+    ):
+        self._outer = outer
+        self._server_hostname = server_hostname
+        self._timeout = max(0.0, float(timeout))
+        self._wall_deadline = wall_deadline
+        self._cancel_probe = cancel_probe
+        self._read_chunk_bytes = max(1024, int(read_chunk_bytes))
+        self._incoming = ssl.MemoryBIO()
+        self._outgoing = ssl.MemoryBIO()
+        ctx = ssl_context or _default_ssl_context()
+        self._sslobj = ctx.wrap_bio(
+            self._incoming,
+            self._outgoing,
+            server_hostname=server_hostname,
+        )
+        self._io_refs: int = 0
+        self._close_requested: bool = False
+        self._closed: bool = False
+        self._outer.settimeout(self._timeout)
+
+    def _flush_outgoing(self) -> None:
+        data = self._outgoing.read()
+        if data:
+            self._outer.sendall(data)
+
+    def _fill_incoming(self) -> None:
+        chunk = self._outer.recv(self._read_chunk_bytes)
+        if not chunk:
+            self._incoming.write_eof()
+        else:
+            self._incoming.write(chunk)
+
+    def do_handshake(self) -> None:
+        op_deadline = time.monotonic() + self._timeout
+        while True:
+            if _probe_cancelled(self._cancel_probe):
+                self.force_close()
+                raise ModelCancelledError("Cancelled by user during TLS handshake.")
+            remaining = _remaining_seconds(op_deadline, self._wall_deadline)
+            if remaining <= 0:
+                self.force_close()
+                raise TimeoutError(f"TLS handshake timed out for {self._server_hostname}")
+            try:
+                self._sslobj.do_handshake()
+                self._flush_outgoing()
+                return
+            except ssl.SSLWantReadError:
+                try:
+                    self._flush_outgoing()
+                    self._fill_incoming()
+                except (ModelCancelledError, TimeoutError):
+                    self.force_close()
+                    raise
+                except OSError as exc:
+                    self.force_close()
+                    raise urllib.error.URLError(exc) from exc
+            except ssl.SSLWantWriteError:
+                try:
+                    self._flush_outgoing()
+                except (ModelCancelledError, TimeoutError):
+                    self.force_close()
+                    raise
+                except OSError as exc:
+                    self.force_close()
+                    raise urllib.error.URLError(exc) from exc
+            except (ModelCancelledError, TimeoutError):
+                self.force_close()
+                raise
+            except OSError as exc:
+                self.force_close()
+                raise urllib.error.URLError(exc) from exc
+
+    def sendall(self, data: bytes | bytearray | memoryview) -> None:
+        if self._closed:
+            raise OSError("Socket is closed")
+        view = memoryview(data).cast("B")
+        total = len(view)
+        offset = 0
+        while offset < total:
+            self._outer._check_cancelled("while sending HTTP request")
+            try:
+                sent = self._sslobj.write(view[offset:])
+                offset += sent
+                self._flush_outgoing()
+            except ssl.SSLWantReadError:
+                self._flush_outgoing()
+                self._fill_incoming()
+            except ssl.SSLWantWriteError:
+                self._flush_outgoing()
+
+    def recv_into(self, buf: Any) -> int:
+        if self._closed:
+            return 0
+        view = memoryview(buf).cast("B")
+        if len(view) == 0:
+            return 0
+        while True:
+            self._outer._check_cancelled("while waiting for HTTP response")
+            try:
+                result: int | bytes = self._sslobj.read(len(view), view)
+                if isinstance(result, bytes):
+                    n = len(result)
+                    view[:n] = result
+                    return n
+                return result
+            except ssl.SSLZeroReturnError:
+                return 0
+            except ssl.SSLEOFError:
+                return 0
+            except ssl.SSLWantReadError:
+                self._flush_outgoing()
+                self._fill_incoming()
+            except ssl.SSLWantWriteError:
+                self._flush_outgoing()
+
+    def recv(self, bufsize: int) -> bytes:
+        buf = bytearray(max(1, bufsize))
+        n = self.recv_into(buf)
+        return bytes(buf[:n])
+
+    def makefile(self, mode: str = "r", buffering: int | None = None, *_args: Any, **_kwargs: Any):
+        if "r" not in mode:
+            raise ValueError(f"Unsupported socket makefile mode: {mode!r}")
+        self._io_refs += 1
+        raw = _CancellableRawIO(self)
+        buf_size = (
+            self._read_chunk_bytes
+            if (buffering is None or buffering < 0)
+            else max(1, int(buffering))
+        )
+        return io.BufferedReader(raw, buffer_size=buf_size)
+
+    def _release_io_ref(self) -> None:
+        if self._io_refs > 0:
+            self._io_refs -= 1
+        if self._io_refs <= 0 and self._close_requested:
+            self.force_close()
+
+    def settimeout(self, timeout: float | None) -> None:
+        if timeout is not None:
+            self._timeout = max(0.0, float(timeout))
+            self._outer.settimeout(self._timeout)
+
+    def gettimeout(self) -> float:
+        return self._timeout
+
+    def fileno(self) -> int:
+        return self._outer.fileno()
+
+    def force_close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._close_requested = True
+        self._outer.force_close()
+
+    def close(self) -> None:
+        self._close_requested = True
+        if self._io_refs <= 0:
+            self.force_close()
+
+
 def _format_authority(host: str, port: int) -> str:
     if ":" in host and not host.startswith("["):
         return f"[{host}]:{port}"
@@ -568,12 +782,19 @@ def _proxy_bypass_env(host: str, port: int, proxies: dict[str, str]) -> bool:
     no_proxy = proxies.get("no")
     if not no_proxy:
         return False
-    if no_proxy.strip() == "*":
-        return True
     host_lower = host.strip("[]").lower()
     host_port_lower = _format_authority(host_lower, port)
     for raw_entry in no_proxy.split(","):
-        entry = raw_entry.strip().lstrip(".").lower()
+        entry = raw_entry.strip().lower()
+        if not entry:
+            continue
+        if entry == "*":
+            return True
+        if entry.startswith("*."):
+            entry = entry[2:]
+        entry = entry.lstrip(".")
+        if entry.startswith("[") and entry.endswith("]"):
+            entry = entry[1:-1]
         if not entry:
             continue
         if host_lower == entry or host_port_lower == entry:
@@ -608,7 +829,7 @@ def _select_proxy(scheme: str, host: str, port: int) -> tuple[str, str, int, str
     proxy_host = parsed.hostname
     if not proxy_host:
         raise urllib.error.URLError(OSError(f"Malformed proxy URL: {proxy_url!r}"))
-    proxy_port = parsed.port or (443 if proxy_scheme == "https" else 80)
+    proxy_port = _parse_url_port(parsed, 443 if proxy_scheme == "https" else 80)
 
     auth_header: str | None = None
     if parsed.username is not None or parsed.password is not None:
@@ -669,14 +890,21 @@ class _CancellableHTTPConnection(http.client.HTTPConnection):
                     ssl_context=self._ssl_context,
                 )
             if self._use_tls:
-                tunnel_sock = _CancellableSocket(
-                    raw_sock,
-                    timeout=self._op_timeout,
-                    wall_deadline=self._wall_deadline,
-                    cancel_probe=self._cancel_probe,
-                    poll_interval=self._poll_interval,
-                    read_chunk_bytes=self._read_chunk_bytes,
-                )
+                try:
+                    tunnel_sock = _CancellableSocket(
+                        raw_sock,
+                        timeout=self._op_timeout,
+                        wall_deadline=self._wall_deadline,
+                        cancel_probe=self._cancel_probe,
+                        poll_interval=self._poll_interval,
+                        read_chunk_bytes=self._read_chunk_bytes,
+                    )
+                except BaseException:
+                    try:
+                        raw_sock.close()
+                    except OSError:
+                        pass
+                    raise
                 try:
                     _establish_proxy_tunnel(
                         tunnel_sock,
@@ -684,10 +912,28 @@ class _CancellableHTTPConnection(http.client.HTTPConnection):
                         target_port=self.port,
                         proxy_auth_header=proxy_auth,
                     )
-                    upgraded_raw = tunnel_sock.detach_raw_socket()
                 except BaseException:
-                    tunnel_sock.close()
+                    tunnel_sock.force_close()
                     raise
+                if proxy_scheme == "https":
+                    # Layer inner TLS via MemoryBIO so the outer proxy SSLSocket stays intact.
+                    inner_tls = _TLSTunnelSocket(
+                        tunnel_sock,
+                        server_hostname=self.host,
+                        timeout=self._op_timeout,
+                        wall_deadline=self._wall_deadline,
+                        cancel_probe=self._cancel_probe,
+                        read_chunk_bytes=self._read_chunk_bytes,
+                        ssl_context=self._ssl_context,
+                    )
+                    try:
+                        inner_tls.do_handshake()
+                    except BaseException:
+                        inner_tls.force_close()
+                        raise
+                    self.sock = inner_tls  # type: ignore[assignment]
+                    return
+                upgraded_raw = tunnel_sock.detach_raw_socket()
                 tls_sock = _wrap_tls_socket(
                     upgraded_raw,
                     server_hostname=self.host,
@@ -697,24 +943,38 @@ class _CancellableHTTPConnection(http.client.HTTPConnection):
                     poll_interval=self._poll_interval,
                     ssl_context=self._ssl_context,
                 )
+                try:
+                    self.sock = _CancellableSocket(  # type: ignore[assignment]
+                        tls_sock,
+                        timeout=self._op_timeout,
+                        wall_deadline=self._wall_deadline,
+                        cancel_probe=self._cancel_probe,
+                        poll_interval=self._poll_interval,
+                        read_chunk_bytes=self._read_chunk_bytes,
+                    )
+                except BaseException:
+                    try:
+                        tls_sock.close()
+                    except OSError:
+                        pass
+                    raise
+                return
+
+            try:
                 self.sock = _CancellableSocket(  # type: ignore[assignment]
-                    tls_sock,
+                    raw_sock,
                     timeout=self._op_timeout,
                     wall_deadline=self._wall_deadline,
                     cancel_probe=self._cancel_probe,
                     poll_interval=self._poll_interval,
                     read_chunk_bytes=self._read_chunk_bytes,
                 )
-                return
-
-            self.sock = _CancellableSocket(  # type: ignore[assignment]
-                raw_sock,
-                timeout=self._op_timeout,
-                wall_deadline=self._wall_deadline,
-                cancel_probe=self._cancel_probe,
-                poll_interval=self._poll_interval,
-                read_chunk_bytes=self._read_chunk_bytes,
-            )
+            except BaseException:
+                try:
+                    raw_sock.close()
+                except OSError:
+                    pass
+                raise
             return
 
         raw_sock = _connect_socket(
@@ -735,14 +995,21 @@ class _CancellableHTTPConnection(http.client.HTTPConnection):
                 poll_interval=self._poll_interval,
                 ssl_context=self._ssl_context,
             )
-        self.sock = _CancellableSocket(  # type: ignore[assignment]
-            raw_sock,
-            timeout=self._op_timeout,
-            wall_deadline=self._wall_deadline,
-            cancel_probe=self._cancel_probe,
-            poll_interval=self._poll_interval,
-            read_chunk_bytes=self._read_chunk_bytes,
-        )
+        try:
+            self.sock = _CancellableSocket(  # type: ignore[assignment]
+                raw_sock,
+                timeout=self._op_timeout,
+                wall_deadline=self._wall_deadline,
+                cancel_probe=self._cancel_probe,
+                poll_interval=self._poll_interval,
+                read_chunk_bytes=self._read_chunk_bytes,
+            )
+        except BaseException:
+            try:
+                raw_sock.close()
+            except OSError:
+                pass
+            raise
 
 
 class CancellableHTTPResponse:
@@ -824,7 +1091,7 @@ def _send_single_request(
         raise urllib.error.URLError(OSError(f"URL missing host: {url!r}"))
     use_tls = scheme == "https"
     default_port = 443 if use_tls else 80
-    port = parsed.port or default_port
+    port = _parse_url_port(parsed, default_port)
 
     proxy = _select_proxy(scheme, host, port)
     path_target = parsed.path or "/"
@@ -936,82 +1203,75 @@ def open_cancellable_request(
             ssl_context=ssl_context,
         )
 
-        if resp.status in _REDIRECT_STATUSES:
-            location = resp.headers.get("Location")
-            if location and redirects_remaining > 0:
-                redirects_remaining -= 1
-                next_url = urllib.parse.urljoin(current_url, location)
-                old_parsed = urllib.parse.urlsplit(current_url)
-                new_parsed = urllib.parse.urlsplit(next_url)
-                old_origin = (
-                    (old_parsed.scheme or "").lower(),
-                    (old_parsed.hostname or "").lower(),
-                    old_parsed.port
-                    or (443 if (old_parsed.scheme or "").lower() == "https" else 80),
-                )
-                new_origin = (
-                    (new_parsed.scheme or "").lower(),
-                    (new_parsed.hostname or "").lower(),
-                    new_parsed.port
-                    or (443 if (new_parsed.scheme or "").lower() == "https" else 80),
-                )
-                if resp.status in (301, 302, 303) and method != "HEAD":
-                    method = "GET"
-                    body = None
-                    headers = {
-                        k: v
-                        for k, v in headers.items()
-                        if k.lower() not in ("content-length", "content-type")
-                    }
-                if old_origin != new_origin:
-                    headers = {
-                        k: v
-                        for k, v in headers.items()
-                        if k.lower()
-                        not in ("authorization", "proxy-authorization", "cookie", "host")
-                    }
-                else:
-                    headers = {k: v for k, v in headers.items() if k.lower() != "host"}
-                try:
-                    resp.close()
-                finally:
-                    conn.close()
-                current_url = next_url
-                continue
+        handed_off = False
+        try:
+            if resp.status in _REDIRECT_STATUSES:
+                location = resp.headers.get("Location")
+                if location and redirects_remaining > 0:
+                    redirects_remaining -= 1
+                    next_url = urllib.parse.urljoin(current_url, location)
+                    old_parsed = urllib.parse.urlsplit(current_url)
+                    new_parsed = urllib.parse.urlsplit(next_url)
+                    old_scheme = (old_parsed.scheme or "").lower()
+                    new_scheme = (new_parsed.scheme or "").lower()
+                    if new_scheme not in ("http", "https"):
+                        raise urllib.error.URLError(
+                            OSError(f"Unsupported redirect URL scheme: {new_scheme!r}")
+                        )
+                    old_origin = (
+                        old_scheme,
+                        (old_parsed.hostname or "").lower(),
+                        _parse_url_port(old_parsed, 443 if old_scheme == "https" else 80),
+                    )
+                    new_origin = (
+                        new_scheme,
+                        (new_parsed.hostname or "").lower(),
+                        _parse_url_port(new_parsed, 443 if new_scheme == "https" else 80),
+                    )
+                    if resp.status in (301, 302, 303) and method != "HEAD":
+                        method = "GET"
+                        body = None
+                        headers = {
+                            k: v
+                            for k, v in headers.items()
+                            if k.lower() not in ("content-length", "content-type")
+                        }
+                    if old_origin != new_origin:
+                        headers = {k: v for k, v in headers.items() if not _is_sensitive_header(k)}
+                    else:
+                        headers = {k: v for k, v in headers.items() if k.lower() != "host"}
+                    current_url = next_url
+                    continue
 
-            # Redirect limit reached or missing Location: surface as HTTPError.
-            try:
+                # Redirect limit reached or missing Location: surface as HTTPError.
                 err_body = resp.read()
-            finally:
-                try:
-                    resp.close()
-                finally:
-                    conn.close()
-            raise urllib.error.HTTPError(
-                url=current_url,
-                code=resp.status,
-                msg=resp.reason,
-                hdrs=resp.headers,
-                fp=io.BytesIO(err_body),
-            )
+                raise urllib.error.HTTPError(
+                    url=current_url,
+                    code=resp.status,
+                    msg=resp.reason,
+                    hdrs=resp.headers,
+                    fp=io.BytesIO(err_body),
+                )
 
-        if resp.status >= 400:
-            try:
+            if resp.status >= 400:
                 err_body = resp.read()
-            finally:
+                raise urllib.error.HTTPError(
+                    url=current_url,
+                    code=resp.status,
+                    msg=resp.reason,
+                    hdrs=resp.headers,
+                    fp=io.BytesIO(err_body),
+                )
+
+            wrapped = CancellableHTTPResponse(conn, resp, current_url)
+            handed_off = True
+            return wrapped
+        finally:
+            if not handed_off:
                 try:
                     resp.close()
                 finally:
                     conn.close()
-            raise urllib.error.HTTPError(
-                url=current_url,
-                code=resp.status,
-                msg=resp.reason,
-                hdrs=resp.headers,
-                fp=io.BytesIO(err_body),
-            )
-
-        return CancellableHTTPResponse(conn, resp, current_url)
 
 
 def open_http_request(
