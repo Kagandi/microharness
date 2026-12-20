@@ -1090,13 +1090,85 @@ def create_plugin(ctx):
         )
         return pdir
 
-    def test_deferred_plugin_tools_stay_hidden_until_tool_search_activates_them(self):
+    def test_deferred_plugin_tools_preserve_static_schemas_via_tool_call_by_default(self):
+        self._create_deferred_plugin(manifest_defer=True)
+
+        seen_schemas: list[list[str]] = []
+        seen_schema_blobs: list[str] = []
+        seen_prompts: list[str] = []
+
+        class StaticSearchThenToolCallModel:
+            def __init__(self):
+                self.step = 0
+
+            def generate(self, messages, tools):
+                seen_prompts.append(messages[0].content)
+                seen_schemas.append([t["function"]["name"] for t in tools])
+                seen_schema_blobs.append(json.dumps(tools, sort_keys=True))
+                self.step += 1
+                if self.step == 1:
+                    return (
+                        "Search CRM tools",
+                        [ToolCall(id="s1", name="tool_search", arguments={"query": "contact"})],
+                    )
+                if self.step == 2:
+                    return (
+                        "Call deferred CRM lookup tool via tool_call",
+                        [
+                            ToolCall(
+                                id="c1",
+                                name="tool_call",
+                                arguments={
+                                    "name": "crm_lookup_contact",
+                                    "arguments": {"email": "a@b.com"},
+                                },
+                            )
+                        ],
+                    )
+                return "Done.", []
+
+        harness = Harness(
+            model=StaticSearchThenToolCallModel(),
+            workspace_dir=self.workspace,
+            global_dir=self.global_dir,
+            runs_dir=self.runs_dir,
+            max_step_retries=0,
+            verbose=False,
+        )
+        res = harness.run(
+            Task(id="defer_e2e_static", instruction="Find contact a@b.com", max_steps=5)
+        )
+        self.assertTrue(res.passed)
+
+        # Step 0: deferred tools are omitted from prompt schemas; tool_search + tool_call are present
+        self.assertIn("tool_search", seen_schemas[0])
+        self.assertIn("tool_call", seen_schemas[0])
+        self.assertNotIn("crm_lookup_contact", seen_schemas[0])
+        self.assertNotIn("crm_create_ticket", seen_schemas[0])
+        self.assertIn(
+            "Deferred tools available (2 tools hidden from upfront schemas): "
+            "use `tool_search` to inspect schemas and `tool_call` to invoke matching tools.",
+            seen_prompts[0],
+        )
+
+        # KV-cache prefix stability: schemas stay byte-for-byte identical across all steps
+        self.assertEqual(len(seen_schema_blobs), 3)
+        self.assertEqual(seen_schema_blobs[1], seen_schema_blobs[0])
+        self.assertEqual(seen_schema_blobs[2], seen_schema_blobs[0])
+
+        trace = json.loads(Path(res.trace_path).read_text(encoding="utf-8"))
+        search_payload = json.loads(trace["steps"][0]["tool_results"][0]["output"])
+        self.assertEqual([item["name"] for item in search_payload], ["crm_lookup_contact"])
+        self.assertTrue(search_payload[0]["deferred"])
+        self.assertEqual(trace["steps"][1]["tool_results"][0]["output"], "contact:a@b.com")
+
+    def test_deferred_plugin_tools_opt_in_schema_activation(self):
         self._create_deferred_plugin(manifest_defer=True)
 
         seen_schemas: list[list[str]] = []
         seen_prompts: list[str] = []
 
-        class SearchThenCallModel:
+        class OptInActivateModel:
             def __init__(self):
                 self.step = 0
 
@@ -1106,12 +1178,12 @@ def create_plugin(ctx):
                 self.step += 1
                 if self.step == 1:
                     return (
-                        "Search CRM tools",
+                        "Search and activate CRM tools",
                         [ToolCall(id="s1", name="tool_search", arguments={"query": "contact"})],
                     )
                 if self.step == 2:
                     return (
-                        "Call activated CRM lookup tool",
+                        "Call activated CRM lookup tool directly",
                         [
                             ToolCall(
                                 id="c1",
@@ -1123,23 +1195,22 @@ def create_plugin(ctx):
                 return "Done.", []
 
         harness = Harness(
-            model=SearchThenCallModel(),
+            model=OptInActivateModel(),
             workspace_dir=self.workspace,
             global_dir=self.global_dir,
             runs_dir=self.runs_dir,
+            tool_search_keep_schemas_static=False,
             max_step_retries=0,
             verbose=False,
         )
-        res = harness.run(Task(id="defer_e2e", instruction="Find contact a@b.com", max_steps=5))
+        res = harness.run(Task(id="defer_e2e_dyn", instruction="Find contact a@b.com", max_steps=5))
         self.assertTrue(res.passed)
 
-        # Step 0: deferred tools are omitted from prompt schemas; tool_search is present
+        # Step 0: deferred tools are omitted; prompt tells model to activate matching tools
         self.assertIn("tool_search", seen_schemas[0])
         self.assertNotIn("crm_lookup_contact", seen_schemas[0])
         self.assertNotIn("crm_create_ticket", seen_schemas[0])
-        self.assertIn(
-            "Deferred tools available (2 tools hidden from upfront schemas)", seen_prompts[0]
-        )
+        self.assertIn("activate matching tools", seen_prompts[0])
 
         # Step 1: only the matched tool was activated; unrelated deferred tool stays hidden
         self.assertIn("crm_lookup_contact", seen_schemas[1])
@@ -1148,12 +1219,13 @@ def create_plugin(ctx):
         trace = json.loads(Path(res.trace_path).read_text(encoding="utf-8"))
         search_payload = json.loads(trace["steps"][0]["tool_results"][0]["output"])
         self.assertEqual([item["name"] for item in search_payload], ["crm_lookup_contact"])
+        self.assertFalse(search_payload[0]["deferred"])
         self.assertEqual(trace["steps"][1]["tool_results"][0]["output"], "contact:a@b.com")
 
     def test_subset_defer_and_code_mode_tools_search_and_subagent_inheritance(self):
         from core.environment import Environment
         from core.subagents import BUILTIN_SUBAGENTS, SubagentTool
-        from core.tools import ToolRegistry, ToolSearchTool
+        from core.tools import ToolCallTool, ToolRegistry, ToolSearchTool
 
         # Defer only crm_create_ticket via config override (manifest defer=False)
         self._create_deferred_plugin(manifest_defer=False)
@@ -1196,10 +1268,11 @@ def create_plugin(ctx):
         res = harness.run(Task(id="defer_cm", instruction="Create ticket", max_steps=4))
         self.assertTrue(res.passed)
 
-        # crm_lookup_contact is active; crm_create_ticket is deferred while tool_search is present
+        # crm_lookup_contact is active; crm_create_ticket is deferred while tool_search + tool_call are present
         self.assertIn("crm_lookup_contact", seen_schemas[0])
         self.assertNotIn("crm_create_ticket", seen_schemas[0])
         self.assertIn("tool_search", seen_schemas[0])
+        self.assertIn("tool_call", seen_schemas[0])
 
         trace = json.loads(Path(res.trace_path).read_text(encoding="utf-8"))
         cm_out = json.loads(trace["steps"][0]["tool_results"][0]["output"])
@@ -1207,7 +1280,7 @@ def create_plugin(ctx):
         self.assertTrue(cm_out["deferred"])
         self.assertEqual(cm_out["out"], "ticket:Login bug")
 
-        # ToolSearchTool validation + repeated search after activation + worker inheritance
+        # ToolSearchTool + ToolCallTool validation + repeated search after activation + subagent isolation
         env = Environment(
             workspace_dir=self.workspace,
             logs_dir=self.temp_dir / "logs",
@@ -1226,6 +1299,16 @@ def create_plugin(ctx):
                 def execute(self):
                     return 0, "ok"
 
+            class DummyMutatingDeferred:
+                name = "dummy_mutator"
+                description = "Mutating deferred tool"
+                parameters = {"type": "object", "properties": {}}
+                deferred = True
+                modifies_files = True
+
+                def execute(self):
+                    return 0, "mutated"
+
             class NonDiscoverableDeferred:
                 name = "hidden_internal"
                 description = "Internal non-discoverable"
@@ -1237,9 +1320,12 @@ def create_plugin(ctx):
                     return 0, "internal"
 
             reg.register(DummyDeferred())
+            reg.register(DummyMutatingDeferred())
             reg.register(NonDiscoverableDeferred())
             ts = ToolSearchTool(reg)
+            tc = ToolCallTool(reg)
             reg.register(ts)
+            reg.register(tc)
 
             self.assertEqual(ts.execute(query=123)[0], 1)  # type: ignore[arg-type]
             self.assertEqual(ts.execute(query="x", limit=0)[0], 1)
@@ -1248,21 +1334,57 @@ def create_plugin(ctx):
             self.assertEqual(code_none, 0)
             self.assertIn("No deferred tools matched", out_none)
 
-            # Subagent worker inherits discoverable deferred tools (still deferred) + tool_search,
+            # Subagent worker inherits discoverable deferred tools (still deferred) + isolated tool_search & tool_call,
             # while skipping non-discoverable deferred tools.
             sub_tool = SubagentTool(
                 env=env, parent_registry=reg, subagents=BUILTIN_SUBAGENTS, model_getter=lambda: None
             )
             worker_reg = sub_tool._build_child_registry(BUILTIN_SUBAGENTS["worker"], env)
             self.assertTrue(worker_reg.is_deferred("dummy_deferred"))
+            self.assertTrue(worker_reg.is_deferred("dummy_mutator"))
             self.assertNotIn("hidden_internal", worker_reg)
             self.assertIn("tool_search", worker_reg)
+            self.assertIn("tool_call", worker_reg)
+            worker_tc = worker_reg.get("tool_call")
+            self.assertIsInstance(worker_tc, ToolCallTool)
+            self.assertIs(worker_tc._registry, worker_reg)  # type: ignore[union-attr]
+            worker_call = worker_reg.dispatch(
+                ToolCall(id="wc1", name="tool_call", arguments={"name": "dummy_deferred"})
+            )
+            self.assertEqual(worker_call.exit_code, 0)
+            self.assertEqual(worker_call.output, "ok")
 
-            # Activating via tool_search keeps repeated searches working
-            c1, o1 = ts.execute(query="dummy")
+            # Read-only subagent cannot escape via tool_call to invoke a parent mutating deferred tool
+            from core.subagents import Subagent
+
+            ro_spec = Subagent(
+                name="ro_child",
+                description="Read-only child",
+                system_prompt="inspect",
+                scope="builtin",
+                read_only=True,
+                tools=None,
+            )
+            ro_reg = sub_tool._build_child_registry(ro_spec, env)
+            self.assertIn("dummy_deferred", ro_reg)
+            self.assertNotIn("dummy_mutator", ro_reg)
+            self.assertIn("tool_call", ro_reg)
+            ro_escape = ro_reg.dispatch(
+                ToolCall(id="ro_esc", name="tool_call", arguments={"name": "dummy_mutator"})
+            )
+            self.assertEqual(ro_escape.exit_code, 1)
+            self.assertIn("Unknown deferred tool", ro_escape.output)
+
+            # Default tool_search keeps dummy_deferred deferred; explicit activate=True activates it
+            c0, o0 = ts.execute(query="dummy_deferred")
+            self.assertEqual(c0, 0)
+            self.assertTrue(reg.is_deferred("dummy_deferred"))
+            self.assertTrue(json.loads(o0)[0]["deferred"])
+
+            c1, o1 = ts.execute(query="dummy_deferred", activate=True)
             self.assertEqual(c1, 0)
             self.assertFalse(reg.is_deferred("dummy_deferred"))
-            c2, o2 = ts.execute(query="dummy")
+            c2, o2 = ts.execute(query="dummy_deferred")
             self.assertEqual(c2, 0)
             self.assertEqual(json.loads(o2)[0]["name"], "dummy_deferred")
         finally:

@@ -169,6 +169,7 @@ from core.tools import (
     GrepTool,
     ReadFileTool,
     Tool,
+    ToolCallTool,
     ToolRegistry,
     ToolSearchTool,
     WriteFileTool,
@@ -265,6 +266,7 @@ class Harness:
         finish_review_gate_max_cost_usd: float | None = None,
         include_tool_docs: bool | None = None,
         include_inspection_tools: bool | None = None,
+        tool_search_keep_schemas_static: bool | None = None,
         permission_mode: str | None = None,
         checkpoints: bool | None = None,
         checkpoint_workspace_snapshot: bool | None = None,
@@ -326,6 +328,7 @@ class Harness:
             finish_review_gate_max_cost_usd=finish_review_gate_max_cost_usd,
             include_tool_docs=include_tool_docs,
             include_inspection_tools=include_inspection_tools,
+            tool_search_keep_schemas_static=tool_search_keep_schemas_static,
             permission_mode=permission_mode,
             checkpoints=checkpoints,
             checkpoint_workspace_snapshot=checkpoint_workspace_snapshot,
@@ -436,6 +439,7 @@ class Harness:
         finish_review_gate_max_cost_usd: float | None,
         include_tool_docs: bool | None,
         include_inspection_tools: bool | None,
+        tool_search_keep_schemas_static: bool | None,
         permission_mode: str | None,
         checkpoints: bool | None,
         checkpoint_workspace_snapshot: bool | None,
@@ -516,6 +520,7 @@ class Harness:
             finish_review_gate_max_cost_usd=finish_review_gate_max_cost_usd,
             include_tool_docs=include_tool_docs,
             include_inspection_tools=include_inspection_tools,
+            tool_search_keep_schemas_static=tool_search_keep_schemas_static,
             permission_mode=permission_mode,
             checkpoints=checkpoints,
             checkpoint_workspace_snapshot=checkpoint_workspace_snapshot,
@@ -580,6 +585,7 @@ class Harness:
         self.max_completion_tokens: int | None = cfg.max_completion_tokens
         self.include_tool_docs = cfg.include_tool_docs
         self.include_inspection_tools = cfg.include_inspection_tools
+        self.tool_search_keep_schemas_static = cfg.tool_search_keep_schemas_static
         self.permission_mode = cfg.permission_mode
         self.checkpoints_enabled = cfg.checkpoints
         self.checkpoint_workspace_snapshot: bool = cfg.checkpoint_workspace_snapshot
@@ -1923,7 +1929,20 @@ class Harness:
                 or "tool_search" in self.preset.tools
             )
         ):
-            registry.register(ToolSearchTool(registry))
+            registry.register(
+                ToolSearchTool(
+                    registry,
+                    keep_schemas_static=self.tool_search_keep_schemas_static,
+                )
+            )
+        if (
+            registry.discoverable_deferred_tools()
+            and "tool_call" not in registry
+            and (
+                self.preset is None or self.preset.tools is None or "tool_call" in self.preset.tools
+            )
+        ):
+            registry.register(ToolCallTool(registry))
 
         if require_finish_tool and "finish" not in registry:
             registry.register(FinishTool())

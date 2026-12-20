@@ -438,6 +438,11 @@ _SCALAR_SETTING_SPECS: tuple[_SettingSpec, ...] = (
     ),
     _SettingSpec("include_tool_docs", _coerce_bool, default_key="include_tool_docs"),
     _SettingSpec("include_inspection_tools", _coerce_bool, default_key="include_inspection_tools"),
+    _SettingSpec(
+        "tool_search_keep_schemas_static",
+        _coerce_bool,
+        default_key="tool_search_keep_schemas_static",
+    ),
     _SettingSpec("checkpoints", _coerce_bool, default=True),
     _SettingSpec(
         "checkpoint_workspace_snapshot", _coerce_bool, default_key="checkpoint_workspace_snapshot"
@@ -645,6 +650,7 @@ class HarnessConfig:
     finish_review_gate_max_cost_usd: float | None = None
     include_tool_docs: bool | None = None
     include_inspection_tools: bool | None = None
+    tool_search_keep_schemas_static: bool | None = None
     permission_mode: str | None = None
     checkpoints: bool | None = None
     checkpoint_workspace_snapshot: bool | None = None
@@ -712,6 +718,7 @@ class ResolvedConfig:
     finish_review_gate_max_cost_usd: float | None = None
     include_tool_docs: bool = True
     include_inspection_tools: bool = False
+    tool_search_keep_schemas_static: bool = True
     permission_mode: str = "auto"
     checkpoints: bool = True
     checkpoint_workspace_snapshot: bool = False

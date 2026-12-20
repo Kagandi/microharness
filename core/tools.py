@@ -10,7 +10,7 @@ import os
 import re
 import shlex
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -19,7 +19,7 @@ from core.discovery import check_git_ignored, discover_resources
 from core.environment import Environment, validate_read_only_git_args
 from core.hooks import POST_TOOL, PRE_TOOL, HookContext, HookRegistry
 from core.protocols import ModelCancelledError
-from core.types import ContentPart, ToolCall, ToolResult, normalize_image_part
+from core.types import ContentPart, ToolCall, ToolOutput, ToolResult, normalize_image_part
 
 if TYPE_CHECKING:
     from core.memory import Memory
@@ -41,6 +41,7 @@ class Tool(Protocol):
 
 DEFAULT_MAX_TOOL_TOKENS: int = int(get_default("max_tool_tokens"))
 DEFAULT_TOOL_SEARCH_MAX_RESULTS: int = int(get_default("tool_search_max_results"))
+DEFAULT_TOOL_SEARCH_KEEP_SCHEMAS_STATIC: bool = bool(get_default("tool_search_keep_schemas_static"))
 DEFAULT_MAX_GREP_MATCHES: int = int(get_default("max_grep_matches"))
 DEFAULT_MAX_GREP_CONTEXT_LINES: int = int(get_default("max_grep_context_lines"))
 DEFAULT_MAX_GREP_FILE_BYTES: int = int(get_default("max_grep_file_bytes"))
@@ -1123,6 +1124,15 @@ class ToolRegistry:
         """Exposes the owning loop's ``Memory`` to pre_tool/post_tool hooks (read-only by convention)."""
         self._hook_memory = memory
 
+    def resolve_effective_call(self, tool_call: ToolCall) -> ToolCall:
+        """Resolves a valid ``tool_call`` indirection to its target ``ToolCall``, or returns ``tool_call``."""
+        tool = self._tools.get(tool_call.name)
+        if isinstance(tool, ToolCallTool) and isinstance(tool_call.arguments, Mapping):
+            delegated, _ = tool.resolve_call(tool_call.arguments, call_id=tool_call.id)
+            if delegated is not None:
+                return delegated
+        return tool_call
+
     def dispatch(
         self,
         tool_call: ToolCall,
@@ -1156,6 +1166,20 @@ class ToolRegistry:
                     tool_call.name, tool_call.arguments["_raw_arguments"]
                 ),
                 exit_code=1,
+            )
+
+        if isinstance(tool, ToolCallTool):
+            delegated, err = tool.resolve_call(tool_call.arguments, call_id=tool_call.id)
+            if delegated is None:
+                return ToolResult(
+                    call_id=tool_call.id,
+                    output=err,
+                    exit_code=1,
+                )
+            return tool._registry.dispatch(
+                delegated,
+                step_index=step_index,
+                truncate_output=truncate_output,
             )
 
         raw_path = tool_call.arguments.get("path")
@@ -1519,13 +1543,14 @@ def search_tools_by_query(
 
 
 class ToolSearchTool:
-    """Generic search-and-activate tool for deferred plugin/extension tools."""
+    """Generic search tool for deferred plugin/extension tools."""
 
     name = "tool_search"
     parallel_safe = True
     description = (
-        "Search deferred plugin tools by keyword, inspect their JSON parameter schemas, "
-        "and activate matching tools so they can be called directly."
+        "Search deferred plugin tools by keyword and inspect their JSON parameter schemas. "
+        "Invoke matched deferred tools via `tool_call` to keep top-level tool schemas static "
+        "for prompt-cache stability."
     )
     parameters = {
         "type": "object",
@@ -1539,11 +1564,14 @@ class ToolSearchTool:
             },
             "limit": {
                 "type": "integer",
-                "description": "Maximum number of matching tools to return and activate.",
+                "description": "Maximum number of matching tools to return.",
             },
             "activate": {
                 "type": "boolean",
-                "description": "Whether to activate matched tools for direct calling (default: true).",
+                "description": (
+                    "Whether to activate matched tools into top-level schemas for direct calling "
+                    "(default: false; activating mutates tool schemas and invalidates prompt KV-cache)."
+                ),
             },
         },
         "required": ["query"],
@@ -1554,25 +1582,55 @@ class ToolSearchTool:
         registry: ToolRegistry,
         *,
         max_results: int = DEFAULT_TOOL_SEARCH_MAX_RESULTS,
+        keep_schemas_static: bool = DEFAULT_TOOL_SEARCH_KEEP_SCHEMAS_STATIC,
     ):
         self._registry = registry
         self._max_results = max_results
+        self.keep_schemas_static = bool(keep_schemas_static)
+        if not self.keep_schemas_static:
+            self.description = (
+                "Search deferred plugin tools by keyword, inspect their JSON parameter schemas, "
+                "and activate matching tools so they can be called directly."
+            )
+            self.parameters = {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": (
+                            "Search query matching tool name or description "
+                            "(empty string lists deferred tools)."
+                        ),
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of matching tools to return and activate.",
+                    },
+                    "activate": {
+                        "type": "boolean",
+                        "description": "Whether to activate matched tools for direct calling (default: true).",
+                    },
+                },
+                "required": ["query"],
+            }
 
     def execute(
         self,
         query: str = "",
         limit: int | None = None,
-        activate: bool = True,
+        activate: bool | None = None,
     ) -> tuple[int, str]:
         if not isinstance(query, str):
             return 1, "Error: 'query' must be a string."
-        if not isinstance(activate, bool):
+        if activate is not None and not isinstance(activate, bool):
             return 1, "Error: 'activate' must be a boolean."
         effective_limit = self._max_results
         if limit is not None:
             if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
                 return 1, "Error: 'limit' must be a positive integer."
             effective_limit = min(limit, self._max_results)
+
+        should_activate = (not self.keep_schemas_static) if activate is None else activate
 
         pool = self._registry.searchable_deferred_tools()
         matches = search_tools_by_query(pool.values(), query=query)
@@ -1582,7 +1640,7 @@ class ToolSearchTool:
         sliced = matches[:effective_limit]
         payload = []
         for tool in sliced:
-            if activate:
+            if should_activate:
                 self._registry.activate(tool.name)
             payload.append(
                 {
@@ -1600,3 +1658,113 @@ class ToolSearchTool:
             else ""
         )
         return 0, json.dumps(payload, separators=(",", ":")) + note
+
+
+class ToolCallTool:
+    """KV-cache-stable indirection tool for invoking discoverable deferred tools."""
+
+    name = "tool_call"
+    may_mutate = True
+    description = (
+        "Invoke a discovered deferred tool by name without mutating top-level tool schemas. "
+        "Use `tool_search` first to inspect the tool's parameter schema."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "Exact name of the deferred tool to invoke (discover via `tool_search`).",
+            },
+            "arguments": {
+                "type": "object",
+                "description": "JSON object of arguments matching the target tool's parameter schema.",
+            },
+        },
+        "required": ["name"],
+    }
+
+    def __init__(self, registry: ToolRegistry):
+        self._registry = registry
+
+    def resolve_call(
+        self,
+        arguments: Mapping[str, Any],
+        *,
+        call_id: str,
+    ) -> tuple[ToolCall | None, str]:
+        """Validates ``tool_call`` arguments and resolves them to a concrete target ``ToolCall``."""
+        if not isinstance(arguments, Mapping):
+            return None, "Error: 'tool_call' arguments must be a JSON object."
+
+        unexpected = sorted(str(k) for k in arguments if k not in ("name", "arguments"))
+        if unexpected:
+            return (
+                None,
+                f"Error: Unexpected parameter(s) for '{self.name}': {', '.join(unexpected)}. "
+                "Expected 'name' and optional 'arguments'.",
+            )
+
+        raw_name = arguments.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            return None, "Error: 'name' must be a non-empty string."
+        clean_name = raw_name.strip()
+
+        if clean_name == self.name:
+            return None, f"Error: '{self.name}' cannot invoke itself recursively."
+
+        target = self._registry.get(clean_name)
+        if isinstance(target, ToolCallTool):
+            return (
+                None,
+                f"Error: Tool '{clean_name}' cannot be invoked recursively via '{self.name}'.",
+            )
+        if target is None:
+            return (
+                None,
+                f"Error: Unknown deferred tool '{clean_name}'. "
+                "Use 'tool_search' to discover available deferred tools.",
+            )
+
+        if clean_name not in self._registry.searchable_deferred_tools():
+            if self._registry.is_deferred(clean_name):
+                return (
+                    None,
+                    f"Error: Tool '{clean_name}' is not discoverable and cannot be invoked via '{self.name}'.",
+                )
+            return (
+                None,
+                f"Error: Tool '{clean_name}' is not a deferred tool; call '{clean_name}' directly instead.",
+            )
+
+        raw_args = arguments.get("arguments")
+        if raw_args is None:
+            args_dict: dict[str, Any] = {}
+        elif isinstance(raw_args, dict):
+            if "_raw_arguments" in raw_args:
+                return None, _format_malformed_json_error(clean_name, raw_args["_raw_arguments"])
+            args_dict = dict(raw_args)
+        else:
+            return (
+                None,
+                f"Error: 'arguments' for deferred tool '{clean_name}' must be a JSON object, "
+                f"got: {type(raw_args).__name__}.",
+            )
+
+        return ToolCall(id=call_id, name=clean_name, arguments=args_dict), ""
+
+    def execute(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> tuple[int, str]:
+        delegated, err = self.resolve_call(
+            {"name": name, "arguments": arguments},
+            call_id=self.name,
+        )
+        if delegated is None:
+            return 1, err
+        result = self._registry.dispatch(delegated, step_index=0)
+        if result.images:
+            return result.exit_code, ToolOutput(result.output, images=result.images)
+        return result.exit_code, result.output

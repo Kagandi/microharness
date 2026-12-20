@@ -171,6 +171,19 @@ def _format_tool_search_action(args: Any) -> str:
     return f"● Tool search {query!r}"
 
 
+def _format_tool_call_action(args: Any) -> str:
+    if not isinstance(args, dict):
+        return f"● Tool call ({args})"
+    name = str(args.get("name", "")).strip() or "unknown"
+    nested = args.get("arguments")
+    if isinstance(nested, dict) and nested:
+        keys = ", ".join(str(k) for k in list(nested.keys())[:4])
+        if len(nested) > 4:
+            keys += ", ..."
+        return f"● Tool call {name}({keys})"
+    return f"● Tool call {name}()"
+
+
 ActionFormatter = Callable[[Any], str]
 # The global registry of tool summaries, mutable via register/unregister.
 _ACTION_FORMATTERS: dict[str, ActionFormatter] = {
@@ -185,6 +198,7 @@ _ACTION_FORMATTERS: dict[str, ActionFormatter] = {
     "subagent": _format_subagent_action,
     "code_mode": _format_code_mode_action,
     "tool_search": _format_tool_search_action,
+    "tool_call": _format_tool_call_action,
 }
 
 

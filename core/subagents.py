@@ -56,6 +56,7 @@ from core.session import (
 )
 from core.skills import _description_from_frontmatter, _first_heading, _split_frontmatter
 from core.tools import (
+    DEFAULT_TOOL_SEARCH_KEEP_SCHEMAS_STATIC,
     BashTool,
     EditFileTool,
     GitReadTool,
@@ -63,6 +64,7 @@ from core.tools import (
     GrepTool,
     ReadFileTool,
     Tool,
+    ToolCallTool,
     ToolRegistry,
     ToolSearchTool,
     WriteFileTool,
@@ -992,8 +994,17 @@ class SubagentTool:
         )
         parent_discoverable = self.parent_registry.discoverable_deferred_tools()
         parent_has_tool_search = "tool_search" in self.parent_registry
+        parent_has_tool_call = "tool_call" in self.parent_registry
+        parent_tool_search = self.parent_registry.get("tool_search")
+        parent_keep_static = bool(
+            getattr(
+                parent_tool_search,
+                "keep_schemas_static",
+                DEFAULT_TOOL_SEARCH_KEEP_SCHEMAS_STATIC,
+            )
+        )
         for name, tool in self.parent_registry.registered_tools().items():
-            if name in BLOCKED_CHILD_TOOLS or name == "tool_search":
+            if name in BLOCKED_CHILD_TOOLS or name in ("tool_search", "tool_call"):
                 continue
             is_parent_deferred = self.parent_registry.is_deferred(name)
             if is_parent_deferred:
@@ -1027,7 +1038,15 @@ class SubagentTool:
             and (parent_has_tool_search or (spec.tools is not None and "tool_search" in spec.tools))
             and (spec.tools is None or "tool_search" in spec.tools)
         ):
-            child_registry.register(ToolSearchTool(child_registry))
+            child_registry.register(
+                ToolSearchTool(child_registry, keep_schemas_static=parent_keep_static)
+            )
+        if (
+            child_registry.discoverable_deferred_tools()
+            and (parent_has_tool_call or (spec.tools is not None and "tool_call" in spec.tools))
+            and (spec.tools is None or "tool_call" in spec.tools)
+        ):
+            child_registry.register(ToolCallTool(child_registry))
         return child_registry
 
     def _record_usage(

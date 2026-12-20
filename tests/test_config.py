@@ -618,6 +618,7 @@ class TestDeclarativeDefaults(unittest.TestCase):
             DEFAULT_GREP_BINARY_SNIFF_BYTES,
             DEFAULT_MAX_GREP_FILE_BYTES,
             DEFAULT_MAX_TOOL_TOKENS,
+            DEFAULT_TOOL_SEARCH_KEEP_SCHEMAS_STATIC,
             DEFAULT_TOOL_SEARCH_MAX_RESULTS,
         )
         from core.tui_session import DEFAULT_STREAM, STREAM_REDRAW_INTERVAL
@@ -630,6 +631,24 @@ class TestDeclarativeDefaults(unittest.TestCase):
         self.assertEqual(DEFAULT_TRIGGER_RATIO, raw["trigger_ratio"])
         self.assertEqual(DEFAULT_MAX_TOOL_TOKENS, raw["max_tool_tokens"])
         self.assertEqual(DEFAULT_TOOL_SEARCH_MAX_RESULTS, raw["tool_search_max_results"])
+        self.assertEqual(
+            DEFAULT_TOOL_SEARCH_KEEP_SCHEMAS_STATIC,
+            raw["tool_search_keep_schemas_static"],
+        )
+        self.assertTrue(DEFAULT_TOOL_SEARCH_KEEP_SCHEMAS_STATIC)
+        self.assertTrue(
+            HarnessConfig().resolve(ConfigLayers.of({}, {})).tool_search_keep_schemas_static
+        )
+        self.assertFalse(
+            HarnessConfig()
+            .resolve(ConfigLayers.of({"tool_search_keep_schemas_static": False}, {}))
+            .tool_search_keep_schemas_static
+        )
+        self.assertTrue(
+            HarnessConfig(tool_search_keep_schemas_static=True)
+            .resolve(ConfigLayers.of({"tool_search_keep_schemas_static": False}, {}))
+            .tool_search_keep_schemas_static
+        )
         self.assertEqual(DEFAULT_MAX_SNAPSHOT_FILES, raw["max_snapshot_files"])
         self.assertEqual(DEFAULT_MAX_SNAPSHOT_BYTES, raw["max_snapshot_bytes"])
         self.assertEqual(DEFAULT_MAX_DISCOVERY_FILES, raw["max_discovery_files"])
