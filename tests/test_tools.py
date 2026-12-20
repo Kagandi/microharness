@@ -2455,6 +2455,47 @@ class TestReadOnlyInspectionTools(unittest.TestCase):
         self.assertTrue(done2)
         self.assertEqual(trace2.tool_results[0]["output"], "done!")
 
+    def test_glob_and_grep_skip_escaping_and_broken_symlinks(self):
+        with (
+            tempfile.TemporaryDirectory() as ws_tmp,
+            tempfile.TemporaryDirectory() as ext_tmp,
+            tempfile.TemporaryDirectory() as allowed_tmp,
+        ):
+            ws = Path(ws_tmp)
+            ext = Path(ext_tmp)
+            allowed = Path(allowed_tmp)
+            secret_file = ext / "secret.txt"
+            secret_file.write_text("HOST_SECRET_TOKEN=xyz\n", encoding="utf-8")
+            allowed_file = allowed / "shared.txt"
+            allowed_file.write_text("ALLOWED_SHARED_TOKEN=ok\n", encoding="utf-8")
+
+            env = Environment(workspace_dir=ws, allowed_read_dirs=[allowed])
+            env.write_file("real.txt", "IN_WORKSPACE_TOKEN=yes\n")
+            (ws / "escape.txt").symlink_to(secret_file)
+            (ws / "broken.txt").symlink_to(ext / "missing.txt")
+            (ws / "in_ws_link.txt").symlink_to(ws / "real.txt")
+            (ws / "allowed_link.txt").symlink_to(allowed_file)
+
+            code_glob, out_glob = GlobTool(env).execute(pattern="*")
+            self.assertEqual(code_glob, 0)
+            matched = set(out_glob.splitlines())
+            self.assertEqual(matched, {"allowed_link.txt", "in_ws_link.txt", "real.txt"})
+
+            code_grep_secret, out_grep_secret = GrepTool(env).execute(pattern="HOST_SECRET_TOKEN")
+            self.assertEqual(code_grep_secret, 0)
+            self.assertEqual(out_grep_secret, "No matches found.")
+
+            code_grep_ws, out_grep_ws = GrepTool(env).execute(pattern="IN_WORKSPACE_TOKEN")
+            self.assertEqual(code_grep_ws, 0)
+            self.assertIn("real.txt", out_grep_ws)
+            self.assertIn("in_ws_link.txt", out_grep_ws)
+
+            code_grep_allowed, out_grep_allowed = GrepTool(env).execute(
+                pattern="ALLOWED_SHARED_TOKEN"
+            )
+            self.assertEqual(code_grep_allowed, 0)
+            self.assertIn("allowed_link.txt", out_grep_allowed)
+
 
 if __name__ == "__main__":
     unittest.main()

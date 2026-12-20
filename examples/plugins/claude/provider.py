@@ -20,6 +20,7 @@ from typing import Any
 
 from core.auth_store import AUTH_TYPE_OAUTH, get_auth_record, save_auth_record
 from core.defaults import load_defaults
+from core.http_transport import open_http_request
 from core.plugins import PluginContext, PluginContribution
 from core.protocols import ModelCancelledError, StreamCallback
 from core.providers import PROVIDER_ALIASES, Connection
@@ -739,9 +740,27 @@ class ClaudeMessagesModel(UsageTelemetry):
         super().reset()
         self._last_assistant_fields = {}
 
+    def _cancelled(self) -> bool:
+        probe = self._cancel_probe
+        if probe is None:
+            return False
+        try:
+            return bool(probe())
+        except Exception:
+            return False
+
     def _check_cancelled(self) -> None:
-        if self._cancel_probe is not None and self._cancel_probe():
+        if self._cancelled():
             raise ModelCancelledError("Generation cancelled by user.")
+
+    def _open_request(self, request: urllib.request.Request, *, timeout: float) -> Any:
+        probe = self._cancelled if self._cancel_probe is not None else None
+        return open_http_request(
+            request,
+            timeout=timeout,
+            cancel_probe=probe,
+            deadline=self._deadline,
+        )
 
     def _current_record(self) -> dict[str, Any]:
         if not self._record and self._global_dir is not None:
@@ -861,7 +880,7 @@ class ClaudeMessagesModel(UsageTelemetry):
         base = float(self._settings["claude_request_timeout_s"])
         if self._deadline is None:
             return base
-        remaining = self._deadline - time.monotonic()
+        remaining = self._deadline - time.time()
         if remaining <= 0:
             raise TimeoutError("Model deadline reached before request started.")
         return min(base, remaining)
@@ -1082,7 +1101,7 @@ class ClaudeMessagesModel(UsageTelemetry):
             headers = self._build_headers(token)
             req = urllib.request.Request(self.endpoint, data=body, method="POST", headers=headers)
             try:
-                with urllib.request.urlopen(req, timeout=self._effective_timeout()) as resp:
+                with self._open_request(req, timeout=self._effective_timeout()) as resp:
                     return self._parse_sse(resp, on_event)
             except urllib.error.HTTPError as exc:
                 err_text = exc.read().decode("utf-8", errors="replace")

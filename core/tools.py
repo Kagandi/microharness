@@ -524,12 +524,22 @@ def _should_respect_gitignore(base: Path, env: Environment, include_ignored: boo
     return True
 
 
+def _is_within_read_roots(resolved: Path, env: Environment) -> bool:
+    """Returns True when a resolved path stays inside ``env``'s permitted read roots."""
+    if resolved.is_relative_to(env.workspace_dir):
+        return True
+    if resolved.is_relative_to(env.logs_dir):
+        return True
+    return any(resolved.is_relative_to(allowed) for allowed in env.allowed_read_dirs)
+
+
 def _iter_searchable_files(
     base: Path,
     *,
     respect_gitignore: bool = True,
+    env: Environment | None = None,
 ) -> list[Path]:
-    """Collects sorted regular files under ``base``, skipping VCS/cache and gitignored entries."""
+    """Collects sorted regular files under ``base``, skipping VCS/cache, gitignored, and escaping symlinks."""
     files: list[Path] = []
     git_root = base.resolve()
     git_active = respect_gitignore
@@ -554,6 +564,13 @@ def _iter_searchable_files(
                         rel = entry_path.relative_to(base).as_posix()
                         level_dirs.append((rel, entry_path))
                     elif entry.is_file(follow_symlinks=True):
+                        if entry.is_symlink():
+                            resolved = entry_path.resolve(strict=True)
+                            if env is not None:
+                                if not _is_within_read_roots(resolved, env):
+                                    continue
+                            elif not resolved.is_relative_to(git_root):
+                                continue
                         rel = entry_path.relative_to(base).as_posix()
                         level_files.append((rel, entry_path))
                 except OSError:
@@ -724,7 +741,9 @@ class GlobTool:
         regex = _compile_glob_pattern(pattern)
         respect_gitignore = _should_respect_gitignore(base, self.env, include_ignored)
         matches: list[str] = []
-        for file_path in _iter_searchable_files(base, respect_gitignore=respect_gitignore):
+        for file_path in _iter_searchable_files(
+            base, respect_gitignore=respect_gitignore, env=self.env
+        ):
             rel = file_path.relative_to(base).as_posix()
             if regex.match(rel):
                 matches.append(_display_path(file_path, self.env, base))
@@ -854,7 +873,9 @@ class GrepTool:
             candidates = []
             base = target
             respect_gitignore = _should_respect_gitignore(target, self.env, include_ignored)
-            for file_path in _iter_searchable_files(target, respect_gitignore=respect_gitignore):
+            for file_path in _iter_searchable_files(
+                target, respect_gitignore=respect_gitignore, env=self.env
+            ):
                 if include_re is not None:
                     if not include_re.match(file_path.relative_to(target).as_posix()):
                         continue

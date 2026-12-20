@@ -1370,6 +1370,105 @@ class TestDockerResourceLimitsAndGuardedEnvironment(unittest.TestCase):
         self.assertIn("[Error: Docker container is not running]", out_dead)
         self.assertFalse(d_dead.is_running)
 
+    def test_docker_cancel_retries_on_startup_race_and_closes_stdout_on_timeout(self):
+        import signal
+        import subprocess
+        from unittest.mock import MagicMock, patch
+
+        d_env = object.__new__(DockerEnvironment)
+        d_env._container_started = True
+        d_env.container_name = "test-cancel-race"
+        d_env.workspace_dir = self.inner.workspace_dir
+        d_env.logs_dir = self.inner.logs_dir
+        d_env.allowed_read_dirs = []
+        d_env._cancel_probe = None
+
+        # 1. When initial signal_exec(SIGTERM) returns 0 (startup race), retry SIGTERM then SIGKILL.
+        signals_zero: list[tuple[str, int | str]] = []
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.wait.side_effect = subprocess.TimeoutExpired(cmd="docker", timeout=0.05)
+
+        def sig_zero_then_kill(exec_id, sig=signal.SIGTERM, timeout=5.0):
+            signals_zero.append((exec_id, sig))
+            return 0 if sig == signal.SIGTERM and len(signals_zero) == 1 else 1
+
+        with (
+            patch.object(d_env, "signal_exec", side_effect=sig_zero_then_kill),
+            patch.object(d_env, "_kill_process_tree") as mock_kill_tree,
+        ):
+            d_env._cancel_container_exec(fake_proc, "mh_race")
+        self.assertEqual(
+            signals_zero,
+            [
+                ("mh_race", signal.SIGTERM),
+                ("mh_race", signal.SIGTERM),
+                ("mh_race", signal.SIGKILL),
+            ],
+        )
+        mock_kill_tree.assert_called_once_with(fake_proc)
+
+        # 2. When initial signal_exec(SIGTERM) returns -1 (transient error), still retry and SIGKILL.
+        signals_err: list[tuple[str, int | str]] = []
+        fake_proc_err = MagicMock()
+        fake_proc_err.poll.return_value = None
+        fake_proc_err.wait.side_effect = subprocess.TimeoutExpired(cmd="docker", timeout=0.05)
+
+        with (
+            patch.object(
+                d_env,
+                "signal_exec",
+                side_effect=lambda eid, sig=signal.SIGTERM, timeout=5.0: (
+                    signals_err.append((eid, sig)),
+                    -1,
+                )[1],
+            ),
+            patch.object(d_env, "_kill_process_tree"),
+        ):
+            d_env._cancel_container_exec(fake_proc_err, "mh_err")
+        self.assertEqual(
+            signals_err,
+            [
+                ("mh_err", signal.SIGTERM),
+                ("mh_err", signal.SIGTERM),
+                ("mh_err", signal.SIGKILL),
+            ],
+        )
+
+        # 3. proc.stdout is closed in finally on timeout in both host and docker cancellable runners.
+        stdout_host = MagicMock()
+        stdout_host.read.return_value = ""
+        proc_host = MagicMock()
+        proc_host.stdout = stdout_host
+        proc_host.wait.side_effect = subprocess.TimeoutExpired(cmd="sleep", timeout=0.05)
+        with (
+            patch("subprocess.Popen", return_value=proc_host),
+            patch.object(self.inner, "_kill_process_tree"),
+        ):
+            code_h, _ = self.inner._run_cancellable_popen(
+                "sleep 10", timeout=0.01, cancel_probe=lambda: False
+            )
+        self.assertEqual(code_h, 124)
+        stdout_host.close.assert_called_once()
+
+        stdout_docker = MagicMock()
+        stdout_docker.read.return_value = ""
+        proc_docker = MagicMock()
+        proc_docker.stdout = stdout_docker
+        proc_docker.wait.side_effect = subprocess.TimeoutExpired(cmd=["docker"], timeout=0.05)
+        with (
+            patch("subprocess.Popen", return_value=proc_docker),
+            patch.object(d_env, "_kill_process_tree"),
+            self.assertRaises(subprocess.TimeoutExpired),
+        ):
+            d_env._run_cancellable_docker_exec(
+                ["docker", "exec"],
+                exec_id="mh_to",
+                timeout=0.01,
+                cancel_probe=lambda: False,
+            )
+        stdout_docker.close.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

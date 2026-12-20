@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -26,7 +27,12 @@ from core.plugins import (
     remove_plugin,
     set_plugin_enabled,
 )
-from core.protocols import CacheAwareModel, StreamingModel, UsageReportingModel
+from core.protocols import (
+    CacheAwareModel,
+    ModelCancelledError,
+    StreamingModel,
+    UsageReportingModel,
+)
 from core.providers import (
     Connection,
     get_available_models_from_config,
@@ -1149,6 +1155,44 @@ class TestClaudeMessagesModelAndAuthFlow(unittest.TestCase):
         self.assertIn("code_verifier", exchange["payload"])
         self.assertEqual(exchange["user_agent"], self.settings["claude_token_user_agent"])
         self.assertFalse(cache_file.exists())
+
+    def test_deadline_uses_epoch_time_and_active_cancel_routes_through_http_transport(self) -> None:
+        model = self._build_model()
+        # Deadline in the past (epoch time) raises TimeoutError immediately.
+        model.set_deadline(time.time() - 1.0)
+        with self.assertRaises(TimeoutError):
+            model._effective_timeout()
+
+        # Future epoch deadline clamps timeout to remaining seconds (not monotonic delta).
+        model.set_deadline(time.time() + 2.5)
+        eff = model._effective_timeout()
+        self.assertGreater(eff, 0.0)
+        self.assertLessEqual(eff, 2.5)
+
+        # With cancel_probe active, generate_stream routes through open_http_request.
+        sse_ok = (
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":1}}}\n\n'
+            'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n'
+            'data: {"type":"message_delta","usage":{"output_tokens":1}}\n\n'
+        ).encode("utf-8")
+        cancel_event = threading.Event()
+        model.set_deadline(time.time() + 30.0)
+        model.set_cancel_probe(cancel_event.is_set)
+        with patch.object(
+            _CLAUDE_MOD, "open_http_request", return_value=_FakeHTTPResponse(sse_ok)
+        ) as mock_open:
+            text, _ = model.generate([Message(role="user", content="hi")], [])
+        self.assertEqual(text, "hi")
+        mock_open.assert_called_once()
+        _, kwargs = mock_open.call_args
+        self.assertIsNotNone(kwargs["cancel_probe"])
+        self.assertEqual(kwargs["deadline"], model._deadline)
+
+        # Cancelled probe raises ModelCancelledError before/during request.
+        cancel_event.set()
+        with self.assertRaises(ModelCancelledError):
+            model.generate([Message(role="user", content="hi")], [])
 
 
 if __name__ == "__main__":
