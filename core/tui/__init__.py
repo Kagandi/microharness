@@ -20,6 +20,8 @@ from core.tui.input import (
     INPUT_TIMEOUT_MS,
     KEY_SEQUENCE_PATTERNS,
     RAW_KEY_SEQUENCES,
+    SGR_MOUSE_DISABLE,
+    SGR_MOUSE_ENABLE,
     SGR_MOUSE_PATTERN,
     SHIFT_ENTER_SEQUENCES,
     SHIFTED_MODIFIERS,
@@ -39,6 +41,7 @@ from core.tui.input import (
     _split_trailing_paste_prefix,
     _write_terminal_control,
     decode_terminal_sequence,
+    write_osc52_clipboard,
 )
 from core.tui.markdown import (
     INLINE_MD_PATTERN,
@@ -52,9 +55,13 @@ from core.tui.markdown import (
     _pad_display,
     _parse_table_row,
     _truncate_display,
+    clip_display,
     parse_inline_segments,
     parse_markdown_to_tui_lines,
     render_markdown_table,
+    sanitize_tui_text,
+    split_display_selection,
+    wrap_display_line,
 )
 from core.tui.runner import (
     AGENT_BLOCK_TAGS,
@@ -93,6 +100,8 @@ __all__ = [
     "MENU_COLUMN_BOUNDS",
     "MIN_COL_WIDTH",
     "RAW_KEY_SEQUENCES",
+    "SGR_MOUSE_DISABLE",
+    "SGR_MOUSE_ENABLE",
     "SGR_MOUSE_PATTERN",
     "SHIFTED_MODIFIERS",
     "SHIFTED_NUMBER_KEYS",
@@ -135,6 +144,7 @@ __all__ = [
     "_truncate_display",
     "_write_terminal_control",
     "active_subcommand",
+    "clip_display",
     "compact_path",
     "decode_terminal_sequence",
     "get_git_branch",
@@ -142,4 +152,8 @@ __all__ = [
     "parse_inline_segments",
     "parse_markdown_to_tui_lines",
     "render_markdown_table",
+    "sanitize_tui_text",
+    "split_display_selection",
+    "wrap_display_line",
+    "write_osc52_clipboard",
 ]

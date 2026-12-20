@@ -795,6 +795,7 @@ class HttpChatModel(UsageTelemetry):
         self.stream_repetition_ngram_chars = max(8, int(stream_repetition_ngram_chars))
         self.stream_repetition_max_unique_ratio = float(stream_repetition_max_unique_ratio)
         self._cancel_probe: Callable[[], bool] | None = None
+        self._status_reporter: Callable[[str], None] | None = None
         self._last_assistant_fields: dict[str, Any] = {}
         self._last_runaway_abort: str | None = None
         self._last_finish_reason: str | None = None
@@ -802,6 +803,10 @@ class HttpChatModel(UsageTelemetry):
         self._cached_context_window: int | None = None
         self._streaming_rejected: bool = False
         self._stream_usage_rejected: bool = False
+
+    def set_status_reporter(self, reporter: Callable[[str], None] | None) -> None:
+        """Installs an optional callback for retry/rate-limit notices instead of raw stdout."""
+        self._status_reporter = reporter
 
     def set_session_id(self, session_id: str) -> None:
         """Overrides the session affinity identifier sent via ``session_affinity_header``."""
@@ -1244,10 +1249,14 @@ class HttpChatModel(UsageTelemetry):
                 f"{self.retry.max_attempts} retries from {self.endpoint}:\n{body}",
                 retry_after=delay,
             ) from exc
-        print(
-            f"\n⚠️ [Rate Limit 429]: Waiting {delay:.1f}s before retry "
+        notice = (
+            f"⚠️ [Rate Limit 429]: Waiting {delay:.1f}s before retry "
             f"({attempt + 1}/{self.retry.max_attempts})..."
         )
+        if self._status_reporter is not None:
+            self._status_reporter(notice)
+        else:
+            print(f"\n{notice}")
         self._wait_or_cancel(delay)
 
     def _handle_timeout(self, attempt: int) -> None:

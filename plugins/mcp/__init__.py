@@ -1427,8 +1427,92 @@ class McpToolProvider:
         self.code_mode_capable = bool(code_mode_capable)
         self._raw_servers = {str(k): dict(v) for k, v in servers.items()}
         self.connections: dict[str, _McpServerConnection] = {}
+        self._server_statuses: dict[str, dict[str, Any]] = {
+            name: self._initial_server_status(name, raw) for name, raw in self._raw_servers.items()
+        }
         self._env: Environment | None = None
         self._cancel_probe: Callable[[], bool] | None = None
+
+    def _initial_server_status(self, name: str, raw: Mapping[str, Any]) -> dict[str, Any]:
+        transport = "http" if raw.get("url") else "stdio"
+        raw_transport = raw.get("transport") or raw.get("type")
+        if isinstance(raw_transport, str) and raw_transport.strip():
+            transport = raw_transport.strip().lower()
+        scope = str(raw.get("scope") or raw.get("_scope") or "global")
+        desc = str(raw.get("description") or "").strip()
+        configured_mode = str(raw.get("mode") or self.mode).strip().lower()
+        return {
+            "name": name,
+            "status": "disconnected",
+            "transport": transport,
+            "scope": scope,
+            "mode": configured_mode,
+            "configured_mode": configured_mode,
+            "tool_count": 0,
+            "tools": [],
+            "description": desc,
+            "detail": "",
+        }
+
+    @staticmethod
+    def _serialize_conn_tools(conn: _McpServerConnection) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": tool.name,
+                "description": tool.description,
+                "read_only": bool(tool.read_only),
+            }
+            for _key, tool in sorted(conn.tools.items())
+        ]
+
+    def _record_server_status(
+        self,
+        name: str,
+        *,
+        status: str,
+        cfg: McpServerConfig | None = None,
+        raw: Mapping[str, Any] | None = None,
+        conn: _McpServerConnection | None = None,
+        detail: str = "",
+    ) -> None:
+        base = self._initial_server_status(name, raw or {})
+        if cfg is not None:
+            base["transport"] = cfg.transport
+            base["scope"] = cfg.scope
+            base["configured_mode"] = cfg.mode or self.mode
+            base["mode"] = cfg.mode or self.mode
+            base["description"] = cfg.description
+        if conn is not None:
+            desc = (
+                conn.config.description or conn.instructions.splitlines()[0]
+                if (conn.config.description or conn.instructions)
+                else ""
+            )
+            base["description"] = desc
+            base["mode"] = self._effective_server_mode(conn)
+            base["tool_count"] = len(conn.tools)
+            base["tools"] = self._serialize_conn_tools(conn)
+        base["status"] = status
+        base["detail"] = detail
+        self._server_statuses[name] = base
+
+    def get_server_statuses(self) -> list[dict[str, Any]]:
+        """Returns structured status snapshots for all configured MCP servers."""
+        results: list[dict[str, Any]] = []
+        for name, entry in self._server_statuses.items():
+            snap = dict(entry)
+            conn = self.connections.get(name)
+            if conn is not None:
+                snap["status"] = "connected"
+                snap["mode"] = self._effective_server_mode(conn)
+                snap["tool_count"] = len(conn.tools)
+                snap["tools"] = self._serialize_conn_tools(conn)
+            else:
+                snap["tools"] = [
+                    dict(t) if isinstance(t, Mapping) else t for t in (entry.get("tools") or [])
+                ]
+            results.append(snap)
+        return results
 
     def _code_mode_usable(self) -> bool:
         """Returns whether ``code_mode`` can run safely in the active environment and preset."""
@@ -1467,15 +1551,28 @@ class McpToolProvider:
         self.teardown()
         self._env = env if isinstance(env, Environment) else None
         logs_dir = getattr(env, "logs_dir", None)
+        self._server_statuses = {
+            name: self._initial_server_status(name, raw) for name, raw in self._raw_servers.items()
+        }
 
         for name, raw_spec in self._raw_servers.items():
             try:
                 cfg = McpServerConfig.from_mapping(name, raw_spec)
             except Exception as exc:
+                self._record_server_status(
+                    name, status="invalid", raw=raw_spec, detail=f"Invalid config: {exc}"
+                )
                 print(f"⚠️ Warning: Invalid MCP server '{name}' config: {exc}", file=sys.stderr)
                 continue
 
             if cfg.scope not in ("global", "explicit") and not self.trust_project_tools:
+                self._record_server_status(
+                    name,
+                    status="skipped",
+                    cfg=cfg,
+                    raw=raw_spec,
+                    detail=f"Untrusted {cfg.scope} server (pass --trust-project-tools)",
+                )
                 print(
                     f"⚠️ Warning: Skipping untrusted {cfg.scope}-scoped MCP server '{name}'. "
                     "Pass --trust-project-tools to enable.",
@@ -1486,12 +1583,26 @@ class McpToolProvider:
             prepared: PreparedSandboxCommand | None = None
             if cfg.transport in ("http", "sse"):
                 if not self.allow_network_tools:
+                    self._record_server_status(
+                        name,
+                        status="skipped",
+                        cfg=cfg,
+                        raw=raw_spec,
+                        detail="Network tools disabled",
+                    )
                     print(
                         f"⚠️ Warning: Skipping network MCP server '{name}' because network tools are disabled.",
                         file=sys.stderr,
                     )
                     continue
                 if cfg.sandbox.network == "none":
+                    self._record_server_status(
+                        name,
+                        status="skipped",
+                        cfg=cfg,
+                        raw=raw_spec,
+                        detail="Sandbox network policy is 'none'",
+                    )
                     self._fail_or_warn(
                         cfg.required,
                         f"Skipping network MCP server '{name}' because sandbox network policy is 'none'.",
@@ -1500,12 +1611,26 @@ class McpToolProvider:
                 if cfg.sandbox.allowed_hosts:
                     ok, reason = validate_url_allowed_hosts(cfg.url, cfg.sandbox.allowed_hosts)
                     if not ok:
+                        self._record_server_status(
+                            name,
+                            status="skipped",
+                            cfg=cfg,
+                            raw=raw_spec,
+                            detail=f"Denied by sandbox allowed_hosts: {reason}",
+                        )
                         self._fail_or_warn(
                             cfg.required,
                             f"MCP HTTP server '{name}' denied by sandbox allowed_hosts: {reason}",
                         )
                         continue
                 if self.docker and not cfg.allow_in_sandbox and not cfg.sandbox.allowed_hosts:
+                    self._record_server_status(
+                        name,
+                        status="skipped",
+                        cfg=cfg,
+                        raw=raw_spec,
+                        detail="Skipped in Docker mode (set allow_in_sandbox or sandbox.allowed_hosts)",
+                    )
                     print(
                         f"⚠️ Warning: Skipping host HTTP MCP server '{name}' in Docker mode.",
                         file=sys.stderr,
@@ -1526,6 +1651,13 @@ class McpToolProvider:
                     and not is_sandbox_capable
                     and not cfg.allow_in_sandbox
                 ):
+                    self._record_server_status(
+                        name,
+                        status="skipped",
+                        cfg=cfg,
+                        raw=raw_spec,
+                        detail="Skipped in sandbox/Docker mode (set sandbox policy or allow_in_sandbox)",
+                    )
                     print(
                         f"⚠️ Warning: Skipping host stdio MCP server '{name}' in sandbox/Docker mode "
                         "(configure 'sandbox' policy or 'allow_in_sandbox: true' to enable).",
@@ -1533,6 +1665,13 @@ class McpToolProvider:
                     )
                     continue
                 if cfg.sandbox.network in ("full", "allowlist") and not self.allow_network_tools:
+                    self._record_server_status(
+                        name,
+                        status="skipped",
+                        cfg=cfg,
+                        raw=raw_spec,
+                        detail=f"Requires network ({cfg.sandbox.network}) but network tools disabled",
+                    )
                     self._fail_or_warn(
                         cfg.required,
                         f"MCP stdio server '{name}' requires network ({cfg.sandbox.network}) "
@@ -1547,6 +1686,13 @@ class McpToolProvider:
                     allow_in_sandbox=cfg.allow_in_sandbox,
                 )
                 if backend is None:
+                    self._record_server_status(
+                        name,
+                        status="skipped",
+                        cfg=cfg,
+                        raw=raw_spec,
+                        detail=str(reason),
+                    )
                     self._fail_or_warn(
                         cfg.required,
                         f"Skipping stdio MCP server '{name}': {reason}.",
@@ -1564,6 +1710,13 @@ class McpToolProvider:
                         inherit_host_env_when_unsandboxed=True,
                     )
                 except Exception as exc:
+                    self._record_server_status(
+                        name,
+                        status="failed",
+                        cfg=cfg,
+                        raw=raw_spec,
+                        detail=f"Sandbox setup failed: {exc}",
+                    )
                     self._fail_or_warn(
                         cfg.required,
                         f"MCP server '{name}' failed sandbox setup: {exc}",
@@ -1579,6 +1732,13 @@ class McpToolProvider:
                 conn.start()
             except Exception as exc:
                 conn.close()
+                self._record_server_status(
+                    name,
+                    status="failed",
+                    cfg=cfg,
+                    raw=raw_spec,
+                    detail=str(exc),
+                )
                 if cfg.required:
                     self.teardown()
                     raise RuntimeError(
@@ -1592,6 +1752,7 @@ class McpToolProvider:
 
             conn.set_cancel_probe(self._cancel_probe)
             self.connections[name] = conn
+            self._record_server_status(name, status="connected", cfg=cfg, raw=raw_spec, conn=conn)
 
     def get_tools(self) -> Sequence[Tool]:
         if not self.connections:
@@ -1777,6 +1938,11 @@ class McpToolProvider:
     def teardown(self) -> None:
         connections = list(self.connections.values())
         self.connections.clear()
+        for entry in self._server_statuses.values():
+            if entry.get("status") == "connected":
+                entry["status"] = "disconnected"
+                entry["tool_count"] = 0
+                entry["tools"] = []
         for conn in connections:
             try:
                 conn.close()

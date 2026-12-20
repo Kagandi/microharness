@@ -318,6 +318,46 @@ def read_clipboard_text(*, timeout: float = 3.0) -> str | None:
     return None
 
 
+def write_clipboard_text(text: str, *, timeout: float = 3.0) -> bool:
+    """Writes plain UTF-8 text to the OS clipboard using pure-stdlib platform tools.
+
+    Returns ``True`` if a native clipboard utility accepted the payload, else ``False``.
+    """
+    if not text:
+        return False
+
+    commands: list[list[str]] = []
+    if sys.platform == "darwin":
+        if shutil.which("pbcopy"):
+            commands.append(["pbcopy"])
+    elif sys.platform.startswith("linux"):
+        if shutil.which("wl-copy"):
+            commands.append(["wl-copy"])
+        if shutil.which("xclip"):
+            commands.append(["xclip", "-selection", "clipboard"])
+        if shutil.which("xsel"):
+            commands.append(["xsel", "--clipboard", "--input"])
+    elif sys.platform == "win32" and shutil.which("clip"):
+        commands.append(["clip"])
+
+    for cmd in commands:
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=text,
+                text=True,
+                encoding="utf-8",
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+            )
+            if proc.returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False
+
+
 def _read_darwin_clipboard_image(
     tmp_dir: Path, *, timeout: float = 3.0, max_bytes: int = DEFAULT_MAX_IMAGE_BYTES
 ) -> tuple[ContentPart, str] | None:

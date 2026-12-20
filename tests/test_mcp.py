@@ -1581,6 +1581,150 @@ for line in sys.stdin:
         finally:
             provider.teardown()
 
+    def test_get_server_statuses_reports_all_states_and_teardown(self):
+        """Invariant: McpToolProvider tracks connected, skipped, failed, invalid, and disconnected server states."""
+        from plugins.mcp import McpToolProvider
+
+        ok_srv = self.temp_dir / "ok_status_mcp.py"
+        ok_srv.write_text(_MOCK_STDIO_SERVER_SCRIPT, encoding="utf-8")
+
+        provider = McpToolProvider(
+            {
+                "ok_srv": {
+                    "command": sys.executable,
+                    "args": [str(ok_srv)],
+                    "description": "Healthy test server",
+                    "scope": "global",
+                },
+                "untrusted_srv": {
+                    "command": sys.executable,
+                    "args": [str(ok_srv)],
+                    "scope": "project",
+                },
+                "broken_srv": {
+                    "command": "nonexistent_mcp_binary_xyz_999",
+                    "scope": "global",
+                },
+                "invalid_srv": {
+                    "scope": "global",
+                },
+            },
+            mode="progressive",
+            trust_project_tools=False,
+        )
+        ws = self.temp_dir / "ws_statuses"
+        ws.mkdir()
+        env = Environment(workspace_dir=ws)
+        provider.startup(env)
+        try:
+            statuses = {s["name"]: s for s in provider.get_server_statuses()}
+            self.assertEqual(
+                set(statuses.keys()), {"ok_srv", "untrusted_srv", "broken_srv", "invalid_srv"}
+            )
+            self.assertEqual(statuses["ok_srv"]["status"], "connected")
+            self.assertEqual(statuses["ok_srv"]["transport"], "stdio")
+            self.assertEqual(statuses["ok_srv"]["scope"], "global")
+            self.assertEqual(statuses["ok_srv"]["description"], "Healthy test server")
+            self.assertGreaterEqual(statuses["ok_srv"]["tool_count"], 1)
+            self.assertEqual(len(statuses["ok_srv"]["tools"]), statuses["ok_srv"]["tool_count"])
+            self.assertIsInstance(statuses["ok_srv"]["tools"][0], dict)
+            self.assertIn("name", statuses["ok_srv"]["tools"][0])
+
+            # End-to-end: render_mcp_server_detail renders real McpToolProvider tool entries
+            from core.interactive import render_mcp_server_detail
+
+            detail_text = "\n".join(render_mcp_server_detail(statuses["ok_srv"]))
+            first_tool_name = statuses["ok_srv"]["tools"][0]["name"]
+            self.assertIn(f"- {first_tool_name}", detail_text)
+
+            self.assertEqual(statuses["untrusted_srv"]["status"], "skipped")
+            self.assertIn("--trust-project-tools", statuses["untrusted_srv"]["detail"])
+            self.assertEqual(statuses["untrusted_srv"]["tool_count"], 0)
+
+            self.assertEqual(statuses["broken_srv"]["status"], "failed")
+            self.assertTrue(bool(statuses["broken_srv"]["detail"]))
+
+            self.assertEqual(statuses["invalid_srv"]["status"], "invalid")
+            self.assertTrue(bool(statuses["invalid_srv"]["detail"]))
+        finally:
+            provider.teardown()
+
+        after = {s["name"]: s for s in provider.get_server_statuses()}
+        self.assertEqual(after["ok_srv"]["status"], "disconnected")
+        self.assertEqual(after["ok_srv"]["tool_count"], 0)
+        self.assertEqual(after["ok_srv"]["tools"], [])
+        self.assertEqual(after["untrusted_srv"]["status"], "skipped")
+        self.assertEqual(after["broken_srv"]["status"], "failed")
+        self.assertEqual(after["invalid_srv"]["status"], "invalid")
+
+    def test_harness_get_mcp_info_fallback_when_disabled_or_unconfigured(self):
+        """Invariant: Harness.get_mcp_info reports disabled configured servers and empty list when unconfigured."""
+        from unittest.mock import MagicMock
+
+        from core.harness import Harness
+
+        empty_dir = self.temp_dir / "empty_global"
+        empty_dir.mkdir()
+        h_empty = Harness(
+            model=MagicMock(),
+            global_dir=empty_dir,
+            workspace_dir=self.env.workspace_dir,
+        )
+        info_empty = h_empty.get_mcp_info()
+        self.assertEqual(info_empty["servers"], [])
+        self.assertTrue(info_empty["enabled"])
+
+        h_disabled = Harness(
+            model=MagicMock(),
+            global_dir=empty_dir,
+            workspace_dir=self.env.workspace_dir,
+            plugin_options={
+                "enable_mcp": False,
+                "mcp_mode": "direct",
+                "mcp_servers": {
+                    "docs": {"url": "https://example.com/mcp", "description": "Docs MCP"},
+                    "local": {"command": "echo", "args": ["hi"]},
+                },
+            },
+        )
+        info_disabled = h_disabled.get_mcp_info()
+        self.assertFalse(info_disabled["enabled"])
+        self.assertEqual(info_disabled["mode"], "direct")
+        by_name = {s["name"]: s for s in info_disabled["servers"]}
+        self.assertEqual(set(by_name.keys()), {"docs", "local"})
+        self.assertEqual(by_name["docs"]["status"], "disabled")
+        self.assertEqual(by_name["docs"]["transport"], "http")
+        self.assertEqual(by_name["local"]["status"], "disabled")
+        self.assertEqual(by_name["local"]["transport"], "stdio")
+
+        # mcpServers alias and per-server enabled=false override
+        alias_global = self.temp_dir / "alias_global"
+        alias_global.mkdir()
+        (alias_global / "config.json").write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "suppressed": {"command": "echo", "args": ["x"]},
+                        "active_cfg": {"url": "https://example.com/sse"},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        alias_ws = self.temp_dir / "alias_ws"
+        (alias_ws / ".microharness").mkdir(parents=True)
+        (alias_ws / ".microharness" / "config.json").write_text(
+            json.dumps({"mcpServers": {"suppressed": {"enabled": False}}}),
+            encoding="utf-8",
+        )
+        h_alias = Harness(model=MagicMock(), global_dir=alias_global, workspace_dir=alias_ws)
+        alias_by_name = {s["name"]: s for s in h_alias.get_mcp_info()["servers"]}
+        self.assertEqual(set(alias_by_name.keys()), {"suppressed", "active_cfg"})
+        self.assertEqual(alias_by_name["suppressed"]["status"], "disabled")
+        self.assertIn("enabled=false", alias_by_name["suppressed"]["detail"])
+        self.assertEqual(alias_by_name["active_cfg"]["status"], "not started")
+        self.assertEqual(alias_by_name["active_cfg"]["transport"], "http")
+
 
 if __name__ == "__main__":
     unittest.main()

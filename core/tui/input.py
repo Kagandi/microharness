@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import curses
 import re
 import sys
 from typing import Any
+
+from core.defaults import load_defaults
+
+_DEFAULTS = load_defaults()
+DEFAULT_OSC52_MAX_BYTES: int = int(_DEFAULTS["tui_osc52_max_bytes"])
 
 try:
     import termios as _termios
@@ -69,6 +75,9 @@ BRACKETED_PASTE_START = "\x1b[200~"
 BRACKETED_PASTE_END = "\x1b[201~"
 BRACKETED_PASTE_ENABLE = "\x1b[?2004h"
 BRACKETED_PASTE_DISABLE = "\x1b[?2004l"
+# SGR mouse tracking: 1000 (press/release/wheel) + 1006 (SGR coords) + 1002 (button-drag motion).
+SGR_MOUSE_ENABLE = "\x1b[?1000h\x1b[?1006h\x1b[?1002h"
+SGR_MOUSE_DISABLE = "\x1b[?1002l\x1b[?1006l\x1b[?1000l"
 _PASTE_START_PREFIXES: tuple[str, ...] = (
     "\x1b[200",
     "\x1b[201",
@@ -206,6 +215,10 @@ def _sgr_from_curses_mouse(mx: int, my: int, bstate: int) -> str:
         return f"\x1b[<64;{mx + 1};{my + 1}M"
     if bstate & _mouse_wheel_down_mask():
         return f"\x1b[<65;{mx + 1};{my + 1}M"
+    if bstate & getattr(curses, "REPORT_MOUSE_POSITION", 0):
+        return f"\x1b[<32;{mx + 1};{my + 1}M"
+    if bstate & getattr(curses, "BUTTON1_RELEASED", 0):
+        return f"\x1b[<0;{mx + 1};{my + 1}m"
     if bstate & _mouse_left_click_mask():
         return f"\x1b[<0;{mx + 1};{my + 1}M"
     return f"\x1b[<3;{mx + 1};{my + 1}m"
@@ -330,6 +343,21 @@ def _write_terminal_control(sequence: str) -> None:
         sys.stdout.flush()
     except OSError:
         pass
+
+
+def write_osc52_clipboard(text: str, *, max_bytes: int = DEFAULT_OSC52_MAX_BYTES) -> bool:
+    """Copies ``text`` to the terminal clipboard via an OSC 52 escape sequence.
+
+    Works even over SSH/tmux when the terminal supports OSC 52. Returns ``False``
+    if ``text`` is empty or its UTF-8 base64 payload exceeds ``max_bytes``.
+    """
+    if not text:
+        return False
+    encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    if max_bytes > 0 and len(encoded) > max_bytes:
+        return False
+    _write_terminal_control(f"\x1b]52;c;{encoded}\x07")
+    return True
 
 
 def _reset_key_reporting() -> None:

@@ -354,6 +354,9 @@ You can inspect or control the harness runtime directly:
 * **`/logout [provider|number]`**: List providers with keys stored in `~/.microharness/auth.json`, or remove stored credentials for a provider.
 * **`/resume [id|number]`**: List previous sessions in `~/.microharness/runs/` (with workspace affinity) or resume conversation history from an earlier session in-place. Discovery reads only the newest sessions first and falls back to a full scan when your repository has no recent session, so an older session for the same repo stays reachable.
 * **`/agent [name|number] [task]`**: List built-in and discovered subagents (`.microharness/agents/*.md`), inspect an agent's tools/model/effort/max_steps, or delegate a task directly (with Tab autocomplete in the TUI).
+* **`/mcp [server|number]`**: List configured MCP servers and their live status (`connected`, `skipped`, `failed`, `disabled`, `disconnected`), transport, exposure mode, and tool counts, or inspect one server's exposed tools (Tab-autocompleted in the TUI).
+* **`/copy [last|code|all]`**: Copy the last assistant response (`last`), last fenced code block (`code`), or full conversation transcript (`all`) to the system clipboard (plus mouse click-and-drag selection and `Ctrl+Y` inside the TUI).
+* **`/mouse [on|off]`**: Toggle TUI mouse capture (`on` enables wheel scroll & drag-to-copy; `off` enables native terminal click-and-drag selection).
 * **`/preset`**: Display the active agent preset (if any) and list discovered presets.
 * **`/cache [5m|1h|off]`**: Inspect or switch prompt caching duration on the fly (`5m` standard ephemeral, `1h` extended beta, or `off`).
 * **`/status`**: Displays detailed memory metrics (system, user, assistant, and tool counts + budget percentage) and prompt cache hit rates.
@@ -364,7 +367,7 @@ You can inspect or control the harness runtime directly:
 
 ### Cancelling a Running Turn
 
-Both **`Esc`** and **`Ctrl+C`** immediately cancel an active turn (status bar: `[Esc / Ctrl+C to cancel]`):
+Both **`Esc`** and **`Ctrl+C`** immediately cancel an active turn (status bar: `[Esc / Ctrl+C to cancel]`). In the TUI, **`Esc`** dismisses an active text selection or open autocomplete menu (`@file` / `/`) first without cancelling a running turn; press **`Esc`** again once dismissed to cancel:
 
 * **Mid-request HTTP cancellation**: When an interactive cancel probe is active, `HttpChatModel` uses a zero-dependency stdlib `http.client` + `selectors` transport (`core/http_transport.py`) that aborts requests stalled in DNS, TCP connect, proxy `CONNECT`, TLS handshake, HTTP response headers / TTFB, body reads, SSE chunks, or retry/backoff waits within `cancel_poll_interval` (`0.05s`) and closes the socket cleanly.
 * **Tool & subprocess cancellation**: Active local `bash` subprocess groups, Docker `execute_bash` commands (signaled in-container via `signal_exec`), stdio/SSE MCP calls, parallel tool batches, and child subagents abort cleanly.
