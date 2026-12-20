@@ -4421,5 +4421,166 @@ class TestSandboxedProjectDiscovery(unittest.TestCase):
         self.assertTrue(tracer.started_at.endswith("Z"))
 
 
+class TestHarnessSubpackageDecomposition(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.runs_dir = self.root / "runs"
+        self.global_dir = self.root / "global"
+        self.global_dir.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_harness_subpackage_facade_reexports_and_collaborators(self):
+        """Invariant: core.harness facade preserves all public/test exports and submodule identities."""
+        import core.harness as harness_pkg
+        from core.harness import checkpoint, interactive, models, orchestrator, tools
+
+        for symbol in harness_pkg.__all__:
+            self.assertTrue(hasattr(harness_pkg, symbol), f"Missing facade export: {symbol}")
+
+        self.assertIs(harness_pkg.Harness, orchestrator.Harness)
+        self.assertIs(harness_pkg.ModelSessionManager, models.ModelSessionManager)
+        self.assertIs(harness_pkg.EMPTY_SPEC_ERROR, models.EMPTY_SPEC_ERROR)
+        self.assertIs(harness_pkg.ToolBootstrapper, tools.ToolBootstrapper)
+        self.assertIs(harness_pkg.run_from_checkpoint, checkpoint.run_from_checkpoint)
+        self.assertIs(
+            harness_pkg.resolve_checkpoint_subagent_tool,
+            checkpoint.resolve_checkpoint_subagent_tool,
+        )
+        self.assertIs(harness_pkg.make_router, interactive.make_router)
+        self.assertIs(
+            harness_pkg.dispatch_interactive_input, interactive.dispatch_interactive_input
+        )
+        self.assertIs(harness_pkg.build_tui_state, interactive.build_tui_state)
+        self.assertIs(harness_pkg.replay_resumed_session, interactive.replay_resumed_session)
+        self.assertIs(harness_pkg.run_tui_session, interactive.run_tui_session)
+        # Backwards-compatible non-__all__ symbols used by tests and callers
+        self.assertIs(harness_pkg.Task, Task)
+        self.assertTrue(hasattr(harness_pkg, "DockerEnvironment"))
+        self.assertTrue(hasattr(harness_pkg, "datetime"))
+
+        harness = Harness(
+            model=MockModel([("ok", [])]),
+            global_dir=self.global_dir,
+            runs_dir=self.runs_dir,
+            verbose=False,
+        )
+        self.assertIsInstance(harness._models, models.ModelSessionManager)
+        self.assertIsInstance(harness._tool_bootstrapper, tools.ToolBootstrapper)
+
+    def test_model_session_manager_validation_and_negative_paths(self):
+        """ModelSessionManager enforces strict validation on specs, indices, and missing auth flows."""
+        from core.harness.models import EMPTY_SPEC_ERROR
+
+        model = MockModel([("ok", [])])
+        harness = Harness(
+            model=model,
+            global_dir=self.global_dir,
+            runs_dir=self.runs_dir,
+            verbose=False,
+        )
+
+        ok_empty, msg_empty, kept_model = harness.switch_model("   ")
+        self.assertFalse(ok_empty)
+        self.assertEqual(msg_empty, EMPTY_SPEC_ERROR)
+        self.assertIs(kept_model, model)
+
+        ok_bad_type, msg_bad_type, kept_model2 = harness._models.canonical_model_spec(123)  # type: ignore[arg-type]
+        self.assertFalse(ok_bad_type)
+        self.assertIsNone(msg_bad_type)
+        self.assertEqual(kept_model2, "Expected model spec as str or dict, got int")
+
+        ok_oob, msg_oob, kept_model3 = harness.switch_model("99999")
+        self.assertFalse(ok_oob)
+        self.assertIn("out of range", msg_oob)
+        self.assertIs(kept_model3, model)
+
+        ok_flow, msg_flow = harness.login_provider_flow("openai")
+        self.assertFalse(ok_flow)
+        self.assertEqual(msg_flow, "No interactive auth plugin registered for 'openai'.")
+
+    def test_tool_bootstrapper_negative_timeout_and_reverse_teardown(self):
+        """ToolBootstrapper rejects invalid bash_timeout, honors enable_plugins=False, and tears down in reverse."""
+        harness = Harness(
+            model=MockModel([("ok", [])]),
+            global_dir=self.global_dir,
+            runs_dir=self.runs_dir,
+            enable_plugins=False,
+            verbose=False,
+        )
+        self.assertEqual(harness._tool_bootstrapper.discover_enabled_plugins(self.root), {})
+
+        env = Environment(workspace_dir=self.root, logs_dir=self.root / "logs")
+        try:
+            with self.assertRaises(ValueError) as ctx:
+                harness._init_tools(env, bash_timeout=0)
+            self.assertEqual(
+                str(ctx.exception), "Unsupported bash_timeout: 0. Must be greater than 0."
+            )
+        finally:
+            env.teardown()
+
+        order: list[str] = []
+
+        class _Provider:
+            def __init__(self, name: str, fail: bool = False):
+                self.name = name
+                self._fail = fail
+
+            def startup(self, env):
+                pass
+
+            def get_tools(self):
+                return []
+
+            def teardown(self):
+                order.append(self.name)
+                if self._fail:
+                    raise RuntimeError("boom")
+
+        harness._active_tool_providers = [
+            _Provider("first"),
+            _Provider("second", fail=True),
+            _Provider("third"),
+        ]
+        harness._teardown_tool_providers()
+        self.assertEqual(order, ["third", "second", "first"])
+        self.assertEqual(harness._active_tool_providers, [])
+
+    def test_interactive_helpers_replay_missing_session_and_dispatch(self):
+        """Interactive helpers cleanly handle missing resume targets and command dispatch."""
+        from core.harness.interactive import replay_resumed_session
+
+        harness = Harness(
+            model=MockModel([("ok", [])]),
+            global_dir=self.global_dir,
+            runs_dir=self.runs_dir,
+            verbose=False,
+        )
+        memory = Memory(system_prompt="sys", user_prompt="init")
+        messages_added: list[str] = []
+
+        class _FakeState:
+            def add_system(self, msg: str) -> None:
+                messages_added.append(msg)
+
+        step_no_resume = replay_resumed_session(harness, _FakeState(), memory, resume=False)
+        self.assertEqual(step_no_resume, 1)
+        self.assertEqual(messages_added, [])
+
+        step_missing = replay_resumed_session(
+            harness, _FakeState(), memory, resume="nonexistent_session_id"
+        )
+        self.assertEqual(step_missing, 1)
+        self.assertEqual(len(messages_added), 1)
+        self.assertIn("Could not resume session", messages_added[0])
+
+        self.assertEqual(harness._dispatch_interactive_input("/exit", memory, {}), "exit")
+        self.assertEqual(harness._dispatch_interactive_input("/help", memory, {}), "skip")
+        self.assertEqual(harness._dispatch_interactive_input("hello", memory, {}), "turn")
+
+
 if __name__ == "__main__":
     unittest.main()

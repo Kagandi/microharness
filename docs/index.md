@@ -32,7 +32,7 @@ flowchart LR
 | Component | Responsibility | Module |
 | :--- | :--- | :--- |
 | **Agent Loop** *(The Engine)* | Pure Thought → Action → Observation cycle. Agnostic to benchmarks, sandboxes, and concrete LLM providers. | [`core/loop.py`](https://github.com/Kagandi/microharness/blob/main/core/loop.py) |
-| **Harness** *(The Chassis)* | Workspace environment, sandboxing, token budgets, KV-cache-friendly memory compaction, hooks, checkpoints, tracing, and grading. | [`core/harness.py`](https://github.com/Kagandi/microharness/blob/main/core/harness.py) |
+| **Harness** *(The Chassis)* | Workspace environment, sandboxing, token budgets, KV-cache-friendly memory compaction, hooks, checkpoints, tracing, and grading. | [`core/harness/`](https://github.com/Kagandi/microharness/tree/main/core/harness) |
 | **Interactive Router** | Unified slash-command table (`/model`, `/resume`, `/compact`, `/agent`, ...) shared by the CLI session and full-screen TUI. | [`core/interactive.py`](https://github.com/Kagandi/microharness/blob/main/core/interactive.py) |
 
 ---

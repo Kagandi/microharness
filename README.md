@@ -36,7 +36,7 @@ uvx microharness "Inspect the files in this directory"
 | Component | Responsibility | Location in `microharness` |
 | :--- | :--- | :--- |
 | **Agent Loop** *(The Engine)* | Pure Thought $\to$ Action $\to$ Observation cycle. Agnostic to benchmarks, sandboxes, and models. | [`core/loop.py`](core/loop.py) (~40 LOC) |
-| **Harness** *(The Chassis)* | The outer environment: workspace directory, sandboxing, budgets, memory compaction, telemetry/tracing, and grading. | [`core/harness.py`](core/harness.py) |
+| **Harness** *(The Chassis)* | The outer environment: workspace directory, sandboxing, budgets, memory compaction, telemetry/tracing, and grading. | [`core/harness/`](core/harness/) |
 | **Interactive Router** | One command table (`/model`, `/resume`, `/compact`, `/skill`, ...) shared by the CLI session and the TUI, so the two frontends cannot drift. | [`core/interactive.py`](core/interactive.py) |
 
 ---
@@ -513,7 +513,7 @@ harness.run_tui("Help me refactor the database layer")
    - Prevents path traversal outside project boundaries while permitting read access to authorized global directories (`allowed_read_dirs`).
    - Executes bash with timeouts and combined stdout/stderr.
 
-2. **Cascading Configuration & Steering (`core/harness.py`)**
+2. **Cascading Configuration & Steering (`core/harness/`)**
    - Loads global defaults from `~/.microharness/config.json`.
    - Injects global user instructions (`~/.microharness/AGENTS.md`) and project instructions (`./AGENTS.md`) in cascading order.
    - Discovers `skills/` and `commands/` globally and locally; project definitions cleanly shadow global ones.
@@ -638,7 +638,13 @@ microharness/
 │   │   ├── state.py    # Headless TUIState, ScreenLayout & autocomplete menus
 │   │   └── runner.py   # CursesTUI drawing, modal prompts, key dispatch & event loop
 │   ├── tui_session.py  # TUI turn driver: step rendering & cooperative cancellation
-│   └── harness.py      # Harness orchestrator wiring the chassis together
+│   └── harness/        # Modular Harness subpackage (orchestrator, models, tools, checkpoint, interactive)
+│       ├── __init__.py     # Backwards-compatible facade re-exports (`from core.harness import ...`)
+│       ├── orchestrator.py # Thin Harness chassis: config, environment & batch run orchestration
+│       ├── models.py       # ModelSessionManager: model switching, context caps & auth flows
+│       ├── tools.py        # ToolBootstrapper: plugin discovery, ToolRegistry & code-mode wiring
+│       ├── checkpoint.py   # Checkpoint replay execution orchestration (`run_from_checkpoint`)
+│       └── interactive.py  # Interactive CommandRouter factory & full-screen TUI session helpers
 └── tests/
     ├── test_auth_store.py  # Global auth.json storage, permissions & masking tests
     ├── test_cli.py         # Modular subcommand CLI (core/cli/, benchmarks/cli.py) & re-export tests

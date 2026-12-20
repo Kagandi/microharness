@@ -129,3 +129,15 @@ Command hooks and Python hook objects can also be configured in `config.json` (p
 - **`core/cli/plugin.py`**: `microharness plugin` (`install`, `list`, `enable`, `disable`, `update`, `remove`) lifecycle CLI (`run_plugin_cli`).
 - **`core/cli/acp.py`**: `microharness acp` / `--acp` JSON-RPC 2.0 stdio server entrypoint (`run_acp_cli`, `serve_acp`).
 - **`benchmarks/cli.py`**: Benchmark suite dispatch (`dispatch_benchmark`, `BENCHMARK_RUNNERS`, built-in demos, Mini-SWE, Compaction-Stress, MCP-Mode, DeepSWE-mini) and `microharness experiments` (`backfill`, `list`, `export`) CLI (`run_experiments_cli`).
+
+---
+
+## 9. Modular Harness Architecture (`core/harness/`)
+
+`Harness` is structured as a modular subpackage behind a backwards-compatible `core/harness/__init__.py` facade (`from core.harness import Harness, ...`):
+
+- **`core/harness/orchestrator.py`**: Thin `Harness` chassis coordinating 3-stage configuration/plugin/hook initialization, `Environment` creation, `_setup_run`, and one-shot `run()` batch execution.
+- **`core/harness/models.py`**: `ModelSessionManager` handling model resolution, dynamic `/model` hot-switching, subagent model construction, per-model context-window caps, prompt-cache/reasoning toggles, and provider credential `login`/`logout`/OAuth flows.
+- **`core/harness/tools.py`**: `ToolBootstrapper` handling plugin discovery, declarative skill/subagent/command/tool loading, two-pass `ToolProvider` lifecycle management, `CodeModeToolProvider` startup/teardown, and `ToolRegistry` assembly.
+- **`core/harness/checkpoint.py`**: Checkpoint replay execution orchestration (`run_from_checkpoint`, `resolve_checkpoint_subagent_tool`), delegating pure task, memory-restoration, finish-reason, and lineage-metadata helpers to `core/checkpoint_replay.py`.
+- **`core/harness/interactive.py`**: Interactive `CommandRouter` wiring, TUI state hydration, resumed-session transcript replay, and full-screen TUI lifecycle (`run_tui_session`).
