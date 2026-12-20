@@ -605,9 +605,11 @@ class _TLSTunnelSocket:
             try:
                 self._sslobj.do_handshake()
                 self._flush_outgoing()
+                self._outer.settimeout(self._timeout)
                 return
             except ssl.SSLWantReadError:
                 try:
+                    self._outer.settimeout(max(0.0, remaining))
                     self._flush_outgoing()
                     self._fill_incoming()
                 except (ModelCancelledError, TimeoutError):
@@ -618,6 +620,7 @@ class _TLSTunnelSocket:
                     raise urllib.error.URLError(exc) from exc
             except ssl.SSLWantWriteError:
                 try:
+                    self._outer.settimeout(max(0.0, remaining))
                     self._flush_outgoing()
                 except (ModelCancelledError, TimeoutError):
                     self.force_close()
@@ -917,15 +920,19 @@ class _CancellableHTTPConnection(http.client.HTTPConnection):
                     raise
                 if proxy_scheme == "https":
                     # Layer inner TLS via MemoryBIO so the outer proxy SSLSocket stays intact.
-                    inner_tls = _TLSTunnelSocket(
-                        tunnel_sock,
-                        server_hostname=self.host,
-                        timeout=self._op_timeout,
-                        wall_deadline=self._wall_deadline,
-                        cancel_probe=self._cancel_probe,
-                        read_chunk_bytes=self._read_chunk_bytes,
-                        ssl_context=self._ssl_context,
-                    )
+                    try:
+                        inner_tls = _TLSTunnelSocket(
+                            tunnel_sock,
+                            server_hostname=self.host,
+                            timeout=self._op_timeout,
+                            wall_deadline=self._wall_deadline,
+                            cancel_probe=self._cancel_probe,
+                            read_chunk_bytes=self._read_chunk_bytes,
+                            ssl_context=self._ssl_context,
+                        )
+                    except BaseException:
+                        tunnel_sock.force_close()
+                        raise
                     try:
                         inner_tls.do_handshake()
                     except BaseException:

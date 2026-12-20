@@ -287,6 +287,34 @@ class TestHttpTransportSecurityAndEdgeCases(unittest.TestCase):
                 )
         created_sock.close.assert_called_once()
 
+    def test_https_proxy_closes_tunnel_if_wrap_bio_init_fails(self) -> None:
+        """If _TLSTunnelSocket construction fails (e.g. wrap_bio error), tunnel_sock is closed."""
+        from core.http_transport import _CancellableHTTPConnection
+
+        raw_sock = MagicMock()
+        bad_ctx = MagicMock()
+        bad_ctx.wrap_bio.side_effect = ssl.SSLError("wrap_bio failed")
+        conn = _CancellableHTTPConnection(
+            host="upstream.example.invalid",
+            port=443,
+            use_tls=True,
+            timeout=2.0,
+            wall_deadline=None,
+            cancel_probe=lambda: False,
+            poll_interval=0.05,
+            read_chunk_bytes=8192,
+            proxy=("https", "proxy.example.invalid", 8443, None),
+            ssl_context=bad_ctx,
+        )
+        with (
+            patch("core.http_transport._connect_socket", return_value=raw_sock),
+            patch("core.http_transport._wrap_tls_socket", return_value=raw_sock),
+            patch("core.http_transport._establish_proxy_tunnel"),
+        ):
+            with self.assertRaises(ssl.SSLError):
+                conn.connect()
+        raw_sock.close.assert_called_once()
+
     @unittest.skipIf(shutil.which("openssl") is None, "openssl binary required for TLS-in-TLS test")
     def test_https_target_behind_https_proxy_tls_in_tls_and_cancel(self) -> None:
         """HTTPS request tunneled through an HTTPS proxy completes cleanly via MemoryBIO TLS-in-TLS."""

@@ -1373,6 +1373,7 @@ class TestDockerResourceLimitsAndGuardedEnvironment(unittest.TestCase):
     def test_docker_cancel_retries_on_startup_race_and_closes_stdout_on_timeout(self):
         import signal
         import subprocess
+        import threading
         from unittest.mock import MagicMock, patch
 
         d_env = object.__new__(DockerEnvironment)
@@ -1449,7 +1450,7 @@ class TestDockerResourceLimitsAndGuardedEnvironment(unittest.TestCase):
                 "sleep 10", timeout=0.01, cancel_probe=lambda: False
             )
         self.assertEqual(code_h, 124)
-        stdout_host.close.assert_called_once()
+        stdout_host.close.assert_called()
 
         stdout_docker = MagicMock()
         stdout_docker.read.return_value = ""
@@ -1467,7 +1468,38 @@ class TestDockerResourceLimitsAndGuardedEnvironment(unittest.TestCase):
                 timeout=0.01,
                 cancel_probe=lambda: False,
             )
-        stdout_docker.close.assert_called_once()
+        stdout_docker.close.assert_called()
+
+        # 4. If reader thread is still stuck in read() after timeout, main thread must NOT
+        #    call proc.stdout.close() (which would deadlock on CPython's TextIOWrapper lock).
+        release_reader = threading.Event()
+        main_thread_id = threading.get_ident()
+        closed_on_main: list[bool] = []
+
+        class _BlockedStdout:
+            def read(self) -> str:
+                release_reader.wait(timeout=2.0)
+                return ""
+
+            def close(self) -> None:
+                if threading.get_ident() == main_thread_id:
+                    closed_on_main.append(True)
+
+        proc_stuck = MagicMock()
+        proc_stuck.stdout = _BlockedStdout()
+        proc_stuck.wait.side_effect = subprocess.TimeoutExpired(cmd="sleep", timeout=0.05)
+        try:
+            with (
+                patch("subprocess.Popen", return_value=proc_stuck),
+                patch.object(self.inner, "_kill_process_tree"),
+            ):
+                code_stuck, _ = self.inner._run_cancellable_popen(
+                    "sleep 10", timeout=0.01, cancel_probe=lambda: False
+                )
+            self.assertEqual(code_stuck, 124)
+            self.assertEqual(closed_on_main, [])
+        finally:
+            release_reader.set()
 
 
 if __name__ == "__main__":

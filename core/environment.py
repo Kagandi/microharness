@@ -333,6 +333,11 @@ class Environment:
                 chunks.append(proc.stdout.read())
             except Exception:
                 pass
+            finally:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
 
         reader = threading.Thread(target=_drain, daemon=True)
         reader.start()
@@ -379,7 +384,7 @@ class Environment:
         else:
             reader.join(timeout=1.0)
         finally:
-            if proc.stdout is not None:
+            if proc.stdout is not None and not reader.is_alive():
                 try:
                     proc.stdout.close()
                 except Exception:
@@ -1295,6 +1300,11 @@ class DockerEnvironment(Environment):
                 chunks.append(proc.stdout.read())
             except Exception:
                 pass
+            finally:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
 
         reader = threading.Thread(target=_drain, daemon=True)
         reader.start()
@@ -1335,7 +1345,7 @@ class DockerEnvironment(Environment):
         else:
             reader.join(timeout=1.0)
         finally:
-            if proc.stdout is not None:
+            if proc.stdout is not None and not reader.is_alive():
                 try:
                     proc.stdout.close()
                 except Exception:
