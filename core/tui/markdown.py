@@ -12,6 +12,11 @@ from dataclasses import dataclass
 
 MIN_COL_WIDTH = 3
 
+# Strips CSI, OSC (BEL or ST terminated), and 2-byte ESC terminal sequences.
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9:;<=>?]*[ -/]*[@-~]|[@-Z\\-_])"
+)
+
 INLINE_MD_PATTERN = re.compile(
     r"(?:\*\*\*(?P<bi>[^*]+)\*\*\*)"
     r"|(?:___(?P<bi2>[^_]+)___)"
@@ -105,14 +110,190 @@ def _parse_table_row(line: str) -> list[str]:
 
 def _char_width(ch: str) -> int:
     """Terminal cells occupied by a single character."""
-    if unicodedata.combining(ch):
+    code = ord(ch)
+    if code < 32 or code == 127:
+        return 0
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
         return 0
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
 
+def sanitize_tui_text(text: str) -> str:
+    """Sanitizes text for single-row curses rendering.
+
+    Strips ANSI escape sequences, expands tabs to four spaces, and removes
+    CR/LF and other control characters that would move the terminal cursor
+    onto subsequent rows (e.g. overflowing onto the input line).
+    """
+    if not text:
+        return ""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    if "\t" in cleaned:
+        cleaned = cleaned.replace("\t", "    ")
+    if "\r" in cleaned:
+        cleaned = cleaned.replace("\r", "")
+    if "\n" in cleaned:
+        cleaned = cleaned.replace("\n", " ")
+    return "".join(
+        ch
+        for ch in cleaned
+        if ord(ch) >= 32 and ord(ch) != 127 and unicodedata.category(ch) != "Cc"
+    )
+
+
+def _display_clusters(text: str) -> list[tuple[str, int]]:
+    """Splits ``text`` into ``(cluster_str, cell_width)`` display units."""
+    clusters: list[tuple[str, int]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        width = _char_width(ch)
+        j = i + 1
+        while j < n:
+            nxt = text[j]
+            cat = unicodedata.category(nxt)
+            if unicodedata.combining(nxt) or cat in ("Mn", "Me"):
+                if nxt == "\ufe0f" and width == 1:
+                    width = 2
+                j += 1
+            else:
+                break
+        clusters.append((text[i:j], width))
+        i = j
+    return clusters
+
+
 def _dwidth(text: str) -> int:
     """Display width in terminal cells, accounting for wide and combining characters."""
-    return sum(_char_width(ch) for ch in text)
+    return sum(w for _cluster, w in _display_clusters(text))
+
+
+def clip_display(text: str, max_width: int) -> str:
+    """Clips ``text`` without ellipsis so its terminal display width never exceeds ``max_width``."""
+    if max_width <= 0 or not text:
+        return ""
+    kept: list[str] = []
+    used = 0
+    for cluster, cw in _display_clusters(text):
+        if used + cw > max_width:
+            break
+        kept.append(cluster)
+        used += cw
+    return "".join(kept)
+
+
+def split_display_selection(text: str, start_col: int, end_col: int) -> tuple[str, str, str]:
+    """Splits ``text`` into ``(before, selected, after)`` by display cell columns ``[start_col, end_col)``."""
+    if not text or end_col <= start_col:
+        return text, "", ""
+    before: list[str] = []
+    selected: list[str] = []
+    after: list[str] = []
+    col = 0
+    for cluster, cw in _display_clusters(text):
+        cell_end = col + max(cw, 1)
+        if cell_end <= start_col:
+            before.append(cluster)
+        elif col >= end_col:
+            after.append(cluster)
+        else:
+            selected.append(cluster)
+        col += cw
+    return "".join(before), "".join(selected), "".join(after)
+
+
+def wrap_display_line_with_seps(
+    text: str, max_width: int, *, subsequent_indent: str = ""
+) -> list[tuple[str, str]]:
+    """Wraps a single line strictly by terminal display width, preserving soft-wrap join separators.
+
+    Returns ``[(chunk_text, join_sep), ...]`` where ``join_sep`` is the separator
+    needed before that chunk to reconstruct the original unwrapped text (``""`` for
+    the first chunk or hard-wrapped words, or the dropped boundary whitespace when
+    wrapping occurred on whitespace).
+    """
+    clean = sanitize_tui_text(text)
+    if max_width <= 0:
+        return [("", "")]
+    if not clean:
+        return [("", "")]
+    if _dwidth(clean) <= max_width:
+        return [(clean, "")]
+
+    indent = sanitize_tui_text(subsequent_indent)
+    indent_w = _dwidth(indent)
+    if indent_w >= max_width:
+        indent = ""
+        indent_w = 0
+
+    # Tokenize into alternating whitespace and non-whitespace runs so spaces are preserved.
+    tokens = re.findall(r"\s+|\S+", clean)
+    chunks: list[tuple[str, str]] = []
+    current = ""
+    current_w = 0
+    pending_sep = ""
+
+    def _start_next_line(next_sep: str = "") -> None:
+        nonlocal current, current_w, pending_sep
+        chunks.append((current, pending_sep))
+        current = indent
+        current_w = indent_w
+        pending_sep = next_sep
+
+    for token in tokens:
+        tok_w = _dwidth(token)
+        if current_w + tok_w <= max_width:
+            current += token
+            current_w += tok_w
+            continue
+
+        # If starting a new line allows the token to fit whole, wrap before it.
+        if current and (chunks or current != "") and current != indent:
+            if token.isspace():
+                # Avoid trailing whitespace spilling into a blank indent-only overflow line,
+                # while remembering the separator so drag-selection rejoins cleanly.
+                _start_next_line(token)
+                continue
+            if indent_w + tok_w <= max_width:
+                _start_next_line("")
+                current += token
+                current_w += tok_w
+                continue
+            # Token itself exceeds a full line: break at current boundary first.
+            _start_next_line("")
+
+        # Hard-wrap an oversized token cluster by cluster.
+        for cluster, cw in _display_clusters(token):
+            if current_w + cw > max_width and current and current != indent:
+                _start_next_line("")
+            if current_w + cw > max_width and not current:
+                # Single 2-cell char in 1-cell width: emit anyway to avoid infinite loop.
+                chunks.append((cluster, pending_sep))
+                current = indent
+                current_w = indent_w
+                pending_sep = ""
+                continue
+            current += cluster
+            current_w += cw
+
+    if current or not chunks:
+        chunks.append((current, pending_sep))
+    return chunks
+
+
+def wrap_display_line(text: str, max_width: int, *, subsequent_indent: str = "") -> list[str]:
+    """Wraps a single line strictly by terminal display width (cells).
+
+    Sanitizes control characters and ANSI escapes so no wrapped chunk can ever
+    contain newlines, tabs, or exceed ``max_width`` display cells.
+    """
+    return [
+        chunk
+        for chunk, _sep in wrap_display_line_with_seps(
+            text, max_width, subsequent_indent=subsequent_indent
+        )
+    ]
 
 
 def _truncate_display(text: str, width: int, ellipsis: str = "…") -> str:
@@ -123,16 +304,8 @@ def _truncate_display(text: str, width: int, ellipsis: str = "…") -> str:
         return ""
     budget = width - _dwidth(ellipsis)
     if budget <= 0:
-        return ellipsis[:width]
-    kept: list[str] = []
-    used = 0
-    for ch in text:
-        cw = _char_width(ch)
-        if used + cw > budget:
-            break
-        kept.append(ch)
-        used += cw
-    return "".join(kept) + ellipsis
+        return clip_display(ellipsis, width)
+    return clip_display(text, budget) + ellipsis
 
 
 def _pad_display(text: str, width: int) -> str:

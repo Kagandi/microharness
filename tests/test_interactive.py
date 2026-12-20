@@ -691,5 +691,198 @@ class TestUndoAndModeCommands(RouterTestCase):
         self.assertIn("1 file(s) restored", self.ui.successes[-1])
 
 
+class TestMcpCopyAndMouseCommands(RouterTestCase):
+    def test_mcp_command_lists_servers_and_inspects_details(self):
+        """Invariant: /mcp reports empty, disabled, connected/skipped/failed states, per-server tools, and unknown-server errors."""
+        # 1. No configured servers
+        self.harness.get_mcp_info.return_value = {
+            "enabled": True,
+            "mode": "progressive",
+            "servers": [],
+        }
+        self.assertEqual(self.router.dispatch("/mcp"), SKIP)
+        self.assertIn("MCP Servers (enabled, mode: progressive)", self.ui.all_text)
+        self.assertIn("No MCP servers configured.", self.ui.all_text)
+
+        # 2. Disabled with no servers
+        self.ui = RecordingUI()
+        router = self._router()
+        self.harness.get_mcp_info.return_value = {
+            "enabled": False,
+            "mode": "progressive",
+            "servers": [],
+        }
+        self.assertEqual(router.dispatch("/mcp"), SKIP)
+        self.assertIn("MCP Servers (disabled, mode: progressive)", self.ui.all_text)
+        self.assertIn("MCP is disabled", self.ui.all_text)
+
+        # 3. Multiple servers with mixed statuses + TUI state refresh
+        servers = [
+            {
+                "name": "docs",
+                "status": "connected",
+                "transport": "http",
+                "scope": "global",
+                "mode": "progressive",
+                "configured_mode": "auto",
+                "tool_count": 2,
+                "tools": [
+                    {"name": "search", "description": "Search docs", "read_only": True},
+                    {"name": "update", "description": "Update page", "read_only": False},
+                ],
+                "description": "Documentation server",
+                "detail": "",
+            },
+            {
+                "name": "repo_mcp",
+                "status": "skipped",
+                "transport": "stdio",
+                "scope": "project",
+                "mode": "progressive",
+                "tool_count": 0,
+                "tools": [],
+                "description": "",
+                "detail": "untrusted project MCP server",
+            },
+            {
+                "name": "broken",
+                "status": "failed",
+                "transport": "stdio",
+                "scope": "global",
+                "mode": "progressive",
+                "tool_count": 0,
+                "tools": [],
+                "description": "",
+                "detail": "connection refused",
+            },
+        ]
+        self.harness.get_mcp_info.return_value = {
+            "enabled": True,
+            "mode": "progressive",
+            "servers": servers,
+        }
+        self.ui = RecordingUI()
+        mock_state = MagicMock()
+        self.ui.state = mock_state
+        router = self._router()
+        self.assertEqual(router.dispatch("/mcp"), SKIP)
+        mock_state.set_available_mcp_servers.assert_called_once_with(servers)
+        self.assertIn(
+            "1. docs — 🟢 connected · http/global · 2 tools · progressive", self.ui.all_text
+        )
+        self.assertIn(
+            "2. repo_mcp — ⚠️ skipped · stdio/project · untrusted project MCP server",
+            self.ui.all_text,
+        )
+        self.assertIn("3. broken — ❌ failed · stdio/global · connection refused", self.ui.all_text)
+
+        # 4. Inspect by name and by 1-based index
+        self.ui = RecordingUI()
+        router = self._router()
+        self.assertEqual(router.dispatch("/mcp docs"), SKIP)
+        self.assertIn("MCP Server 'docs'", self.ui.all_text)
+        self.assertIn("Mode: progressive (configured: auto)", self.ui.all_text)
+        self.assertIn("search [read-only] — Search docs", self.ui.all_text)
+        self.assertIn("update — Update page", self.ui.all_text)
+
+        self.ui = RecordingUI()
+        router = self._router()
+        self.assertEqual(router.dispatch("/mcp 2"), SKIP)
+        self.assertIn("MCP Server 'repo_mcp'", self.ui.all_text)
+        self.assertIn("untrusted project MCP server", self.ui.all_text)
+
+        # 5. Negative: unknown server name
+        self.ui = RecordingUI()
+        router = self._router()
+        self.assertEqual(router.dispatch("/mcp missing"), SKIP)
+        self.assertEqual(
+            self.ui.errors,
+            ["Unknown MCP server 'missing'. Available: docs, repo_mcp, broken."],
+        )
+
+    def test_copy_command_modes_and_negative_cases(self):
+        """Invariant: /copy extracts last response, last fenced code block, or full transcript and reports failures."""
+        copied: list[str] = []
+
+        # 1. Negative: empty memory and invalid mode
+        with patch(
+            "core.interactive.write_clipboard_text", side_effect=lambda t: copied.append(t) or True
+        ):
+            self.assertEqual(self.router.dispatch("/copy"), SKIP)
+            self.assertEqual(self.ui.errors[-1], "No assistant response available to copy.")
+            self.assertEqual(self.router.dispatch("/copy code"), SKIP)
+            self.assertEqual(
+                self.ui.errors[-1], "No fenced code block found in assistant responses."
+            )
+            self.assertEqual(self.router.dispatch("/copy all"), SKIP)
+            self.assertEqual(self.ui.errors[-1], "No conversation transcript available to copy.")
+            self.assertEqual(self.router.dispatch("/copy bogus"), SKIP)
+            self.assertEqual(self.ui.errors[-1], "Usage: /copy [last|code|all]")
+            self.assertEqual(copied, [])
+
+        # 2. Populate conversation with code block
+        self.memory.add_user("Write hello world")
+        self.memory.add_assistant("Here is code:\n```python\nprint('hello')\n```\nDone.")
+
+        with patch(
+            "core.interactive.write_clipboard_text", side_effect=lambda t: copied.append(t) or True
+        ):
+            self.assertEqual(self.router.dispatch("/copy"), SKIP)
+            self.assertEqual(copied[-1], "Here is code:\n```python\nprint('hello')\n```\nDone.")
+            self.assertIn("Copied last assistant response", self.ui.successes[-1])
+
+            self.assertEqual(self.router.dispatch("/copy code"), SKIP)
+            self.assertEqual(copied[-1], "print('hello')")
+            self.assertIn("Copied last code block", self.ui.successes[-1])
+
+            self.assertEqual(self.router.dispatch("/copy all"), SKIP)
+            self.assertEqual(
+                copied[-1],
+                "User:\nWrite hello world\n\nAssistant:\nHere is code:\n```python\nprint('hello')\n```\nDone.",
+            )
+            self.assertIn("Copied conversation transcript", self.ui.successes[-1])
+
+        # 3. Negative: clipboard tool unavailable
+        with patch("core.interactive.write_clipboard_text", return_value=False):
+            self.assertEqual(self.router.dispatch("/copy last"), SKIP)
+            self.assertIn("Could not write to clipboard", self.ui.errors[-1])
+
+    def test_mouse_command_toggles_and_validates(self):
+        """Invariant: /mouse toggles TUI mouse capture via TuiUI callback and rejects invalid usage."""
+        # Non-TUI sink reports TUI-only notice
+        self.assertEqual(self.router.dispatch("/mouse"), SKIP)
+        self.assertIn("only available inside the full-screen TUI", self.ui.infos[-1])
+
+        # TUI sink with mouse_toggler
+        from core.interactive import TuiUI
+        from core.tui import TUIState
+
+        mouse_state = [True]
+
+        def _toggle(val: bool | None) -> bool:
+            if val is not None:
+                mouse_state[0] = bool(val)
+            return mouse_state[0]
+
+        tui_state = TUIState()
+        tui_ui = TuiUI(tui_state, mouse_toggler=_toggle)
+        self.ui = tui_ui
+        router = self._router()
+
+        self.assertEqual(router.dispatch("/mouse"), SKIP)
+        self.assertIn("ON", tui_state.lines[-2].text)
+
+        self.assertEqual(router.dispatch("/mouse off"), SKIP)
+        self.assertFalse(mouse_state[0])
+        self.assertIn("disabled", tui_state.lines[-1].text)
+
+        self.assertEqual(router.dispatch("/mouse on"), SKIP)
+        self.assertTrue(mouse_state[0])
+        self.assertIn("enabled", tui_state.lines[-1].text)
+
+        self.assertEqual(router.dispatch("/mouse invalid"), SKIP)
+        self.assertEqual(tui_state.lines[-1].text, "error: Usage: /mouse [on|off]")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -143,6 +143,7 @@ def build_tui_state(
     state.set_available_models(harness.get_available_models())
     state.set_available_sessions(harness.find_recent_sessions(limit=15))
     state.set_available_providers(harness.get_auth_statuses())
+    state.set_available_mcp_servers(harness.get_mcp_statuses())
     return state
 
 
@@ -226,6 +227,8 @@ def run_tui_session(
             redraw=lambda: tui.request_redraw() if tui.stdscr else None,
             secret_prompter=tui.request_secret,
             confirm_prompter=tui.request_confirm,
+            clipboard_writer=tui.copy_text,
+            mouse_toggler=tui.toggle_mouse,
         )
         if isinstance(env, GuardedEnvironment) and env.confirm_handler is None:
             env.confirm_handler = ui.confirm_action

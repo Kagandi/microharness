@@ -1942,10 +1942,10 @@ class TestTUI(unittest.TestCase):
         self.assertEqual(s_bare[0][0], "/resume")
         self.assertEqual(s_bare[1][0], "/resume run-2026-10-03-alpha")
 
-        # 9. Tab on /m completes with trailing space directly into /model [space]
+        # 9. Tab on unique /mod prefix completes with trailing space directly into /model [space]
         tui = CursesTUI(state)
         submitted: list[str] = []
-        state.input_buffer = "/m"
+        state.input_buffer = "/mod"
         state.selected_command_idx = 0
         tui.handle_key("\t", lambda text: submitted.append(text))
         self.assertEqual(state.input_buffer, "/model ")
@@ -3370,3 +3370,310 @@ class TestTUISubpackageArchitecture(unittest.TestCase):
 
         for name in tui_pkg.__all__:
             self.assertTrue(hasattr(tui_pkg, name), f"Missing __all__ export: {name}")
+
+
+class TestTUIFixesMcpCopyEscOverflow(unittest.TestCase):
+    def test_mcp_copy_mouse_subcommand_autocomplete(self):
+        """Invariant: /mcp, /copy, and /mouse expose value menus and filter cleanly."""
+        state = TUIState()
+        state.set_available_mcp_servers(
+            [
+                {
+                    "name": "docs",
+                    "status": "connected",
+                    "transport": "http",
+                    "scope": "global",
+                    "mode": "progressive",
+                    "tool_count": 3,
+                },
+                {
+                    "name": "github",
+                    "status": "failed",
+                    "transport": "stdio",
+                    "scope": "project",
+                    "detail": "missing token",
+                },
+            ]
+        )
+
+        state.input_buffer = "/mcp "
+        matches = state.get_matching_commands()
+        self.assertEqual([m[0] for m in matches], ["/mcp docs", "/mcp github"])
+        self.assertIn("🟢 connected", matches[0][1])
+        self.assertIn("❌ failed", matches[1][1])
+
+        state.input_buffer = "/mcp gi"
+        self.assertEqual([m[0] for m in state.get_matching_commands()], ["/mcp github"])
+
+        state.input_buffer = "/copy "
+        self.assertEqual(
+            [m[0] for m in state.get_matching_commands()],
+            ["/copy last", "/copy code", "/copy all"],
+        )
+
+        state.input_buffer = "/mouse "
+        self.assertEqual(
+            [m[0] for m in state.get_matching_commands()],
+            ["/mouse on", "/mouse off"],
+        )
+
+    def test_escape_dismisses_selection_and_menus_before_cancelling_active_turn(self):
+        """Invariant: Esc dismisses active selection, @file menu, or / menu before cancelling a running turn."""
+        state = TUIState()
+        state.set_workspace_files(["README.md", "core/tui/runner.py"])
+        state.set_available_models([{"name": "fast", "provider": "google", "description": "Fast"}])
+        state.add_agent("Hello world from assistant")
+        state.turn_active = True
+        tui = CursesTUI(state)
+        tui._last_screen_size = (24, 80)
+
+        # 1. Active drag selection: Esc clears selection, does NOT cancel running turn
+        tui._sel_anchor = (1, 0)
+        tui._sel_end = (1, 5)
+        tui.handle_key("\x1b", lambda _: None)
+        self.assertFalse(tui._has_selection())
+        self.assertFalse(tui._cancel_requested)
+
+        # 2. Open @file menu while turn is active: Esc dismisses tag menu, does NOT cancel turn
+        state.input_buffer = "check @RE"
+        state.cursor_pos = len(state.input_buffer)
+        self.assertTrue(bool(state.get_matching_file_tags()))
+        tui.handle_key("\x1b", lambda _: None)
+        self.assertEqual(state.input_buffer, "check ")
+        self.assertFalse(tui._cancel_requested)
+
+        # 3. Open / command menu while turn is active: Esc clears menu, does NOT cancel turn
+        state.input_buffer = "/mc"
+        state.cursor_pos = 3
+        self.assertTrue(bool(state.get_matching_commands()))
+        tui.handle_key("\x1b", lambda _: None)
+        self.assertEqual(state.input_buffer, "")
+        self.assertFalse(tui._cancel_requested)
+
+        # 4. Open /model subcommand menu while turn is active: Esc clears menu, does NOT cancel turn
+        state.input_buffer = "/model "
+        state.cursor_pos = 7
+        self.assertTrue(bool(state.get_matching_commands()))
+        tui.handle_key("\x1b", lambda _: None)
+        self.assertEqual(state.input_buffer, "")
+        self.assertFalse(tui._cancel_requested)
+
+        # 5. Zero-width anchor (e.g. click without drag) does NOT swallow Esc turn cancellation
+        tui._sel_anchor = (1, 2)
+        tui._sel_end = (1, 2)
+        tui.handle_key("\x1b", lambda _: None)
+        self.assertTrue(tui._cancel_requested)
+        self.assertIsNone(tui._sel_anchor)
+
+        # 6. Idle input without menus: Esc clears plain input buffer
+        state.turn_active = False
+        tui._cancel_requested = False
+        state.input_buffer = "draft message"
+        state.cursor_pos = len(state.input_buffer)
+        tui.handle_key("\x1b", lambda _: None)
+        self.assertEqual(state.input_buffer, "")
+        self.assertFalse(tui._cancel_requested)
+
+    def test_drag_select_copies_text_highlights_reverse_and_ctrl_y_works(self):
+        """Invariant: mouse drag selects & copies transcript text cleanly (soft wraps joined), single click does not copy, and Ctrl+Y copies selection or last response."""
+        import curses as _curses
+
+        from core.tui import SGR_MOUSE_DISABLE, SGR_MOUSE_ENABLE, write_osc52_clipboard
+
+        state = TUIState()
+        state.add_agent("Alpha **bold** gamma")
+        state.add_agent("Second line of output")
+        tui = CursesTUI(state)
+
+        mock_stdscr = MagicMock()
+        mock_stdscr.getmaxyx.return_value = (24, 80)
+        tui.stdscr = mock_stdscr
+        tui.draw(mock_stdscr)
+
+        # Locate the wrapped row for "Alpha bold gamma"
+        wrapped = state.get_wrapped_lines(80)
+        alpha_idx = next(i for i, (t, _tag) in enumerate(wrapped) if "Alpha" in t)
+        screen_y = 2 + alpha_idx  # 0-based
+        y_1based = screen_y + 1
+
+        copied: list[str] = []
+        with patch(
+            "core.tui.runner.write_clipboard_text", side_effect=lambda t: copied.append(t) or True
+        ):
+            # 1. Single click + release at same cell -> no copy
+            tui.handle_key(f"\x1b[<0;3;{y_1based}M", lambda _: None)
+            tui.handle_key(f"\x1b[<0;3;{y_1based}m", lambda _: None)
+            self.assertEqual(copied, [])
+            self.assertFalse(tui._has_selection())
+
+            # 2. Press at col 2 ('A'), drag to col 12 (through 'Alpha bold'), draw & verify A_REVERSE highlight, release
+            tui.handle_key(f"\x1b[<0;3;{y_1based}M", lambda _: None)
+            tui.handle_key(f"\x1b[<32;13;{y_1based}M", lambda _: None)
+            self.assertTrue(tui._has_selection())
+
+            mock_stdscr.addstr.reset_mock()
+            tui.draw(mock_stdscr)
+            highlighted = [
+                call.args[2]
+                for call in mock_stdscr.addstr.call_args_list
+                if len(call.args) >= 4
+                and call.args[0] == screen_y
+                and (call.args[3] & _curses.A_REVERSE)
+            ]
+            self.assertEqual(highlighted, ["Alpha bold"])
+
+            tui.handle_key(f"\x1b[<0;13;{y_1based}m", lambda _: None)
+            self.assertEqual(copied, ["Alpha bold"])
+            self.assertIn("Copied 10 chars", state.active_status_notice())
+
+            # 3. Ctrl+Y while selection is still highlighted copies selection and clears it
+            tui.handle_key("\x19", lambda _: None)
+            self.assertEqual(copied[-1], "Alpha bold")
+            self.assertFalse(tui._has_selection())
+
+            # 4. Ctrl+Y with no selection copies the last assistant response
+            tui.handle_key("\x19", lambda _: None)
+            self.assertEqual(copied[-1], "Second line of output")
+
+        # 5. Negative: Ctrl+Y on empty state sets notice without copying
+        empty_tui = CursesTUI(TUIState())
+        with patch("core.tui.runner.write_clipboard_text", return_value=True) as mock_clip:
+            empty_tui.handle_key("\x19", lambda _: None)
+            mock_clip.assert_not_called()
+            self.assertIn("Nothing to copy", empty_tui.state.active_status_notice())
+
+        # 6. Runtime mouse toggle emits SGR disable/enable sequences
+        out_buf = io.StringIO()
+        tui._direct_sgr_mouse_active = True
+        with (
+            contextlib.redirect_stdout(out_buf),
+            patch.object(_curses, "BUTTON5_PRESSED", 0, create=True),
+        ):
+            self.assertFalse(tui.set_mouse_enabled(False))
+            self.assertFalse(tui.mouse_enabled)
+            self.assertTrue(tui.set_mouse_enabled(True))
+            self.assertTrue(tui.mouse_enabled)
+        self.assertIn(SGR_MOUSE_DISABLE, out_buf.getvalue())
+        self.assertIn(SGR_MOUSE_ENABLE, out_buf.getvalue())
+
+        # 7. OSC 52 helper encodes base64 and enforces negative cases (empty / oversized)
+        osc_buf = io.StringIO()
+        with contextlib.redirect_stdout(osc_buf):
+            self.assertTrue(write_osc52_clipboard("hello"))
+            self.assertFalse(write_osc52_clipboard(""))
+            self.assertFalse(write_osc52_clipboard("abcdef", max_bytes=4))
+        self.assertEqual(osc_buf.getvalue(), "\x1b]52;c;aGVsbG8=\x07")
+
+        # 8. Soft-wrapped line whose space falls right at wrap boundary rejoins with space intact
+        wrap_state = TUIState()
+        wrap_state.add_agent("0123456789 secondword")
+        wrap_tui = CursesTUI(wrap_state)
+        # width=13 -> eff_width=10 -> line 1 is "0123456789", boundary space dropped, line 2 is "secondword"
+        w_lines = wrap_state.get_wrapped_lines_with_breaks(13)
+        first_idx = next(i for i, (t, _tag, _sep) in enumerate(w_lines) if t == "0123456789")
+        self.assertEqual(w_lines[first_idx + 1][0], "secondword")
+        self.assertEqual(w_lines[first_idx + 1][2], " ")
+        wrap_tui._sel_anchor = (first_idx, 0)
+        wrap_tui._sel_end = (first_idx + 1, 10)
+        self.assertEqual(wrap_tui._extract_selected_text(13), "0123456789 secondword")
+
+        # 9. Transient status notice reports expiration for idle redraw clearing
+        wrap_state.set_status_notice("📋 Copied", duration=0.0)
+        wrap_state._status_notice_until = 0.0
+        self.assertTrue(wrap_state.has_expired_status_notice())
+        self.assertEqual(wrap_state.active_status_notice(), "")
+        self.assertFalse(wrap_state.has_expired_status_notice())
+
+    def test_thinking_transcript_and_status_never_overflow_onto_writing_line(self):
+        """Invariant: multiline/ANSI/tab/wide-Unicode thinking text and status bars never overflow onto the input line."""
+        from core.tui import _dwidth
+
+        state = TUIState(title="microharness · 🚀" + "X" * 60)
+        state.turn_active = True
+        state.provider_name = "anthropic"
+        state.model_name = "claude-sonnet-4-20250514"
+        state.cache_ttl = "5M"
+        state.reasoning = "HIGH"
+        state.cwd = "/very/long/path/with/emoji/🚀/" + "dir/" * 15
+        state.git_branch = "feature/wide-branch-name"
+        state.add_pending_image(
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}, "shot.png"
+        )
+        state.add_thought("first line\nsecond\tline\r\n\x1b[31mred\x1b[0m " + "⚠️" * 30 + "中" * 30)
+        state.begin_stream()
+        state.append_stream_reasoning(
+            "step 1\nstep 2\twith\ttabs\r\n" + "🚀" * 35 + "\x1b[1mbold\x1b[0m"
+        )
+        state.input_buffer = "l1\nl2\nl3\nl4\n" + "🚀" * 25
+        state.cursor_pos = len(state.input_buffer)
+
+        tui = CursesTUI(state)
+
+        for height, width in ((8, 40), (12, 40), (20, 60)):
+            writes: list[tuple[int, int, str]] = []
+
+            class RecordingWindow:
+                def erase(self) -> None:
+                    pass
+
+                def refresh(self) -> None:
+                    pass
+
+                def getmaxyx(self) -> tuple[int, int]:
+                    return (height, width)
+
+                def addstr(self, y: int, x: int, text: str, *_args: Any) -> None:
+                    writes.append((y, x, text))
+
+                def move(self, _y: int, _x: int) -> None:
+                    pass
+
+            layout = tui._screen_layout(height)
+            self.assertGreaterEqual(layout.separator_row, 3)
+            self.assertLess(layout.telemetry_row, layout.input_start_row)
+
+            tui.draw(RecordingWindow())
+
+            for y, x, text in writes:
+                self.assertNotIn("\n", text, f"Newline leaked into addstr at ({y}, {x}): {text!r}")
+                self.assertNotIn("\r", text, f"CR leaked into addstr at ({y}, {x}): {text!r}")
+                self.assertNotIn("\t", text, f"Tab leaked into addstr at ({y}, {x}): {text!r}")
+                self.assertNotIn("\x1b", text, f"ANSI escape leaked at ({y}, {x}): {text!r}")
+                self.assertLessEqual(
+                    x + _dwidth(text),
+                    width,
+                    f"Row {y} overflowed width {width}: x={x}, dwidth={_dwidth(text)}, text={text!r}",
+                )
+
+            # Writing line rows must ONLY contain the input prompt / buffer text, never Thinking or status
+            input_rows = [text for y, _x, text in writes if y >= layout.input_start_row]
+            for text in input_rows:
+                self.assertNotIn("Thinking:", text)
+                self.assertNotIn("running", text)
+                self.assertNotIn("context:", text)
+
+    def test_rate_limit_notice_uses_status_reporter_instead_of_stdout(self):
+        """Invariant: HttpChatModel routes 429 rate-limit wait notices through status_reporter so TUI stdout stays clean."""
+        import email.message
+        import urllib.error
+
+        from core.model import HttpChatModel
+
+        model = HttpChatModel(base_url="http://localhost:8000/v1/chat/completions", model="demo")
+        notices: list[str] = []
+        model.set_status_reporter(notices.append)
+
+        headers = email.message.Message()
+        headers["Retry-After"] = "1"
+        err = urllib.error.HTTPError(model.endpoint, 429, "Too Many Requests", headers, None)
+        stdout_buf = io.StringIO()
+        with (
+            contextlib.redirect_stdout(stdout_buf),
+            patch.object(model, "_wait_or_cancel") as mock_wait,
+        ):
+            model._wait_out_rate_limit(err, "rate limited", attempt=0)
+
+        self.assertEqual(stdout_buf.getvalue(), "")
+        self.assertEqual(len(notices), 1)
+        self.assertIn("Rate Limit 429", notices[0])
+        mock_wait.assert_called_once_with(1.0)

@@ -550,6 +550,136 @@ class ToolBootstrapper:
             except Exception:
                 pass
 
+    def get_mcp_info(self) -> dict[str, Any]:
+        """Returns active/configured MCP server statuses without hard-importing ``plugins/mcp``."""
+        h = self._harness
+        plugin_opts = getattr(h, "plugin_options", {}) or {}
+        layers = getattr(h, "layers", None)
+        merged = getattr(layers, "merged", {}) if layers is not None else {}
+        plugins_block = merged.get("plugins") if isinstance(merged, Mapping) else None
+        mcp_plugin_cfg = (
+            plugins_block.get("mcp")
+            if isinstance(plugins_block, Mapping) and isinstance(plugins_block.get("mcp"), Mapping)
+            else {}
+        )
+        plugin_configs = getattr(h, "plugin_configs", {}) or {}
+        explicit_mcp_cfg = (
+            plugin_configs.get("mcp")
+            if isinstance(plugin_configs, Mapping)
+            and isinstance(plugin_configs.get("mcp"), Mapping)
+            else {}
+        )
+        disabled_plugins = getattr(h, "disabled_plugins", ()) or ()
+        plugins_enabled = getattr(h, "enable_plugins", True) is not False
+
+        def _pick_opt(key: str, default: Any) -> Any:
+            for source in (explicit_mcp_cfg, plugin_opts, mcp_plugin_cfg, merged):
+                if isinstance(source, Mapping) and key in source and source[key] is not None:
+                    return source[key]
+            return default
+
+        raw_enable = _pick_opt("enable_mcp", True)
+        mcp_enabled = (
+            plugins_enabled
+            and "mcp" not in disabled_plugins
+            and raw_enable is not False
+            and str(raw_enable).strip().lower() not in ("false", "0", "no", "off")
+        )
+        mcp_mode = str(_pick_opt("mcp_mode", "progressive") or "progressive").strip().lower()
+
+        servers: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for provider in getattr(h, "_active_tool_providers", ()):
+            getter = getattr(provider, "get_server_statuses", None)
+            if not callable(getter):
+                continue
+            raw_statuses = getter()
+            if not isinstance(raw_statuses, Sequence):
+                continue
+            prov_mode = getattr(provider, "mode", None)
+            if isinstance(prov_mode, str) and prov_mode.strip():
+                mcp_mode = prov_mode.strip().lower()
+            for item in raw_statuses:
+                if isinstance(item, Mapping) and item.get("name"):
+                    entry = dict(item)
+                    name = str(entry["name"])
+                    seen.add(name)
+                    servers.append(entry)
+
+        # Fallback: include configured servers from config layers / plugin_options
+        # even when MCP is disabled or no provider has started yet.
+        configured_by_name: dict[str, tuple[dict[str, Any], str]] = {}
+        layer_sources: list[tuple[Any, str]] = []
+        if layers is not None:
+            if getattr(layers, "inherit_global", True):
+                layer_sources.append((getattr(layers, "global_config", {}), "global"))
+            layer_sources.append(
+                (getattr(layers, "preset_config", {}), getattr(layers, "preset_scope", "preset"))
+            )
+            layer_sources.append((getattr(layers, "project_config", {}), "project"))
+        layer_sources.append((plugin_opts, "global"))
+        layer_sources.append((explicit_mcp_cfg, "global"))
+
+        for source, scope in layer_sources:
+            if not isinstance(source, Mapping):
+                continue
+            for cfg_key in ("mcpServers", "mcp_servers"):
+                raw_cfg_servers = source.get(cfg_key)
+                if not isinstance(raw_cfg_servers, Mapping):
+                    continue
+                for name, spec in raw_cfg_servers.items():
+                    if not isinstance(spec, Mapping):
+                        continue
+                    key = str(name)
+                    merged_spec = (
+                        dict(configured_by_name[key][0]) if key in configured_by_name else {}
+                    )
+                    merged_spec.update(spec)
+                    entry_scope = str(spec.get("scope") or spec.get("_scope") or scope)
+                    configured_by_name[key] = (merged_spec, entry_scope)
+
+        fallback_status = "disabled" if not mcp_enabled else "not started"
+        fallback_detail = "MCP disabled (--no-mcp or enable_mcp=false)" if not mcp_enabled else ""
+        for name, (spec, entry_scope) in configured_by_name.items():
+            if name in seen:
+                continue
+            server_enabled = spec.get("enabled", True)
+            server_disabled = server_enabled is False or str(server_enabled).strip().lower() in (
+                "false",
+                "0",
+                "no",
+                "off",
+            )
+            transport = "http" if spec.get("url") else "stdio"
+            raw_transport = spec.get("transport") or spec.get("type")
+            if isinstance(raw_transport, str) and raw_transport.strip():
+                transport = raw_transport.strip().lower()
+            configured_mode = str(spec.get("mode") or mcp_mode).strip().lower()
+            entry_status = "disabled" if server_disabled else fallback_status
+            entry_detail = (
+                "Disabled by server config (enabled=false)" if server_disabled else fallback_detail
+            )
+            servers.append(
+                {
+                    "name": name,
+                    "status": entry_status,
+                    "transport": transport,
+                    "scope": entry_scope,
+                    "mode": configured_mode,
+                    "configured_mode": configured_mode,
+                    "tool_count": 0,
+                    "tools": [],
+                    "description": str(spec.get("description") or "").strip(),
+                    "detail": entry_detail,
+                }
+            )
+
+        return {
+            "enabled": mcp_enabled,
+            "mode": mcp_mode,
+            "servers": servers,
+        }
+
     def make_subagent_tool_factory(
         self,
         env: Environment,

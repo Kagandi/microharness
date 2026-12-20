@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import curses
+import os
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -17,6 +18,8 @@ from core.tui.input import (
     BRACKETED_PASTE_START,
     INPUT_TIMEOUT_MS,
     RAW_KEY_SEQUENCES,
+    SGR_MOUSE_DISABLE,
+    SGR_MOUSE_ENABLE,
     SGR_MOUSE_PATTERN,
     SHIFT_ENTER_SEQUENCES,
     _disable_termios_vlnext,
@@ -31,8 +34,16 @@ from core.tui.input import (
     _split_trailing_paste_prefix,
     _write_terminal_control,
     decode_terminal_sequence,
+    write_osc52_clipboard,
 )
-from core.tui.markdown import parse_inline_segments
+from core.tui.markdown import (
+    _dwidth,
+    _pad_display,
+    clip_display,
+    parse_inline_segments,
+    sanitize_tui_text,
+    split_display_selection,
+)
 from core.tui.state import (
     SUBCOMMAND_MENUS,
     ScreenLayout,
@@ -41,7 +52,12 @@ from core.tui.state import (
     active_subcommand,
     menu_column_width,
 )
-from core.types import describe_image_part, read_clipboard_image, read_clipboard_text
+from core.types import (
+    describe_image_part,
+    read_clipboard_image,
+    read_clipboard_text,
+    write_clipboard_text,
+)
 
 # Transcript tags whose lines are drawn segment by segment for inline styling.
 INLINE_MARKUP_TAGS = ("agent", "user", "blockquote", "table_row")
@@ -122,6 +138,7 @@ def _build_key_dispatch() -> dict[str | int, Callable[[CursesTUI, Callable[[str]
 
     _bind(SHIFT_ENTER_SEQUENCES, lambda tui, _s: tui._edit_action(tui.state.handle_newline))
     _bind((22, "\x16", "\x1bv"), lambda tui, _s: tui._handle_paste_shortcut())
+    _bind((25, "\x19"), lambda tui, _s: tui._handle_copy_shortcut())
     _bind(("\n", "\r", curses.KEY_ENTER, 10, 13), lambda tui, submit: tui._handle_enter(submit))
     _bind(("\t", 9), lambda tui, _s: tui._handle_tab())
     _bind((curses.KEY_SR,), lambda tui, _s: tui._edit_action(lambda: tui.state.scroll_up(1)))
@@ -182,6 +199,147 @@ class CursesTUI:
         self._in_bracketed_paste: bool = False
         self._paste_last_was_cr: bool = False
         self._pending_escape: str = ""
+        self._mouse_enabled: bool = True
+        self._curses_mouse_active: bool = False
+        self._direct_sgr_mouse_active: bool = False
+        self._sel_anchor: tuple[int, int] | None = None
+        self._sel_end: tuple[int, int] | None = None
+        self._sel_dragging: bool = False
+
+    @property
+    def mouse_enabled(self) -> bool:
+        """True when TUI mouse tracking (wheel scroll & drag-to-copy) is enabled."""
+        return self._mouse_enabled
+
+    def set_mouse_enabled(self, enabled: bool) -> bool:
+        """Enables or disables TUI mouse tracking at runtime.
+
+        Disabling mouse capture lets the terminal's native click-and-drag text
+        selection work directly without holding Shift/Option.
+        """
+        target = bool(enabled)
+        if not target:
+            self._clear_selection()
+            if self._direct_sgr_mouse_active:
+                _write_terminal_control(SGR_MOUSE_DISABLE)
+                self._direct_sgr_mouse_active = False
+            if self._curses_mouse_active and hasattr(curses, "mousemask"):
+                try:
+                    curses.mousemask(0)
+                except curses.error:
+                    pass
+                self._curses_mouse_active = False
+            self._mouse_enabled = False
+            self.request_redraw()
+            return False
+
+        self._mouse_enabled = True
+        if self.stdscr is not None and not (
+            self._curses_mouse_active or self._direct_sgr_mouse_active
+        ):
+            curses_on, sgr_on = self._configure_mouse()
+            self._curses_mouse_active = curses_on
+            self._direct_sgr_mouse_active = sgr_on
+        self.request_redraw()
+        return True
+
+    def toggle_mouse(self, enabled: bool | None = None) -> bool:
+        """Gets or sets mouse capture state (convenience callback for ``/mouse``)."""
+        if enabled is None:
+            return self._mouse_enabled
+        return self.set_mouse_enabled(enabled)
+
+    def copy_text(self, text: str) -> bool:
+        """Copies ``text`` via native OS clipboard and/or OSC 52 terminal escape."""
+        if not text:
+            return False
+        os_ok = write_clipboard_text(text)
+        osc_ok = False
+        in_ssh = bool(os.environ.get("SSH_TTY") or os.environ.get("SSH_CONNECTION"))
+        if not os_ok or in_ssh:
+            osc_ok = write_osc52_clipboard(text)
+        return os_ok or osc_ok
+
+    def _has_selection(self) -> bool:
+        """True when a non-empty transcript text selection is currently active."""
+        return (
+            self._sel_anchor is not None
+            and self._sel_end is not None
+            and self._sel_anchor != self._sel_end
+        )
+
+    def _clear_selection(self) -> bool:
+        """Clears any active transcript selection; returns True if a visible selection was active."""
+        had_visible_selection = self._has_selection()
+        self._sel_anchor = None
+        self._sel_end = None
+        self._sel_dragging = False
+        return had_visible_selection
+
+    def _selection_bounds(self) -> tuple[tuple[int, int], tuple[int, int]] | None:
+        """Returns ordered ``((start_row, start_col), (end_row, end_col))`` or ``None``."""
+        if not self._has_selection():
+            return None
+        assert self._sel_anchor is not None and self._sel_end is not None
+        return (
+            (self._sel_anchor, self._sel_end)
+            if self._sel_anchor <= self._sel_end
+            else (self._sel_end, self._sel_anchor)
+        )
+
+    def _row_selection_range(self, wrapped_idx: int, line_width: int) -> tuple[int, int] | None:
+        """Returns ``(start_col, end_col)`` display cells selected on ``wrapped_idx``."""
+        bounds = self._selection_bounds()
+        if bounds is None:
+            return None
+        (r0, c0), (r1, c1) = bounds
+        if wrapped_idx < r0 or wrapped_idx > r1:
+            return None
+        if r0 == r1:
+            return (c0, c1) if c1 > c0 else None
+        if wrapped_idx == r0:
+            return (c0, max(c0, line_width))
+        if wrapped_idx == r1:
+            return (0, c1) if c1 > 0 else None
+        return (0, line_width)
+
+    def _rendered_line_text(self, text: str, tag: str, max_text_cols: int) -> str:
+        """Returns the exact visible text displayed on one transcript row (no markdown delimiters)."""
+        clean = sanitize_tui_text(text)
+        if tag in INLINE_MARKUP_TAGS:
+            rendered = "".join(seg for seg, _style in parse_inline_segments(clean))
+            return clip_display(rendered, max_text_cols)
+        return clip_display(clean, max_text_cols)
+
+    def _extract_selected_text(self, w: int) -> str:
+        """Extracts clean text across the active transcript selection, joining soft wraps."""
+        bounds = self._selection_bounds()
+        if bounds is None:
+            return ""
+        (r0, c0), (r1, c1) = bounds
+        wrapped = self.state.get_wrapped_lines_with_breaks(w)
+        if not wrapped or r0 >= len(wrapped):
+            return ""
+        max_text_cols = max(0, w - 3)
+        end_row = min(r1, len(wrapped) - 1)
+        pieces: list[str] = []
+        for idx in range(r0, end_row + 1):
+            raw_text, tag, join_sep = wrapped[idx]
+            rendered = self._rendered_line_text(raw_text, tag, max_text_cols)
+            line_w = _dwidth(rendered)
+            if r0 == r1:
+                _, part, _ = split_display_selection(rendered, c0, c1)
+            elif idx == r0:
+                _, part, _ = split_display_selection(rendered, c0, line_w + 1)
+            elif idx == end_row:
+                _, part, _ = split_display_selection(rendered, 0, c1)
+            else:
+                part = rendered
+            if idx > r0:
+                pieces.append(f"{join_sep}{part}")
+            else:
+                pieces.append(part)
+        return "".join(pieces)
 
     def request_redraw(self) -> None:
         """Schedules a thread-safe redraw for the next main loop iteration."""
@@ -311,13 +469,15 @@ class CursesTUI:
 
     def _draw_header(self, stdscr: Any, w: int) -> None:
         """Draws the title bar and the rule beneath it."""
-        _safe(stdscr.addstr, 0, 0, f" {self.state.title} "[: w - 1], curses.A_BOLD)
-        _safe(stdscr.addstr, 1, 0, "─" * (w - 1), curses.A_DIM)
+        title = clip_display(sanitize_tui_text(f" {self.state.title} "), max(0, w - 1))
+        _safe(stdscr.addstr, 0, 0, title, curses.A_BOLD)
+        _safe(stdscr.addstr, 1, 0, "─" * max(0, w - 1), curses.A_DIM)
 
     def _screen_layout(self, height: int) -> ScreenLayout:
         """Resolves the row each region occupies for the current input height."""
         input_lines = len(self.state.input_buffer.split("\n"))
-        box_height = max(1, min(6, input_lines))
+        max_box_height = max(1, height - 6)
+        box_height = max(1, min(6, input_lines, max_box_height))
         input_start = height - box_height
         telemetry_row = input_start - 1
         path_row = telemetry_row - 1
@@ -337,11 +497,14 @@ class CursesTUI:
         visible, total, actual_scroll = self.state.get_visible_slice_with_meta(
             height=height, width=w
         )
+        start_idx = 0 if total <= height else max(0, total - actual_scroll - height)
         content_width = max(0, w - 2)
+        max_text_cols = max(0, w - 3)
         for index, (text, tag) in enumerate(visible):
             row = 2 + index
             if row >= layout.separator_row:
                 break
+            wrapped_idx = start_idx + index
             prev_tag = visible[index - 1][1] if index > 0 else None
             next_tag = visible[index + 1][1] if index + 1 < len(visible) else None
 
@@ -359,11 +522,26 @@ class CursesTUI:
                 glyph, g_attr = gutter
                 _safe(stdscr.addstr, row, 0, glyph, g_attr)
 
-            if tag in INLINE_MARKUP_TAGS:
+            rendered_plain = self._rendered_line_text(text, tag, max_text_cols)
+            sel_range = self._row_selection_range(wrapped_idx, _dwidth(rendered_plain))
+            if sel_range is not None:
+                before, selected, after = split_display_selection(
+                    rendered_plain, sel_range[0], sel_range[1]
+                )
+                col = 2
+                if before:
+                    _safe(stdscr.addstr, row, col, before, attr)
+                    col += _dwidth(before)
+                if selected:
+                    _safe(stdscr.addstr, row, col, selected, attr | curses.A_REVERSE)
+                    col += _dwidth(selected)
+                if after:
+                    _safe(stdscr.addstr, row, col, after, attr)
+            elif tag in INLINE_MARKUP_TAGS:
                 preserve_bg = self.has_extended_colors and tag == "user"
                 self._draw_markup_row(stdscr, row, w, text, attr, italic, preserve_bg=preserve_bg)
             else:
-                _safe(stdscr.addstr, row, 2, text[: max(0, w - 3)], attr)
+                _safe(stdscr.addstr, row, 2, rendered_plain, attr)
         if total > height and height >= 2 and w >= 20:
             self._draw_scrollbar(stdscr, w, height, total, actual_scroll)
 
@@ -448,12 +626,15 @@ class CursesTUI:
         *,
         preserve_bg: bool = False,
     ) -> None:
-        """Draws one line segment by segment so inline styles survive."""
+        """Draws one line segment by segment so inline styles survive without overflowing."""
         col = 2
-        for segment, style in parse_inline_segments(text):
-            if col >= w - 1:
+        max_col = w - 1
+        for segment, style in parse_inline_segments(sanitize_tui_text(text)):
+            if col >= max_col:
                 break
-            chunk = segment[: w - 1 - col]
+            chunk = clip_display(segment, max_col - col)
+            if not chunk:
+                continue
             _safe(
                 stdscr.addstr,
                 row,
@@ -461,7 +642,7 @@ class CursesTUI:
                 chunk,
                 self._styled(attr, style, italic, preserve_bg=preserve_bg),
             )
-            col += len(chunk)
+            col += _dwidth(chunk)
 
     def _styled(self, base: int, style: str, italic: int, *, preserve_bg: bool = False) -> int:
         """Applies an inline markdown style on top of a line's base attribute."""
@@ -479,11 +660,14 @@ class CursesTUI:
 
     def _draw_status(self, stdscr: Any, w: int, layout: ScreenLayout) -> None:
         """Draws the path line and the reverse-video telemetry bar."""
-        _safe(stdscr.addstr, layout.separator_row, 0, "─" * (w - 1), curses.A_DIM)
+        max_cols = max(0, w - 1)
+        _safe(stdscr.addstr, layout.separator_row, 0, "─" * max_cols, curses.A_DIM)
         if path := self._path_label():
-            _safe(stdscr.addstr, layout.path_row, 0, f" {path} "[: w - 1], curses.A_DIM)
-        status = " " + " · ".join(self._status_parts()) + " "
-        _safe(stdscr.addstr, layout.telemetry_row, 0, status[: w - 1], curses.A_REVERSE)
+            clipped_path = clip_display(sanitize_tui_text(f" {path} "), max_cols)
+            _safe(stdscr.addstr, layout.path_row, 0, clipped_path, curses.A_DIM)
+        raw_status = " " + " · ".join(self._status_parts()) + " "
+        clipped_status = clip_display(sanitize_tui_text(raw_status), max_cols)
+        _safe(stdscr.addstr, layout.telemetry_row, 0, clipped_status, curses.A_REVERSE)
 
     def _path_label(self) -> str:
         """Workspace path with the git branch appended, when one is known."""
@@ -497,6 +681,8 @@ class CursesTUI:
         """The telemetry fields shown in the status bar, in display order."""
         state = self.state
         parts: list[str] = []
+        if notice := state.active_status_notice():
+            parts.append(notice)
         if state.turn_active:
             parts.append(f"{state.spinner_char()} running")
         model_label = self._model_label()
@@ -508,6 +694,8 @@ class CursesTUI:
             parts.append(f"reasoning: {state.reasoning}")
         if state.permission_mode and state.permission_mode != "auto":
             parts.append(f"mode: {state.permission_mode}")
+        if not self._mouse_enabled:
+            parts.append("mouse: off")
         used_tok = format_compact_num(self.state.status_tokens)
         max_tok = format_compact_num(self.state.max_tokens)
         parts.append(f"context: {used_tok} / {max_tok} ({self.state.usage_pct:.1f}%)")
@@ -533,6 +721,8 @@ class CursesTUI:
 
     def _draw_autocomplete(self, stdscr: Any, w: int, layout: ScreenLayout) -> None:
         """Draws the floating file/command menu above the input box."""
+        if layout.separator_row < 6:
+            return
         file_matches = self.state.get_matching_file_tags()
         matches = file_matches or self.state.get_matching_commands()
         if not matches:
@@ -575,7 +765,8 @@ class CursesTUI:
         self, matches: list[tuple[str, str]], separator_row: int
     ) -> tuple[list[tuple[str, str]], int, int]:
         """Returns ``(visible_entries, selected_relative_idx, start_idx)`` for the menu."""
-        limit = max(6, min(len(matches), max(6, separator_row - 6)))
+        max_rows = max(1, separator_row - 5)
+        limit = min(len(matches), max_rows)
         index = max(0, min(self.state.selected_command_idx, len(matches) - 1))
         if len(matches) <= limit:
             return matches, index, 0
@@ -599,9 +790,10 @@ class CursesTUI:
         self, stdscr: Any, top: int, width: int, height: int, menu_kind: str | None, is_file: bool
     ) -> None:
         """Draws the menu's top border with its title."""
-        title = self._menu_title(menu_kind, is_file)
-        dash_count = max(0, width - 2 - len(title) - 2)
-        stdscr.addstr(top, 0, ("┌─" + title + "─" * dash_count + "┐")[:width], curses.A_DIM)
+        title = sanitize_tui_text(self._menu_title(menu_kind, is_file))
+        dash_count = max(0, width - 2 - _dwidth(title) - 2)
+        frame = clip_display("┌─" + title + "─" * dash_count + "┐", width)
+        stdscr.addstr(top, 0, frame, curses.A_DIM)
 
     def _draw_menu_row(
         self,
@@ -615,8 +807,11 @@ class CursesTUI:
     ) -> None:
         """Draws one menu entry between the box's vertical rules."""
         prefix = "  > " if selected else "    "
-        content = f"{prefix}{command:<{column_width}} {description}"
-        content = content[: width - 2].ljust(width - 2)
+        inner_w = max(0, width - 2)
+        clean_cmd = sanitize_tui_text(command)
+        clean_desc = sanitize_tui_text(description)
+        cmd_col = _pad_display(clip_display(clean_cmd, column_width), column_width)
+        content = _pad_display(clip_display(f"{prefix}{cmd_col} {clean_desc}", inner_w), inner_w)
         attr = (
             (curses.color_pair(1) | curses.A_BOLD | curses.A_REVERSE)
             if (selected and self.has_colors)
@@ -639,12 +834,14 @@ class CursesTUI:
         """Draws the menu's separator, keyboard hint, and bottom border."""
         action_hint = "Enter: Open" if opens_submenu else "Enter: Select"
         tip = f"   Tab / ↑ / ↓: Navigate  ·  →: Complete  ·  {action_hint}  ·  Esc: Dismiss"
+        inner_w = max(0, width - 2)
+        padded_tip = _pad_display(clip_display(tip, inner_w), inner_w)
         separator_row = top + 1 + rows
-        stdscr.addstr(separator_row, 0, ("├" + "─" * (width - 2) + "┤")[:width], curses.A_DIM)
+        stdscr.addstr(separator_row, 0, ("├" + "─" * inner_w + "┤")[:width], curses.A_DIM)
         stdscr.addstr(separator_row + 1, 0, "│", curses.A_DIM)
-        stdscr.addstr(separator_row + 1, 1, tip[: width - 2].ljust(width - 2), curses.A_DIM)
+        stdscr.addstr(separator_row + 1, 1, padded_tip, curses.A_DIM)
         stdscr.addstr(separator_row + 1, width - 1, "│", curses.A_DIM)
-        stdscr.addstr(top + height - 1, 0, ("└" + "─" * (width - 2) + "┘")[:width], curses.A_DIM)
+        stdscr.addstr(top + height - 1, 0, ("└" + "─" * inner_w + "┘")[:width], curses.A_DIM)
 
     def _caret_location(self) -> tuple[int, int]:
         """Returns the caret's line index and its column within that line."""
@@ -670,14 +867,14 @@ class CursesTUI:
         assert self._confirm_prompt is not None
         suffix = " [y/N] "
         max_prompt = max(4, w - len(suffix) - 2)
-        raw_prompt = self._confirm_prompt
-        if len(raw_prompt) > max_prompt:
-            raw_prompt = raw_prompt[: max(1, max_prompt - 3)] + "..."
-        label = f"{raw_prompt}{suffix}"
+        raw_prompt = sanitize_tui_text(self._confirm_prompt)
+        if _dwidth(raw_prompt) > max_prompt:
+            raw_prompt = clip_display(raw_prompt, max(1, max_prompt - 3)) + "..."
+        label = clip_display(f"{raw_prompt}{suffix}", max(0, w - 1))
         y = layout.input_start_row
         try:
-            stdscr.addstr(y, 0, label[: w - 1], curses.A_BOLD)
-            stdscr.move(y, min(w - 1, len(label)))
+            stdscr.addstr(y, 0, label, curses.A_BOLD)
+            stdscr.move(y, min(w - 1, _dwidth(label)))
         except curses.error:
             pass
 
@@ -723,7 +920,11 @@ class CursesTUI:
                 start = self._input_window_start(
                     text, caret_column if index == caret_line else None, available
                 )
-                stdscr.addstr(y, len(label), text[start : start + available])
+                visible_text = clip_display(
+                    sanitize_tui_text(text[start : start + available]),
+                    max(0, w - len(label) - 1),
+                )
+                stdscr.addstr(y, len(label), visible_text)
             if cursor := self._cursor_position(w, layout, available, len(prompt)):
                 stdscr.move(*cursor)
         except curses.error:
@@ -952,13 +1153,53 @@ class CursesTUI:
             self.state.cursor_pos = self.state._line_start(lines, index) + target_col
             self.state._reset_goal_column()
 
-    def _handle_mouse_click(self, x: int, y: int, on_user_submit: Callable[[str], None]) -> bool:
-        """Handles a left mouse click on an open menu row or inside the input box.
+    def _screen_to_transcript_pos(
+        self, x: int, y: int, *, clamp_y: bool = False
+    ) -> tuple[int, int] | None:
+        """Maps a screen ``(x, y)`` coordinate into ``(wrapped_line_idx, text_col)``."""
+        size = self._screen_size()
+        if size is None:
+            return None
+        h, w = size
+        layout = self._screen_layout(h)
+        if layout.separator_row <= 2:
+            return None
+        if clamp_y:
+            y = max(2, min(layout.separator_row - 1, y))
+        elif not (2 <= y < layout.separator_row):
+            return None
+
+        height = max(1, layout.separator_row - 2)
+        visible, total, actual_scroll = self.state.get_visible_slice_with_meta(
+            height=height, width=w
+        )
+        if not visible or total <= 0:
+            return None
+        start_idx = 0 if total <= height else max(0, total - actual_scroll - height)
+        wrapped_idx = start_idx + (y - 2)
+        max_text_cols = max(0, w - 3)
+        if wrapped_idx >= total:
+            last_text, last_tag = visible[-1]
+            last_w = _dwidth(self._rendered_line_text(last_text, last_tag, max_text_cols))
+            return total - 1, last_w
+        text_col = max(0, min(max_text_cols, x - 2))
+        return wrapped_idx, text_col
+
+    def _handle_mouse_click(
+        self,
+        x: int,
+        y: int,
+        on_user_submit: Callable[[str], None],
+        *,
+        start_drag: bool = True,
+    ) -> bool:
+        """Handles a left mouse press on a menu row, input box, or transcript (starting selection).
 
         Returns False only if a double/repeat click submits ``/exit`` or ``/quit``.
         """
         if self._confirm_prompt is not None or self._secret_prompt is not None:
             return True
+        self._clear_selection()
         size = self._screen_size()
         if size is None:
             return True
@@ -969,7 +1210,57 @@ class CursesTUI:
         if consumed:
             return should_continue
 
-        self._handle_input_box_click(x, y, w, layout)
+        if layout.input_start_row <= y < layout.input_start_row + layout.input_box_height:
+            self._handle_input_box_click(x, y, w, layout)
+            return True
+
+        if start_drag:
+            pos = self._screen_to_transcript_pos(x, y)
+            if pos is not None:
+                self._sel_anchor = pos
+                self._sel_end = pos
+                self._sel_dragging = True
+        return True
+
+    def _handle_mouse_drag(self, x: int, y: int) -> bool:
+        """Extends an active transcript drag selection."""
+        if (
+            not self._sel_dragging
+            or self._confirm_prompt is not None
+            or self._secret_prompt is not None
+        ):
+            return True
+        pos = self._screen_to_transcript_pos(x, y, clamp_y=True)
+        if pos is not None:
+            self._sel_end = pos
+        return True
+
+    def _handle_mouse_release(self, x: int, y: int) -> bool:
+        """Finalizes a transcript drag selection and copies the selected text to clipboard."""
+        if not self._sel_dragging:
+            return True
+        pos = self._screen_to_transcript_pos(x, y, clamp_y=True)
+        if pos is not None:
+            self._sel_end = pos
+        self._sel_dragging = False
+
+        if not self._has_selection():
+            self._clear_selection()
+            return True
+
+        size = self._screen_size()
+        if size is None:
+            return True
+        _h, w = size
+        selected = self._extract_selected_text(w)
+        if not selected:
+            self._clear_selection()
+            return True
+
+        if self.copy_text(selected):
+            self.state.set_status_notice(f"📋 Copied {len(selected):,} chars")
+        else:
+            self.state.set_status_notice("⚠️ Clipboard unavailable (try /mouse off)")
         return True
 
     def _recover_failed_key_mouse(self, on_user_submit: Callable[[str], None]) -> bool:
@@ -998,11 +1289,13 @@ class CursesTUI:
         my: int,
         on_user_submit: Callable[[str], None],
     ) -> bool:
-        """Dispatches a decoded raw mouse button press (wheel or left click)."""
+        """Dispatches a decoded raw mouse button press (wheel, left click, or left drag)."""
         if base_button == 64:
             self.state.scroll_up(3)
         elif base_button == 65:
             self.state.scroll_down(3)
+        elif base_button == 32:
+            return self._handle_mouse_drag(mx, my)
         elif base_button == 0:
             return self._handle_mouse_click(mx, my, on_user_submit)
         return True
@@ -1023,24 +1316,33 @@ class CursesTUI:
                 self.state.scroll_up(3)
             elif bstate & _mouse_wheel_down_mask():
                 self.state.scroll_down(3)
+            elif bstate & getattr(curses, "REPORT_MOUSE_POSITION", 0):
+                return True, self._handle_mouse_drag(mx, my)
+            elif bstate & getattr(curses, "BUTTON1_RELEASED", 0):
+                return True, self._handle_mouse_release(mx, my)
             elif bstate & _mouse_left_click_mask():
-                return True, self._handle_mouse_click(mx, my, on_user_submit)
+                is_press = bool(bstate & getattr(curses, "BUTTON1_PRESSED", 0))
+                return True, self._handle_mouse_click(mx, my, on_user_submit, start_drag=is_press)
             return True, True
 
         if isinstance(ch, str) and (mouse_match := SGR_MOUSE_PATTERN.match(ch)):
-            if mouse_match.group(4) == "M":
-                base_button = int(mouse_match.group(1)) & ~28
-                mx = int(mouse_match.group(2)) - 1
-                my = int(mouse_match.group(3)) - 1
-                return True, self._dispatch_raw_mouse_button(base_button, mx, my, on_user_submit)
-            return True, True
+            raw_button = int(mouse_match.group(1))
+            mx = int(mouse_match.group(2)) - 1
+            my = int(mouse_match.group(3)) - 1
+            if mouse_match.group(4) == "m":
+                return True, self._handle_mouse_release(mx, my)
+            base_button = raw_button & ~28
+            return True, self._dispatch_raw_mouse_button(base_button, mx, my, on_user_submit)
 
         if isinstance(ch, str) and len(ch) == 6 and ch.startswith("\x1b[M"):
             cb = ord(ch[3])
             if cb >= 32:
-                base_button = (cb - 32) & ~28
+                raw_btn = cb - 32
                 mx = ord(ch[4]) - 33
                 my = ord(ch[5]) - 33
+                if (raw_btn & 3) == 3 and not (raw_btn & 64):
+                    return True, self._handle_mouse_release(mx, my)
+                base_button = raw_btn & ~28
                 return True, self._dispatch_raw_mouse_button(base_button, mx, my, on_user_submit)
             return True, True
 
@@ -1095,6 +1397,31 @@ class CursesTUI:
             self._on_paste()
         else:
             self._default_clipboard_paste()
+        return True
+
+    def _handle_copy_shortcut(self) -> bool:
+        """Handles Ctrl+Y: copies active transcript selection, or the last assistant response."""
+        if self._has_selection():
+            size = self._screen_size()
+            width = size[1] if size is not None else 80
+            selected = self._extract_selected_text(width)
+            self._clear_selection()
+            if selected:
+                if self.copy_text(selected):
+                    self.state.set_status_notice(f"📋 Copied selection ({len(selected):,} chars)")
+                else:
+                    self.state.set_status_notice("⚠️ Clipboard unavailable (try /mouse off)")
+                return True
+
+        text = self.state.get_last_assistant_text()
+        if not text:
+            self.state.set_status_notice("ℹ️ Nothing to copy yet")
+            return True
+
+        if self.copy_text(text):
+            self.state.set_status_notice(f"📋 Copied last response ({len(text):,} chars)")
+        else:
+            self.state.set_status_notice("⚠️ Clipboard unavailable (try /mouse off)")
         return True
 
     def _handle_enter(self, on_user_submit: Callable[[str], None]) -> bool:
@@ -1174,15 +1501,20 @@ class CursesTUI:
         return True
 
     def _handle_escape(self) -> bool:
-        """Cancels a running turn, dismisses an active menu/tag, or clears the input."""
-        if self.state.turn_active:
-            self._cancel_requested = True
+        """Dismisses selection or open menus first; only cancels an active turn when nothing is open."""
+        if self._clear_selection():
             return True
         if self.state.get_matching_file_tags():
             if tag_info := self.state.get_current_file_tag_query():
                 self.state.truncate_input(tag_info[0])
             return True
-        if self.state.get_matching_commands() or self.state.input_buffer:
+        if self.state.get_matching_commands():
+            self.state.clear_input()
+            return True
+        if self.state.turn_active:
+            self._cancel_requested = True
+            return True
+        if self.state.input_buffer:
             self.state.clear_input()
         return True
 
@@ -1213,6 +1545,7 @@ class CursesTUI:
             return handler(self, on_user_submit)
 
         if isinstance(ch, str) and ch.isprintable():
+            self._clear_selection()
             self.state.handle_input_char(ch)
 
         return True
@@ -1311,6 +1644,8 @@ class CursesTUI:
 
     def _configure_mouse(self) -> tuple[bool, bool]:
         """Enables curses mouse tracking, falling back to direct SGR when wheel-down is missing."""
+        if not self._mouse_enabled:
+            return False, False
         b4 = getattr(curses, "BUTTON4_PRESSED", 0)
         b5 = getattr(curses, "BUTTON5_PRESSED", 0)
         mouse_mask = getattr(curses, "ALL_MOUSE_EVENTS", 0) or (b4 | b5)
@@ -1333,8 +1668,8 @@ class CursesTUI:
         if not curses_mouse_enabled:
             # macOS system ncurses (mouse version 1) lacks BUTTON5_PRESSED (0),
             # which otherwise lets wheel-up work while silently dropping wheel-down.
-            # Enable SGR mouse tracking directly so both 64 (up) and 65 (down) arrive.
-            _write_terminal_control("\x1b[?1000h\x1b[?1006h")
+            # Enable SGR mouse tracking directly so wheel (64/65) and drag-select (1002) arrive.
+            _write_terminal_control(SGR_MOUSE_ENABLE)
             return False, True
         return True, False
 
@@ -1351,6 +1686,8 @@ class CursesTUI:
             except curses.error:
                 pass
         curses_mouse_enabled, direct_sgr_mouse_enabled = self._configure_mouse()
+        self._curses_mouse_active = curses_mouse_enabled
+        self._direct_sgr_mouse_active = direct_sgr_mouse_enabled
         if hasattr(stdscr, "timeout"):
             stdscr.timeout(INPUT_TIMEOUT_MS)
         _reset_key_reporting()
@@ -1367,14 +1704,17 @@ class CursesTUI:
         self._in_bracketed_paste = False
         self._paste_last_was_cr = False
         self._pending_escape = ""
+        self._clear_selection()
         _write_terminal_control(BRACKETED_PASTE_DISABLE)
-        if direct_sgr_mouse_enabled:
-            _write_terminal_control("\x1b[?1006l\x1b[?1000l")
-        if curses_mouse_enabled and hasattr(curses, "mousemask"):
+        if direct_sgr_mouse_enabled or self._direct_sgr_mouse_active:
+            _write_terminal_control(SGR_MOUSE_DISABLE)
+            self._direct_sgr_mouse_active = False
+        if (curses_mouse_enabled or self._curses_mouse_active) and hasattr(curses, "mousemask"):
             try:
                 curses.mousemask(0)
             except curses.error:
                 pass
+            self._curses_mouse_active = False
         self._finish_confirm_prompt(False)
         self._finish_secret_prompt(None)
         if self.worker_thread and self.worker_thread.is_alive():
@@ -1415,7 +1755,11 @@ class CursesTUI:
             self._redraw_requested = False
             self.draw(stdscr)
             return True
-        if self.state.turn_active or self._redraw_requested:
+        if (
+            self.state.turn_active
+            or self._redraw_requested
+            or self.state.has_expired_status_notice()
+        ):
             self._redraw_requested = False
             self.draw(stdscr)
         return True

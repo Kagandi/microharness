@@ -718,6 +718,14 @@ class Harness:
     def _teardown_tool_providers(self) -> None:
         self._tool_bootstrapper.teardown_tool_providers()
 
+    def get_mcp_info(self) -> dict[str, Any]:
+        """Returns configured/active MCP mode and per-server connection statuses."""
+        return self._tool_bootstrapper.get_mcp_info()
+
+    def get_mcp_statuses(self) -> list[dict[str, Any]]:
+        """Returns per-server MCP status dictionaries for ``/mcp`` and TUI autocomplete."""
+        return list(self.get_mcp_info().get("servers") or [])
+
     def _init_tools(
         self,
         env: Environment,

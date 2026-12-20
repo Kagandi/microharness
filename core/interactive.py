@@ -9,9 +9,10 @@ one of three actions for the caller to act on (:data:`EXIT`, :data:`TURN`, or
 from __future__ import annotations
 
 import getpass
+import re
 import shlex
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -42,6 +43,8 @@ from core.types import (
     describe_image_part,
     load_image_file,
     read_clipboard_image,
+    render_content_text,
+    write_clipboard_text,
 )
 
 if TYPE_CHECKING:
@@ -130,11 +133,32 @@ class TuiUI:
         redraw: Callable[[], None] | None = None,
         secret_prompter: Callable[[str], str | None] | None = None,
         confirm_prompter: Callable[[str], bool] | None = None,
+        clipboard_writer: Callable[[str], bool] | None = None,
+        mouse_toggler: Callable[[bool | None], bool] | None = None,
     ):
         self.state = state
         self._redraw = redraw or (lambda: None)
         self._secret_prompter = secret_prompter
         self._confirm_prompter = confirm_prompter
+        self._clipboard_writer = clipboard_writer
+        self._mouse_toggler = mouse_toggler
+
+    def copy_text(self, text: str) -> bool:
+        """Copies ``text`` via the attached TUI clipboard handler or OS clipboard."""
+        if self._clipboard_writer is not None:
+            return bool(self._clipboard_writer(text))
+        return write_clipboard_text(text)
+
+    @property
+    def supports_mouse_toggle(self) -> bool:
+        """True when runtime TUI mouse-capture toggling is supported."""
+        return self._mouse_toggler is not None
+
+    def set_mouse_enabled(self, enabled: bool | None = None) -> bool:
+        """Gets or sets TUI mouse capture state via the attached callback."""
+        if self._mouse_toggler is None:
+            return False
+        return bool(self._mouse_toggler(enabled))
 
     @property
     def supports_secret_prompt(self) -> bool:
@@ -349,6 +373,30 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         takes_args=True,
     ),
     CommandSpec(
+        "mcp",
+        ("/mcp",),
+        "/mcp [server]",
+        "Show configured MCP servers, connection status, and tools",
+        "_cmd_mcp",
+        takes_args=True,
+    ),
+    CommandSpec(
+        "copy",
+        ("/copy",),
+        "/copy [last|code|all]",
+        "Copy the last assistant response, code block, or transcript to clipboard",
+        "_cmd_copy",
+        takes_args=True,
+    ),
+    CommandSpec(
+        "mouse",
+        ("/mouse",),
+        "/mouse [on|off]",
+        "Toggle TUI mouse capture (off enables native terminal selection)",
+        "_cmd_mouse",
+        takes_args=True,
+    ),
+    CommandSpec(
         "login",
         ("/login",),
         "/login [provider]",
@@ -519,6 +567,168 @@ def render_provider_auth_lines(statuses: list[dict[str, Any]]) -> list[str]:
         format_provider_auth_line(entry, index=index)
         for index, entry in enumerate(statuses, start=1)
     ]
+
+
+_MCP_STATUS_BADGES: dict[str, str] = {
+    "connected": "🟢 connected",
+    "skipped": "⚠️ skipped",
+    "failed": "❌ failed",
+    "invalid": "❌ invalid",
+    "disabled": "⏸️ disabled",
+    "disconnected": "⚪ disconnected",
+    "not started": "⚪ not started",
+    "configured": "⚪ configured",
+}
+
+_FENCED_CODE_BLOCK_RE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
+
+
+def format_mcp_server_desc(entry: Mapping[str, Any]) -> str:
+    """One-line description of an MCP server entry for listings and autocomplete."""
+    status = str(entry.get("status") or "unknown").lower()
+    badge = _MCP_STATUS_BADGES.get(status, status)
+    transport = str(entry.get("transport") or "stdio")
+    scope = str(entry.get("scope") or "global")
+    mode = str(entry.get("mode") or "")
+    tool_count = int(entry.get("tool_count") or 0)
+    parts = [badge, f"{transport}/{scope}"]
+    if status == "connected":
+        tool_label = "1 tool" if tool_count == 1 else f"{tool_count} tools"
+        parts.append(tool_label)
+        if mode:
+            parts.append(mode)
+    else:
+        detail = str(entry.get("detail") or "").strip()
+        if detail:
+            parts.append(detail)
+    return " · ".join(parts)
+
+
+def render_mcp_lines(info: Mapping[str, Any]) -> list[str]:
+    """Renders the ``/mcp`` overview listing."""
+    enabled = info.get("enabled", True) is not False
+    mode = str(info.get("mode") or "progressive")
+    servers = list(info.get("servers") or ())
+    state_label = "enabled" if enabled else "disabled"
+    lines = [f"🔌 MCP Servers ({state_label}, mode: {mode}):"]
+    if not servers:
+        if not enabled:
+            lines.append("  MCP is disabled (--no-mcp or enable_mcp=false).")
+        else:
+            lines.append("  No MCP servers configured.")
+        return lines
+
+    for index, entry in enumerate(servers, start=1):
+        name = str(entry.get("name") or "?")
+        lines.append(f"  {index}. {name} — {format_mcp_server_desc(entry)}")
+    return lines
+
+
+def render_mcp_server_detail(entry: Mapping[str, Any]) -> list[str]:
+    """Renders detailed status and tools for a single MCP server."""
+    name = str(entry.get("name") or "?")
+    status = str(entry.get("status") or "unknown").lower()
+    badge = _MCP_STATUS_BADGES.get(status, status)
+    transport = str(entry.get("transport") or "stdio")
+    scope = str(entry.get("scope") or "global")
+    mode = str(entry.get("mode") or "")
+    configured_mode = str(entry.get("configured_mode") or "")
+    mode_text = mode
+    if configured_mode and configured_mode != mode and mode:
+        mode_text = f"{mode} (configured: {configured_mode})"
+
+    lines = [
+        f"🔌 MCP Server '{name}':",
+        f"  • Status: {badge}",
+        f"  • Transport: {transport} (scope: {scope})",
+    ]
+    if mode_text:
+        lines.append(f"  • Mode: {mode_text}")
+    if description := str(entry.get("description") or "").strip():
+        lines.append(f"  • Description: {description}")
+    if detail := str(entry.get("detail") or "").strip():
+        lines.append(f"  • Detail: {detail}")
+
+    tools = list(entry.get("tools") or ())
+    if tools:
+        lines.append(f"  • Tools ({len(tools)}):")
+        for tool in tools:
+            if isinstance(tool, str):
+                lines.append(f"      - {tool}")
+                continue
+            if not isinstance(tool, Mapping):
+                continue
+            t_name = str(tool.get("name") or "?")
+            t_desc = str(tool.get("description") or "").strip()
+            ro = " [read-only]" if tool.get("read_only") else ""
+            suffix = f" — {t_desc}" if t_desc else ""
+            lines.append(f"      - {t_name}{ro}{suffix}")
+    elif status == "connected":
+        lines.append("  • Tools: (none exposed)")
+    return lines
+
+
+def extract_copy_payload(memory: Memory, mode: str) -> tuple[str | None, str]:
+    """Extracts text from ``memory`` for ``/copy [last|code|all]``.
+
+    Returns ``(payload, label_or_error)`` where ``payload`` is ``None`` on failure.
+    """
+    normalized = (mode or "last").strip().lower()
+    if normalized not in ("last", "code", "all"):
+        return None, "Usage: /copy [last|code|all]"
+
+    messages = getattr(memory, "messages", None) or []
+    tool_outputs = {
+        msg.tool_call_id: render_content_text(msg.content)
+        for msg in messages
+        if getattr(msg, "role", None) == "tool" and getattr(msg, "tool_call_id", None)
+    }
+
+    def _assistant_text(msg: Any) -> str:
+        text = render_content_text(msg.content) if getattr(msg, "content", None) else ""
+        if text.strip():
+            return text
+        for call in getattr(msg, "tool_calls", None) or ():
+            if getattr(call, "name", None) == "finish":
+                out = tool_outputs.get(getattr(call, "id", ""), "").strip()
+                if out:
+                    return out
+        return ""
+
+    if normalized == "last":
+        for msg in reversed(messages):
+            if getattr(msg, "role", None) == "assistant":
+                text = _assistant_text(msg)
+                if text.strip():
+                    return text, "last assistant response"
+        return None, "No assistant response available to copy."
+
+    if normalized == "code":
+        for msg in reversed(messages):
+            if getattr(msg, "role", None) == "assistant":
+                text = _assistant_text(msg)
+                blocks = _FENCED_CODE_BLOCK_RE.findall(text)
+                if blocks:
+                    block = blocks[-1].rstrip("\n")
+                    if block:
+                        return block, "last code block"
+        return None, "No fenced code block found in assistant responses."
+
+    # normalized == "all"
+    sections: list[str] = []
+    for msg in messages:
+        role = getattr(msg, "role", None)
+        if role == "user":
+            text = render_content_text(msg.content) if getattr(msg, "content", None) else ""
+            if text.strip():
+                sections.append(f"User:\n{text.strip()}")
+        elif role == "assistant":
+            text = _assistant_text(msg)
+            if text.strip():
+                sections.append(f"Assistant:\n{text.strip()}")
+    if not sections:
+        return None, "No conversation transcript available to copy."
+    return "\n\n".join(sections), "conversation transcript"
 
 
 def render_cache_hits(cache_stats: dict[str, Any]) -> str | None:
@@ -1339,5 +1549,133 @@ class CommandRouter:
             self._refresh_tui_providers()
         else:
             self.ctx.ui.error(message)
+        self.ctx.ui.refresh()
+        return SKIP
+
+    def _cmd_mcp(self, arg: str) -> str:
+        harness = self.ctx.harness
+        info_getter = getattr(harness, "get_mcp_info", None)
+        raw_info = info_getter() if callable(info_getter) else None
+        info: dict[str, Any] = (
+            dict(raw_info)
+            if isinstance(raw_info, Mapping)
+            else {"enabled": False, "mode": "progressive", "servers": []}
+        )
+        raw_servers = info.get("servers")
+        servers: list[dict[str, Any]] = (
+            [dict(s) for s in raw_servers if isinstance(s, Mapping)]
+            if isinstance(raw_servers, (list, tuple))
+            else []
+        )
+
+        state = getattr(self.ctx.ui, "state", None)
+        setter = getattr(state, "set_available_mcp_servers", None) if state is not None else None
+        if callable(setter):
+            setter(servers)
+
+        clean = arg.strip()
+        if not clean:
+            lines = render_mcp_lines(info)
+            self.ctx.ui.info(lines[0])
+            for line in lines[1:]:
+                self.ctx.ui.status(line)
+            if servers:
+                self.ctx.ui.status("Tip: Type /mcp <server|number> to inspect tools and details.")
+            self.ctx.ui.refresh()
+            return SKIP
+
+        selected: dict[str, Any] | None = None
+        if clean.isdigit():
+            idx = int(clean) - 1
+            if 0 <= idx < len(servers):
+                selected = servers[idx]
+        if selected is None:
+            lowered = clean.lower()
+            selected = next(
+                (s for s in servers if str(s.get("name") or "").lower() == lowered),
+                None,
+            )
+
+        if selected is None:
+            available = ", ".join(str(s.get("name") or "") for s in servers) or "none"
+            self.ctx.ui.error(f"Unknown MCP server '{clean}'. Available: {available}.")
+            self.ctx.ui.refresh()
+            return SKIP
+
+        detail_lines = render_mcp_server_detail(selected)
+        self.ctx.ui.info(detail_lines[0])
+        for line in detail_lines[1:]:
+            self.ctx.ui.status(line)
+        self.ctx.ui.refresh()
+        return SKIP
+
+    def _cmd_copy(self, arg: str) -> str:
+        payload, label_or_err = extract_copy_payload(self.ctx.memory, arg)
+        if payload is None:
+            self.ctx.ui.error(label_or_err)
+            self.ctx.ui.refresh()
+            return SKIP
+
+        ui_copy = getattr(self.ctx.ui, "copy_text", None)
+        copied = bool(ui_copy(payload)) if callable(ui_copy) else write_clipboard_text(payload)
+        if not copied:
+            self.ctx.ui.error(
+                "Could not write to clipboard (no supported clipboard tool found: "
+                "pbcopy, wl-copy, xclip, xsel, or clip)."
+            )
+            self.ctx.ui.refresh()
+            return SKIP
+
+        self.ctx.ui.success(f"📋 Copied {label_or_err} to clipboard ({len(payload):,} chars).")
+        self.ctx.ui.refresh()
+        return SKIP
+
+    def _cmd_mouse(self, arg: str) -> str:
+        tui = getattr(self.ctx.runner, "tui", None)
+        ui_toggler = (
+            getattr(self.ctx.ui, "set_mouse_enabled", None)
+            if getattr(self.ctx.ui, "supports_mouse_toggle", False)
+            else None
+        )
+        tui_toggler = getattr(tui, "set_mouse_enabled", None) if tui is not None else None
+        if not callable(ui_toggler) and not callable(tui_toggler):
+            self.ctx.ui.info("ℹ️ /mouse is only available inside the full-screen TUI.")
+            self.ctx.ui.refresh()
+            return SKIP
+
+        clean = arg.strip().lower()
+        if clean not in ("", "on", "off", "toggle"):
+            self.ctx.ui.error("Usage: /mouse [on|off]")
+            self.ctx.ui.refresh()
+            return SKIP
+
+        def _call_toggle(target: bool | None) -> bool:
+            if callable(ui_toggler):
+                return bool(ui_toggler(target))
+            assert tui_toggler is not None
+            if target is None:
+                return bool(getattr(tui, "mouse_enabled", True))
+            return bool(tui_toggler(target))
+
+        if clean == "":
+            current = _call_toggle(None)
+            state_str = (
+                "ON (wheel scroll & drag-to-copy)" if current else "OFF (native terminal selection)"
+            )
+            self.ctx.ui.info(f"🖱️  TUI mouse capture: {state_str}")
+            self.ctx.ui.status("  • Usage: /mouse on | /mouse off")
+            self.ctx.ui.refresh()
+            return SKIP
+
+        target_enabled = not _call_toggle(None) if clean == "toggle" else (clean == "on")
+        effective = _call_toggle(target_enabled)
+        if effective:
+            self.ctx.ui.success(
+                "🖱️  TUI mouse capture enabled (wheel scroll & drag-to-select copy active)."
+            )
+        else:
+            self.ctx.ui.success(
+                "🖱️  TUI mouse capture disabled (native terminal click-and-drag selection active)."
+            )
         self.ctx.ui.refresh()
         return SKIP

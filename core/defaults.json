@@ -211,6 +211,8 @@
   "acp_request_timeout": 300.0,
   "acp_max_steps_per_turn": 500,
   "tui_max_steps_per_turn": 500,
+  "tui_osc52_max_bytes": 100000,
+  "tui_copy_notice_seconds": 3.0,
   "acp_max_sessions": 32,
   "acp_max_message_bytes": 10485760,
   "acp_cancel_join_timeout": 5.0,

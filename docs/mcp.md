@@ -186,7 +186,9 @@ When `"mcp_mode": "code_mode"` is active, scripts execute via Python in the acti
 
 ---
 
-## CLI & Python Usage
+## CLI, Interactive `/mcp`, & Python Usage
+
+Inside interactive CLI and full-screen TUI sessions, run **`/mcp`** to list all configured MCP servers along with their live status (`connected`, `skipped`, `failed`, `invalid`, `disabled`, `disconnected`), transport, scope, exposure mode, and tool count, or **`/mcp <server|number>`** to inspect a server's exposed tools and read-only annotations (with Tab autocomplete in the TUI).
 
 ```bash
 # Default progressive disclosure using ~/.microharness/config.json

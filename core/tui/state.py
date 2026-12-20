@@ -8,16 +8,31 @@ from __future__ import annotations
 
 import os
 import re
-import textwrap
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from core.interactive import command_catalog, format_model_desc, format_session_desc
+from core.defaults import load_defaults
+from core.interactive import (
+    command_catalog,
+    format_mcp_server_desc,
+    format_model_desc,
+    format_session_desc,
+)
 from core.subagents import format_subagent_desc
-from core.tui.markdown import TUILine, parse_markdown_to_tui_lines
+from core.tui.markdown import (
+    TUILine,
+    clip_display,
+    parse_markdown_to_tui_lines,
+    sanitize_tui_text,
+    wrap_display_line_with_seps,
+)
 from core.types import ContentPart, is_image_file_path
+
+_DEFAULTS = load_defaults()
+DEFAULT_COPY_NOTICE_SECONDS: float = float(_DEFAULTS["tui_copy_notice_seconds"])
 
 # Commands that open a value menu instead of the command catalog: their
 # spellings, the menu title, and the hint shown before a value is typed.
@@ -58,6 +73,21 @@ SUBCOMMAND_MENUS: dict[str, tuple[tuple[str, ...], str, str]] = {
         " Permission Mode ",
         "Switch host execution permission mode (auto, ask, read-only)",
     ),
+    "mcp": (
+        ("/mcp",),
+        " MCP Servers ",
+        "Show configured MCP servers and their status",
+    ),
+    "copy": (
+        ("/copy",),
+        " Copy to Clipboard ",
+        "Copy last assistant response, code block, or transcript",
+    ),
+    "mouse": (
+        ("/mouse",),
+        " Mouse Capture ",
+        "Toggle TUI mouse capture (off enables native terminal selection)",
+    ),
 }
 
 # (min, max) width of the command column per value menu. A fixed pair means a
@@ -72,6 +102,9 @@ MENU_COLUMN_BOUNDS: dict[str, tuple[int, int]] = {
     "login": (18, 28),
     "logout": (18, 28),
     "mode": (14, 20),
+    "mcp": (18, 30),
+    "copy": (10, 14),
+    "mouse": (10, 14),
 }
 FILE_MENU_COLUMN_BOUNDS = (24, 42)
 
@@ -92,6 +125,17 @@ _PERMISSION_MODES: tuple[tuple[str, str], ...] = (
     ("auto", "Run tools without prompting (default)"),
     ("ask", "Confirm file writes/edits and bash commands"),
     ("read-only", "Allow reads only; block writes and mutating bash"),
+)
+
+_COPY_MODES: tuple[tuple[str, str], ...] = (
+    ("last", "Copy the last assistant response (default)"),
+    ("code", "Copy the last fenced code block from assistant output"),
+    ("all", "Copy the full conversation transcript"),
+)
+
+_MOUSE_MODES: tuple[tuple[str, str], ...] = (
+    ("on", "Enable TUI wheel scrolling and drag-to-select copy"),
+    ("off", "Disable TUI mouse capture for native terminal selection"),
 )
 
 
@@ -215,6 +259,7 @@ class TUIState:
         self.available_models: list[dict[str, Any]] = []
         self.available_sessions: list[dict[str, Any]] = []
         self.available_providers: list[dict[str, Any]] = []
+        self.available_mcp_servers: list[dict[str, Any]] = []
         self.workspace_files: list[str] = []
         self.pending_images: list[tuple[ContentPart, str]] = []
         self.selected_command_idx: int = 0
@@ -225,6 +270,8 @@ class TUIState:
         self._stream_reasoning: str = ""
         self._stream_text: str = ""
         self._stream_tool_calls: dict[int, tuple[str, int]] = {}
+        self.status_notice: str = ""
+        self._status_notice_until: float = 0.0
 
     def advance_spinner(self, elapsed: float) -> None:
         """Advances the spinner frame once per whole elapsed interval."""
@@ -248,6 +295,34 @@ class TUIState:
     def set_available_providers(self, providers: list[dict[str, Any]]) -> None:
         """Loads available providers and auth statuses for /login and /logout autocomplete."""
         self.available_providers = list(providers)
+
+    def set_available_mcp_servers(self, servers: list[dict[str, Any]]) -> None:
+        """Loads configured MCP servers and their statuses for /mcp autocomplete."""
+        self.available_mcp_servers = [dict(s) for s in servers]
+
+    def set_status_notice(
+        self, text: str, *, duration: float = DEFAULT_COPY_NOTICE_SECONDS
+    ) -> None:
+        """Sets a transient notice rendered in the telemetry bar for ``duration`` seconds."""
+        with self._lock:
+            self.status_notice = sanitize_tui_text(text)
+            self._status_notice_until = time.monotonic() + max(0.0, duration)
+
+    def active_status_notice(self) -> str:
+        """Returns the current status notice if it has not expired, else ``""``."""
+        with self._lock:
+            if not self.status_notice:
+                return ""
+            if time.monotonic() > self._status_notice_until:
+                self.status_notice = ""
+                self._status_notice_until = 0.0
+                return ""
+            return self.status_notice
+
+    def has_expired_status_notice(self) -> bool:
+        """True when a transient status notice has elapsed and needs one redraw to clear."""
+        with self._lock:
+            return bool(self.status_notice) and time.monotonic() > self._status_notice_until
 
     def set_workspace_files(self, files: list[str]) -> None:
         """Loads workspace relative file paths for @ file tagging and autocomplete."""
@@ -392,6 +467,16 @@ class TUIState:
             return [(v, d) for v, d in _REASONING_LEVELS if not q or v.lower().startswith(q)]
         if kind == "mode":
             return [(v, d) for v, d in _PERMISSION_MODES if not q or v.lower().startswith(q)]
+        if kind == "copy":
+            return [(v, d) for v, d in _COPY_MODES if not q or v.lower().startswith(q)]
+        if kind == "mouse":
+            return [(v, d) for v, d in _MOUSE_MODES if not q or v.lower().startswith(q)]
+        if kind == "mcp":
+            return [
+                (str(s.get("name", "")), format_mcp_server_desc(s))
+                for s in self.available_mcp_servers
+                if s.get("name") and (not q or str(s.get("name", "")).lower().startswith(q))
+            ]
         if kind == "skill":
             return [
                 (name, f"[{getattr(info, 'scope', 'project')}] {getattr(info, 'summary', name)}")
@@ -475,17 +560,27 @@ class TUIState:
 
     def add_thought(self, text: str) -> None:
         with self._lock:
-            self.lines.append(TUILine(text=f"Thinking: {text}", tag="thought"))
+            raw_lines = text.splitlines() or [""]
+            for i, line in enumerate(raw_lines):
+                clean = sanitize_tui_text(line)
+                prefix = "Thinking: " if i == 0 else "  "
+                self.lines.append(TUILine(text=f"{prefix}{clean}", tag="thought"))
             self.scroll_offset = 0
 
     def add_action(self, text: str) -> None:
         with self._lock:
-            self.lines.append(TUILine(text=text, tag="action"))
+            raw_lines = text.splitlines() or [""]
+            for line in raw_lines:
+                self.lines.append(TUILine(text=sanitize_tui_text(line), tag="action"))
             self.scroll_offset = 0
 
     def add_error(self, text: str) -> None:
         with self._lock:
-            self.lines.append(TUILine(text=f"error: {text}", tag="error"))
+            raw_lines = text.splitlines() or [""]
+            for i, line in enumerate(raw_lines):
+                clean = sanitize_tui_text(line)
+                prefix = "error: " if i == 0 else "  "
+                self.lines.append(TUILine(text=f"{prefix}{clean}", tag="error"))
             self.scroll_offset = 0
 
     def add_agent(self, text: str, max_width: int = 80) -> None:
@@ -550,20 +645,66 @@ class TUIState:
         """Builds ephemeral transcript lines for the active stream (caller holds _lock)."""
         lines: list[TUILine] = []
         if self._stream_reasoning.strip():
-            non_empty = [ln.strip() for ln in self._stream_reasoning.splitlines() if ln.strip()]
-            latest = non_empty[-1] if non_empty else self._stream_reasoning.strip()
+            non_empty = [
+                sanitize_tui_text(ln).strip()
+                for ln in self._stream_reasoning.splitlines()
+                if sanitize_tui_text(ln).strip()
+            ]
+            latest = (
+                non_empty[-1] if non_empty else sanitize_tui_text(self._stream_reasoning).strip()
+            )
             if len(latest) > 100:
                 latest = "…" + latest[-99:]
-            lines.append(TUILine(text=f"Thinking: {latest}", tag="thought"))
+            if latest:
+                lines.append(TUILine(text=f"Thinking: {latest}", tag="thought"))
         if self._stream_text:
             lines.append(TUILine(text="", tag="dim"))
-            for raw_line in self._stream_text.split("\n"):
-                lines.append(TUILine(text=raw_line, tag="agent"))
+            for raw_line in self._stream_text.splitlines():
+                lines.append(TUILine(text=sanitize_tui_text(raw_line), tag="agent"))
+            if self._stream_text.endswith("\n"):
+                lines.append(TUILine(text="", tag="agent"))
         if self._stream_tool_calls:
             for _idx, (name, arg_chars) in sorted(self._stream_tool_calls.items()):
+                clean_name = sanitize_tui_text(name)
                 suffix = f" ({arg_chars} chars)" if arg_chars > 0 else ""
-                lines.append(TUILine(text=f"Preparing {name}…{suffix}", tag="thought"))
+                lines.append(TUILine(text=f"Preparing {clean_name}…{suffix}", tag="thought"))
         return lines
+
+    def get_last_assistant_text(self) -> str:
+        """Extracts the most recent assistant message block from transcript lines."""
+        agent_tags = {
+            "agent",
+            "heading",
+            "table_border",
+            "table_header",
+            "table_row",
+            "code_border",
+            "code",
+            "blockquote",
+        }
+        with self._lock:
+            snapshot = list(self.lines)
+
+        end = len(snapshot) - 1
+        while end >= 0 and (snapshot[end].tag not in agent_tags or not snapshot[end].text.strip()):
+            end -= 1
+        if end < 0:
+            return ""
+        start = end
+        while start > 0 and snapshot[start - 1].tag in agent_tags:
+            start -= 1
+
+        out: list[str] = []
+        for item in snapshot[start : end + 1]:
+            if item.tag == "code_border":
+                continue
+            if item.tag == "code" and item.text.startswith("│ "):
+                out.append(item.text[2:])
+            elif item.tag == "blockquote" and item.text.startswith("  │ "):
+                out.append(f"> {item.text[4:]}")
+            else:
+                out.append(item.text)
+        return "\n".join(out).strip()
 
     def update_status(
         self, stats: dict[str, Any], cache_stats: dict[str, Any] | None = None
@@ -584,43 +725,51 @@ class TUIState:
         with self._lock:
             self.scroll_offset = max(0, self.scroll_offset - n)
 
-    def get_wrapped_lines(self, width: int) -> list[tuple[str, str]]:
-        """Wraps transcript lines to fit the specified column width."""
+    def get_wrapped_lines_with_breaks(self, width: int) -> list[tuple[str, str, str]]:
+        """Wraps transcript lines to display width, recording the join separator before each row.
+
+        Returns ``(chunk_text, tag, join_sep)`` where ``join_sep`` is ``"\\n"`` for new
+        logical lines, and ``""`` or the dropped boundary whitespace for soft-wrapped
+        continuation rows. Every chunk is sanitized and guaranteed to fit within
+        ``max(10, width - 3)`` display cells with no embedded newlines or control chars.
+        """
         with self._lock:
             lines_snapshot = list(self.lines)
             if self._stream_active:
                 lines_snapshot.extend(self._build_stream_lines_locked())
-        wrapped: list[tuple[str, str]] = []
+        wrapped: list[tuple[str, str, str]] = []
         eff_width = max(10, width - 3)
+        raw_preserve_tags = (
+            "table_border",
+            "table_header",
+            "table_row",
+            "code_border",
+            "code",
+        )
 
         for line_item in lines_snapshot:
             if not line_item.text:
-                wrapped.append(("", line_item.tag))
-            elif line_item.tag in (
-                "table_border",
-                "table_header",
-                "table_row",
-                "code_border",
-                "code",
-            ):
-                # Preserve formatted table and code lines without re-wrapping
-                wrapped.append((line_item.text[:eff_width], line_item.tag))
-            else:
-                indent = "  " if line_item.tag == "user" and line_item.text.startswith("> ") else ""
-                chunks = textwrap.wrap(
-                    line_item.text,
-                    width=eff_width,
-                    replace_whitespace=False,
-                    drop_whitespace=False,
-                    subsequent_indent=indent,
-                )
-                if not chunks:
-                    wrapped.append(("", line_item.tag))
+                wrapped.append(("", line_item.tag, "\n"))
+                continue
+            sub_lines = line_item.text.splitlines() or [""]
+            for raw_sub in sub_lines:
+                clean = sanitize_tui_text(raw_sub)
+                if not clean:
+                    wrapped.append(("", line_item.tag, "\n"))
+                elif line_item.tag in raw_preserve_tags:
+                    # Preserve formatted table and code lines without re-wrapping, clipped by cells.
+                    wrapped.append((clip_display(clean, eff_width), line_item.tag, "\n"))
                 else:
-                    for chunk in chunks:
-                        wrapped.append((chunk, line_item.tag))
+                    indent = "  " if line_item.tag == "user" and clean.startswith("> ") else ""
+                    chunks = wrap_display_line_with_seps(clean, eff_width, subsequent_indent=indent)
+                    for idx, (chunk, sep) in enumerate(chunks):
+                        wrapped.append((chunk, line_item.tag, "\n" if idx == 0 else sep))
 
         return wrapped
+
+    def get_wrapped_lines(self, width: int) -> list[tuple[str, str]]:
+        """Wraps transcript lines to fit the specified column width."""
+        return [(text, tag) for text, tag, _soft in self.get_wrapped_lines_with_breaks(width)]
 
     def get_visible_slice_with_meta(
         self, height: int, width: int

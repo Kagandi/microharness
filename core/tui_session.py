@@ -114,6 +114,7 @@ class TuiTurnRunner:
         )
         self.state.turn_active = True
         self._install_cancel_probe()
+        self._install_status_reporter()
         hooks = getattr(self.loop, "hooks", None)
         env = getattr(getattr(self.loop, "tools", None), "env", None)
         try:
@@ -149,6 +150,7 @@ class TuiTurnRunner:
                     POST_TURN, HookContext(event=POST_TURN, env=env, step_index=self.step_index)
                 )
             self.state.turn_active = False
+            self._remove_status_reporter()
             self._remove_cancel_probe()
             self.refresh()
 
@@ -357,3 +359,17 @@ class TuiTurnRunner:
 
     def _remove_cancel_probe(self) -> None:
         self._set_cancel_probe(None)
+
+    def _report_model_status(self, message: str) -> None:
+        self.state.add_system(message)
+        self.refresh()
+
+    def _install_status_reporter(self) -> None:
+        setter = getattr(self.model, "set_status_reporter", None)
+        if callable(setter):
+            setter(self._report_model_status)
+
+    def _remove_status_reporter(self) -> None:
+        setter = getattr(self.model, "set_status_reporter", None)
+        if callable(setter):
+            setter(None)
