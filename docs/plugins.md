@@ -120,8 +120,23 @@ Example `plugin.json`:
 | `frontmatter_keys` | Optional `agent.md` frontmatter keys (`"bool"`, `"str"`, `"int"`, `"float"`) recognized by `core/presets.py` |
 | `tools`, `skills`, `subagents`, `commands` | Optional relative directory overrides (`false` disables discovery for that folder) |
 | `hooks`, `mcp_servers` | Optional declarative hooks and MCP server entries contributed by the plugin |
-| `defer`, `defer_tools` | Opt into deferred tool loading (`"defer": true` or `"defer_tools": ["..."]`, also configurable under `plugins.<id>.defer` in `config.json`); pairs with `tool_search` and `code_mode` (`tools.search()`) |
+| `defer`, `defer_tools` | Opt into deferred tool loading (`"defer": true` or `"defer_tools": ["..."]`, also configurable under `plugins.<id>.defer` in `config.json`); pairs with `tool_search` + `tool_call` (static-schema KV-cache-preserving dispatch by default) and `code_mode` (`tools.search()`) |
 | `dependencies`, `runtime` | Optional isolated subprocess runtime (`uv`, `python`, `npx`, `stdio`) |
+
+---
+
+## Deferred Plugin Tools & KV-Cache-Stable Dispatch (`tool_search` + `tool_call`)
+
+Plugins with large or specialized tool catalogs can declare `"defer": true` (or `"defer_tools": ["..."]`) in `plugin.json` or under `plugins.<id>` in `config.json` to keep those tool schemas out of upfront model prompts.
+
+When discoverable deferred tools are present, `Harness` automatically registers two lightweight, static top-level tools:
+
+- **`tool_search(query, limit?, activate?)`**: Ranks discoverable deferred tools by name/description token overlap and returns their JSON parameter schemas.
+- **`tool_call(name, arguments?)`**: Dispatches a discovered deferred tool transparently through `ToolRegistry.dispatch()` without mutating `ToolRegistry.to_openai_schemas()`.
+
+By default (`"tool_search_keep_schemas_static": true` in `core/defaults.json`), `tool_search` inspects and returns schemas without activating tools into top-level prompt schemas (`activate` defaults to `false`), so `[tools, system, messages]` stays byte-for-byte stable across steps and avoids mid-session prompt KV-cache invalidation. Models invoke matched deferred tools through `tool_call(name, arguments)`, which enforces identical `PRE_TOOL`/`POST_TOOL` hooks, `read-only` / `ask` `confirm_action` guards, `modifies_files` / `terminates_loop` / `parallel_safe` semantics, `format_tool_output` spillover truncation, and multimodal `ToolOutput` image propagation while blocking recursive, non-deferred, and non-discoverable calls.
+
+Callers or presets that explicitly prefer promoting discovered tools into top-level schemas for direct calling can pass `activate=true` to `tool_search` or set `"tool_search_keep_schemas_static": false` (via `config.json`, `agent.md` frontmatter, or `Harness(..., tool_search_keep_schemas_static=False)`), trading mid-session KV-cache prefix invalidation for direct top-level tool calls.
 
 ---
 

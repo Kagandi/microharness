@@ -109,6 +109,16 @@ def _env_stopped_detail(env: Any) -> str | None:
     return None
 
 
+def _resolve_effective_call(tools: Any, call: ToolCall) -> ToolCall:
+    """Resolves a valid ``tool_call`` indirection to its target call, or returns ``call``."""
+    resolver = getattr(tools, "resolve_effective_call", None)
+    if callable(resolver):
+        resolved = resolver(call)
+        if isinstance(resolved, ToolCall):
+            return resolved
+    return call
+
+
 class AgentLoop:
     """The native tool-calling agent loop.
 
@@ -164,12 +174,14 @@ class AgentLoop:
             raise ModelCancelledError(f"Turn cancelled ({context}).")
 
     def _is_parallel_safe_call(self, call: ToolCall, *, interactive_ask: bool) -> bool:
-        if not self.tools.is_parallel_safe(call.name):
+        effective = _resolve_effective_call(self.tools, call)
+        if not self.tools.is_parallel_safe(effective.name):
             return False
-        if self.tools.terminates_loop(call.name):
+        if self.tools.terminates_loop(effective.name):
             return False
         if interactive_ask and (
-            call.name in _ASK_SERIALIZED_PARALLEL_TOOLS or self.tools.modifies_files(call.name)
+            effective.name in _ASK_SERIALIZED_PARALLEL_TOOLS
+            or self.tools.modifies_files(effective.name)
         ):
             return False
         return True
@@ -466,16 +478,23 @@ class AgentLoop:
 
         tool_image_parts: list[ContentPart] = []
         tool_image_sources: list[str] = []
+        effective_calls: list[ToolCall] = []
         for call, result in zip(tool_calls, dispatched, strict=True):
-            if result.exit_code == 0 and self.tools.modifies_files(call.name):
-                target_path = call.arguments.get("path")
+            effective = _resolve_effective_call(self.tools, call)
+            effective_calls.append(effective)
+            if result.exit_code == 0 and self.tools.modifies_files(effective.name):
+                target_path = (
+                    effective.arguments.get("path")
+                    if isinstance(effective.arguments, dict)
+                    else None
+                )
                 if target_path:
                     self.memory.record_modified_file(str(target_path))
-            if result.exit_code == 0 and self.tools.terminates_loop(call.name):
+            if result.exit_code == 0 and self.tools.terminates_loop(effective.name):
                 terminated = True
             self.memory.add_tool_result(result)
             if result.images:
-                tool_image_sources.append(f"{call.name} ({call.id})")
+                tool_image_sources.append(f"{effective.name} ({call.id})")
                 tool_image_parts.extend(copy.deepcopy(result.images))
             tool_results.append(result)
 
@@ -495,7 +514,7 @@ class AgentLoop:
                     env=env,
                     memory=self.memory,
                     step_index=step_index,
-                    tool_calls=tool_calls,
+                    tool_calls=effective_calls,
                     tool_results=tool_results,
                     modifies_files_fn=self.tools.modifies_files,
                     state=self._hook_state,

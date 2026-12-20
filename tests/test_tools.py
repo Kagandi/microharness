@@ -1865,6 +1865,596 @@ class TestReadOnlyInspectionTools(unittest.TestCase):
         self.assertNotIn("hidden_tool", reg)
         self.assertEqual(reg.deferred_tools(), {})
 
+    def test_tool_call_static_schema_stability_and_opt_in_activation(self):
+        import json
+
+        from core.tools import ToolCallTool, ToolRegistry, ToolSearchTool
+        from core.tracer import _format_action_summary
+
+        class DeferredLookupTool:
+            name = "deferred_lookup"
+            description = "Lookup record by key"
+            parameters = {
+                "type": "object",
+                "properties": {"key": {"type": "string"}},
+                "required": ["key"],
+            }
+            parallel_safe = True
+            modifies_files = False
+
+            def execute(self, key: str = "default"):
+                return 0, f"found:{key}"
+
+        class DeferredZeroArgTool:
+            name = "deferred_ping"
+            description = "Ping deferred service"
+            parameters = {"type": "object", "properties": {}}
+            parallel_safe = True
+            modifies_files = False
+
+            def execute(self):
+                return 0, "pong"
+
+        reg = ToolRegistry(self.env)
+        reg.register(ReadFileTool(self.env))
+        reg.register(DeferredLookupTool(), deferred=True)
+        reg.register(DeferredZeroArgTool(), deferred=True)
+        ts = ToolSearchTool(reg)
+        tc = ToolCallTool(reg)
+        reg.register(ts)
+        reg.register(tc)
+
+        schemas_before = json.dumps(reg.to_openai_schemas(), sort_keys=True)
+        self.assertIn("tool_search", [s["function"]["name"] for s in reg.to_openai_schemas()])
+        self.assertIn("tool_call", [s["function"]["name"] for s in reg.to_openai_schemas()])
+        self.assertNotIn(
+            "deferred_lookup", [s["function"]["name"] for s in reg.to_openai_schemas()]
+        )
+
+        # Default static-schema mode: tool_search returns schema without mutating to_openai_schemas()
+        search_res = reg.dispatch(
+            ToolCall(id="s1", name="tool_search", arguments={"query": "lookup"}),
+            step_index=1,
+        )
+        self.assertEqual(search_res.exit_code, 0)
+        payload = json.loads(search_res.output)
+        self.assertEqual([item["name"] for item in payload], ["deferred_lookup"])
+        self.assertTrue(payload[0]["deferred"])
+        self.assertTrue(reg.is_deferred("deferred_lookup"))
+        self.assertEqual(json.dumps(reg.to_openai_schemas(), sort_keys=True), schemas_before)
+
+        # Invoking via tool_call keeps to_openai_schemas() byte-for-byte identical
+        call_res = reg.dispatch(
+            ToolCall(
+                id="c1",
+                name="tool_call",
+                arguments={"name": "deferred_lookup", "arguments": {"key": "alpha"}},
+            ),
+            step_index=2,
+        )
+        self.assertEqual(call_res.exit_code, 0)
+        self.assertEqual(call_res.call_id, "c1")
+        self.assertEqual(call_res.output, "found:alpha")
+        self.assertTrue(reg.is_deferred("deferred_lookup"))
+        self.assertEqual(json.dumps(reg.to_openai_schemas(), sort_keys=True), schemas_before)
+
+        # Omitted, None, and empty arguments work for zero-arg deferred tools
+        for idx, args in enumerate(
+            [
+                {"name": "deferred_ping"},
+                {"name": "deferred_ping", "arguments": None},
+                {"name": "deferred_ping", "arguments": {}},
+            ],
+            start=1,
+        ):
+            ping_res = reg.dispatch(
+                ToolCall(id=f"p{idx}", name="tool_call", arguments=args),
+                step_index=3,
+            )
+            self.assertEqual(ping_res.exit_code, 0)
+            self.assertEqual(ping_res.output, "pong")
+        self.assertEqual(json.dumps(reg.to_openai_schemas(), sort_keys=True), schemas_before)
+
+        # Direct execute() helper also routes cleanly
+        direct_code, direct_out = tc.execute(name="deferred_lookup", arguments={"key": "beta"})
+        self.assertEqual(direct_code, 0)
+        self.assertEqual(direct_out, "found:beta")
+
+        # Action formatter renders tool_call cleanly
+        self.assertEqual(
+            _format_action_summary(
+                "tool_call",
+                {"name": "deferred_lookup", "arguments": {"key": "alpha"}},
+                color=False,
+            ),
+            "● Tool call deferred_lookup(key)",
+        )
+        self.assertEqual(
+            _format_action_summary("tool_call", {"name": "deferred_ping"}, color=False),
+            "● Tool call deferred_ping()",
+        )
+
+        # Opt-in activation via activate=True still promotes the tool into top-level schemas
+        act_res = reg.dispatch(
+            ToolCall(
+                id="s2",
+                name="tool_search",
+                arguments={"query": "lookup", "activate": True},
+            ),
+            step_index=4,
+        )
+        self.assertEqual(act_res.exit_code, 0)
+        self.assertFalse(reg.is_deferred("deferred_lookup"))
+        self.assertIn("deferred_lookup", [s["function"]["name"] for s in reg.to_openai_schemas()])
+        self.assertTrue(reg.is_deferred("deferred_ping"))
+
+        # Originally discoverable deferred tools remain callable via tool_call even after activation
+        post_act = reg.dispatch(
+            ToolCall(
+                id="c2",
+                name="tool_call",
+                arguments={"name": "deferred_lookup", "arguments": {"key": "gamma"}},
+            ),
+            step_index=5,
+        )
+        self.assertEqual(post_act.exit_code, 0)
+        self.assertEqual(post_act.output, "found:gamma")
+
+        # Opt-in dynamic mode (keep_schemas_static=False) activates by default
+        reg_dyn = ToolRegistry(self.env)
+        reg_dyn.register(DeferredLookupTool(), deferred=True)
+        ts_dyn = ToolSearchTool(reg_dyn, keep_schemas_static=False)
+        reg_dyn.register(ts_dyn)
+        dyn_res = reg_dyn.dispatch(
+            ToolCall(id="d1", name="tool_search", arguments={"query": "lookup"}),
+            step_index=1,
+        )
+        self.assertEqual(dyn_res.exit_code, 0)
+        self.assertFalse(reg_dyn.is_deferred("deferred_lookup"))
+
+    def test_tool_call_security_boundaries_hooks_permissions_spillover_and_images(self):
+        import base64
+
+        from core.environment import GuardedEnvironment
+        from core.hooks import POST_TOOL, PRE_TOOL, Hook, HookDecision, HookRegistry
+        from core.tools import ToolCallTool, ToolRegistry
+        from core.types import ToolOutput
+
+        tiny_png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32).decode("ascii")
+        png_part = {
+            "type": "image_url",
+            "image_url": {"url": f"data:image/png;base64,{tiny_png_b64}"},
+        }
+
+        executed_writes: list[tuple[str, str]] = []
+
+        class DeferredWriterTool:
+            name = "deferred_writer"
+            description = "Write a workspace file"
+            parameters = {
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                "required": ["path", "content"],
+            }
+            modifies_files = True
+            parallel_safe = False
+
+            def execute(self, path: str, content: str):
+                executed_writes.append((path, content))
+                return 0, f"wrote:{path}"
+
+        class DeferredReadTool:
+            name = "deferred_reader"
+            description = "Read-only deferred tool"
+            parameters = {"type": "object", "properties": {"size": {"type": "integer"}}}
+            modifies_files = False
+            parallel_safe = True
+
+            def execute(self, size: int = 10):
+                return 0, "X" * size
+
+        class DeferredImageTool:
+            name = "deferred_screenshot"
+            description = "Capture image"
+            parameters = {"type": "object", "properties": {}}
+            modifies_files = False
+            parallel_safe = True
+
+            def execute(self):
+                return 0, ToolOutput("captured", images=[png_part])
+
+        # 1. PRE_TOOL / POST_TOOL hooks fire once with resolved target metadata & can block
+        pre_events: list[tuple[str, bool, str | None, int | None]] = []
+        post_events: list[tuple[str, bool, str | None, int | None]] = []
+        block_flag = {"block": True}
+
+        hooks = HookRegistry()
+        hooks.register(
+            Hook(
+                name="audit_pre",
+                event=PRE_TOOL,
+                fn=lambda ctx: (
+                    pre_events.append((ctx.tool_name, ctx.modifies_files, ctx.path, ctx.step_index))
+                    or (
+                        HookDecision(block=True, message="blocked by policy")
+                        if block_flag["block"]
+                        else None
+                    )
+                ),
+            )
+        )
+        hooks.register(
+            Hook(
+                name="audit_post",
+                event=POST_TOOL,
+                fn=lambda ctx: (
+                    post_events.append((ctx.tool_name, ctx.modifies_files, ctx.path, ctx.exit_code))
+                    or "[post-hook-note]"
+                ),
+            )
+        )
+
+        reg = ToolRegistry(self.env, max_tool_tokens=20, hooks=hooks)
+        reg.register(DeferredWriterTool(), deferred=True)
+        reg.register(DeferredReadTool(), deferred=True)
+        reg.register(DeferredImageTool(), deferred=True)
+        reg.register(ToolCallTool(reg))
+
+        blocked_res = reg.dispatch(
+            ToolCall(
+                id="h1",
+                name="tool_call",
+                arguments={
+                    "name": "deferred_writer",
+                    "arguments": {"path": "secret.py", "content": "x = 1"},
+                },
+            ),
+            step_index=3,
+        )
+        self.assertEqual(blocked_res.exit_code, 1)
+        self.assertEqual(blocked_res.output, "blocked by policy")
+        self.assertEqual(executed_writes, [])
+        self.assertEqual(pre_events, [("deferred_writer", True, "secret.py", 3)])
+        self.assertEqual(post_events, [])
+
+        block_flag["block"] = False
+        pre_events.clear()
+        allowed_res = reg.dispatch(
+            ToolCall(
+                id="h2",
+                name="tool_call",
+                arguments={
+                    "name": "deferred_writer",
+                    "arguments": {"path": "ok.py", "content": "y = 2"},
+                },
+            ),
+            step_index=4,
+        )
+        self.assertEqual(allowed_res.exit_code, 0)
+        self.assertIn("wrote:ok.py", allowed_res.output)
+        self.assertIn("[post-hook-note]", allowed_res.output)
+        self.assertEqual(executed_writes, [("ok.py", "y = 2")])
+        self.assertEqual(pre_events, [("deferred_writer", True, "ok.py", 4)])
+        self.assertEqual(post_events, [("deferred_writer", True, "ok.py", 0)])
+
+        # 2. Spillover truncation runs once with target tool name and preserves full raw log
+        spill_res = reg.dispatch(
+            ToolCall(
+                id="sp1234",
+                name="tool_call",
+                arguments={"name": "deferred_reader", "arguments": {"size": 400}},
+            ),
+            step_index=5,
+        )
+        self.assertEqual(spill_res.exit_code, 0)
+        self.assertTrue(spill_res.was_truncated)
+        self.assertIsNotNone(spill_res.raw_log_path)
+        spill_path = Path(spill_res.raw_log_path or "")
+        self.assertTrue(spill_path.is_file())
+        self.assertIn("step_05_deferred_reader_sp1234", spill_path.name)
+        self.assertEqual(spill_path.read_text(encoding="utf-8"), "X" * 400 + "\n\n[post-hook-note]")
+        self.assertEqual(len(list(self.env.logs_dir.glob("step_05_*.log"))), 1)
+
+        # 3. Multimodal ToolOutput images propagate through tool_call
+        img_res = reg.dispatch(
+            ToolCall(id="img1", name="tool_call", arguments={"name": "deferred_screenshot"}),
+            step_index=6,
+        )
+        self.assertEqual(img_res.exit_code, 0)
+        self.assertEqual(len(img_res.images), 1)
+        self.assertEqual(img_res.images[0]["type"], "image_url")
+
+        # 4. read-only mode blocks modifying deferred tools but allows read-only ones
+        executed_writes.clear()
+        ro_env = GuardedEnvironment(self.env, mode="read-only")
+        ro_reg = ToolRegistry(ro_env, hooks=HookRegistry())
+        ro_reg.register(DeferredWriterTool(), deferred=True)
+        ro_reg.register(DeferredReadTool(), deferred=True)
+        ro_reg.register(ToolCallTool(ro_reg))
+
+        ro_write = ro_reg.dispatch(
+            ToolCall(
+                id="ro1",
+                name="tool_call",
+                arguments={
+                    "name": "deferred_writer",
+                    "arguments": {"path": "blocked.py", "content": "z"},
+                },
+            ),
+            step_index=1,
+        )
+        self.assertEqual(ro_write.exit_code, 1)
+        self.assertIn("read-only", ro_write.output.lower())
+        self.assertEqual(executed_writes, [])
+
+        ro_read = ro_reg.dispatch(
+            ToolCall(
+                id="ro2",
+                name="tool_call",
+                arguments={"name": "deferred_reader", "arguments": {"size": 5}},
+            ),
+            step_index=1,
+        )
+        self.assertEqual(ro_read.exit_code, 0)
+        self.assertEqual(ro_read.output, "XXXXX")
+
+        # 5. ask mode prompts via confirm_handler for modifying deferred tools only
+        prompts_seen: list[tuple[str, str]] = []
+        decision = {"allow": False}
+
+        def _confirm(action: str, detail: str) -> bool:
+            prompts_seen.append((action, detail))
+            return decision["allow"]
+
+        ask_env = GuardedEnvironment(self.env, mode="ask", confirm_handler=_confirm)
+        ask_reg = ToolRegistry(ask_env, hooks=HookRegistry())
+        ask_reg.register(DeferredWriterTool(), deferred=True)
+        ask_reg.register(DeferredReadTool(), deferred=True)
+        ask_reg.register(ToolCallTool(ask_reg))
+
+        ask_denied = ask_reg.dispatch(
+            ToolCall(
+                id="ask1",
+                name="tool_call",
+                arguments={
+                    "name": "deferred_writer",
+                    "arguments": {"path": "ask.py", "content": "a"},
+                },
+            ),
+            step_index=1,
+        )
+        self.assertEqual(ask_denied.exit_code, 1)
+        self.assertIn("denied", ask_denied.output.lower())
+        self.assertEqual(executed_writes, [])
+        self.assertEqual(len(prompts_seen), 1)
+        self.assertEqual(prompts_seen[0][0], "deferred_writer")
+
+        # Read-only deferred tool skips confirmation in ask mode
+        ask_read = ask_reg.dispatch(
+            ToolCall(
+                id="ask2",
+                name="tool_call",
+                arguments={"name": "deferred_reader", "arguments": {"size": 3}},
+            ),
+            step_index=1,
+        )
+        self.assertEqual(ask_read.exit_code, 0)
+        self.assertEqual(ask_read.output, "XXX")
+        self.assertEqual(len(prompts_seen), 1)
+
+        decision["allow"] = True
+        ask_allowed = ask_reg.dispatch(
+            ToolCall(
+                id="ask3",
+                name="tool_call",
+                arguments={
+                    "name": "deferred_writer",
+                    "arguments": {"path": "ask.py", "content": "a"},
+                },
+            ),
+            step_index=1,
+        )
+        self.assertEqual(ask_allowed.exit_code, 0)
+        self.assertEqual(executed_writes, [("ask.py", "a")])
+        self.assertEqual(len(prompts_seen), 2)
+
+    def test_tool_call_negative_failure_cases(self):
+        from core.tools import ToolCallTool, ToolRegistry, ToolSearchTool
+
+        called: list[str] = []
+
+        class ActiveTool:
+            name = "active_tool"
+            description = "Non-deferred active tool"
+            parameters = {"type": "object", "properties": {}}
+
+            def execute(self):
+                called.append("active_tool")
+                return 0, "active"
+
+        class InternalHiddenTool:
+            name = "internal_hidden"
+            description = "Non-discoverable deferred tool"
+            parameters = {"type": "object", "properties": {}}
+            deferred = True
+            discoverable = False
+
+            def execute(self):
+                called.append("internal_hidden")
+                return 0, "secret"
+
+        class ValidDeferredTool:
+            name = "valid_deferred"
+            description = "Valid deferred tool"
+            parameters = {"type": "object", "properties": {"x": {"type": "string"}}}
+            deferred = True
+
+            def execute(self, x: str = ""):
+                called.append(f"valid_deferred:{x}")
+                return 0, f"ok:{x}"
+
+        reg = ToolRegistry(self.env)
+        reg.register(ActiveTool())
+        reg.register(InternalHiddenTool())
+        reg.register(ValidDeferredTool())
+        reg.register(ToolSearchTool(reg))
+        reg.register(ToolCallTool(reg))
+
+        cases = [
+            # Unknown tool
+            ({"name": "missing_tool"}, "Unknown deferred tool"),
+            # Recursion guard
+            ({"name": "tool_call", "arguments": {"name": "valid_deferred"}}, "recursively"),
+            # Active non-deferred tool rejected
+            ({"name": "active_tool"}, "not a deferred tool"),
+            # tool_search itself is active (non-deferred)
+            ({"name": "tool_search", "arguments": {"query": "valid"}}, "not a deferred tool"),
+            # Non-discoverable deferred tool rejected
+            ({"name": "internal_hidden"}, "not discoverable"),
+            # Invalid name types / empty name
+            ({"name": ""}, "non-empty string"),
+            ({"name": "   "}, "non-empty string"),
+            ({"name": 123}, "non-empty string"),
+            ({}, "non-empty string"),
+            # Non-dict arguments
+            ({"name": "valid_deferred", "arguments": ["bad"]}, "must be a JSON object"),
+            ({"name": "valid_deferred", "arguments": "bad"}, "must be a JSON object"),
+            ({"name": "valid_deferred", "arguments": 42}, "must be a JSON object"),
+            ({"name": "valid_deferred", "arguments": True}, "must be a JSON object"),
+            # Malformed JSON marker inside nested arguments
+            ({"name": "valid_deferred", "arguments": {"_raw_arguments": "{bad"}}, "Invalid JSON"),
+            # Unexpected top-level parameter
+            ({"name": "valid_deferred", "extra": 1}, "Unexpected parameter"),
+        ]
+        for idx, (args, expected_fragment) in enumerate(cases):
+            res = reg.dispatch(ToolCall(id=f"neg_{idx}", name="tool_call", arguments=args))
+            self.assertEqual(res.exit_code, 1, f"Expected exit_code=1 for args={args!r}")
+            self.assertIn(expected_fragment, res.output, f"Unexpected output for args={args!r}")
+
+        self.assertEqual(called, [])
+
+    def test_agent_loop_tool_call_tracks_modifies_files_terminates_loop_and_parallel_safe(self):
+        from core.hooks import HookRegistry
+        from core.loop import AgentLoop
+        from core.memory import Memory
+        from core.tools import ToolCallTool, ToolRegistry
+
+        class DeferredParallelRead:
+            name = "deferred_par_read"
+            description = "Parallel-safe deferred read"
+            parameters = {"type": "object", "properties": {"id": {"type": "string"}}}
+            parallel_safe = True
+            modifies_files = False
+
+            def execute(self, id: str):
+                return 0, f"read:{id}"
+
+        class DeferredMutator:
+            name = "deferred_mutator"
+            description = "Modifies a file"
+            parameters = {"type": "object", "properties": {"path": {"type": "string"}}}
+            parallel_safe = False
+            modifies_files = True
+
+            def execute(self, path: str):
+                return 0, f"modified:{path}"
+
+        class DeferredTerminator:
+            name = "deferred_done"
+            description = "Signals completion"
+            parameters = {"type": "object", "properties": {}}
+            terminates_loop = True
+
+            def execute(self):
+                return 0, "done!"
+
+        reg = ToolRegistry(self.env, hooks=HookRegistry())
+        reg.register(DeferredParallelRead(), deferred=True)
+        reg.register(DeferredMutator(), deferred=True)
+        reg.register(DeferredTerminator(), deferred=True)
+        reg.register(ToolCallTool(reg))
+
+        class FakeModel:
+            def __init__(self, responses):
+                self._responses = list(responses)
+
+            def generate(self, messages, tools):
+                return self._responses.pop(0)
+
+        memory = Memory(
+            system_prompt="sys",
+            user_prompt="run deferred tools",
+            max_context_tokens=10000,
+        )
+        model = FakeModel(
+            [
+                (
+                    "batch read then mutate",
+                    [
+                        ToolCall(
+                            id="r1",
+                            name="tool_call",
+                            arguments={"name": "deferred_par_read", "arguments": {"id": "a"}},
+                        ),
+                        ToolCall(
+                            id="r2",
+                            name="tool_call",
+                            arguments={"name": "deferred_par_read", "arguments": {"id": "b"}},
+                        ),
+                        ToolCall(
+                            id="w1",
+                            name="tool_call",
+                            arguments={"name": "deferred_mutator", "arguments": {"path": "app.py"}},
+                        ),
+                    ],
+                ),
+                (
+                    "terminate via deferred tool",
+                    [ToolCall(id="t1", name="tool_call", arguments={"name": "deferred_done"})],
+                ),
+            ]
+        )
+        loop = AgentLoop(model=model, memory=memory, tools=reg, hooks=HookRegistry())
+
+        # Verify parallel batching recognizes target tool's parallel_safe flag
+        batches = loop._partition_tool_calls(
+            [
+                ToolCall(
+                    id="r1",
+                    name="tool_call",
+                    arguments={"name": "deferred_par_read", "arguments": {"id": "a"}},
+                ),
+                ToolCall(
+                    id="r2",
+                    name="tool_call",
+                    arguments={"name": "deferred_par_read", "arguments": {"id": "b"}},
+                ),
+                ToolCall(
+                    id="w1",
+                    name="tool_call",
+                    arguments={"name": "deferred_mutator", "arguments": {"path": "app.py"}},
+                ),
+            ],
+            self.env,
+        )
+        self.assertEqual(len(batches), 2)
+        self.assertTrue(batches[0].parallel)
+        self.assertEqual([c.id for c in batches[0].calls], ["r1", "r2"])
+        self.assertFalse(batches[1].parallel)
+        self.assertEqual([c.id for c in batches[1].calls], ["w1"])
+
+        done1, trace1 = loop.step(1)
+        self.assertFalse(done1)
+        self.assertEqual(
+            [tr["output"] for tr in trace1.tool_results],
+            ["read:a", "read:b", "modified:app.py"],
+        )
+        self.assertIn("app.py", memory.modified_files)
+
+        done2, trace2 = loop.step(2)
+        self.assertTrue(done2)
+        self.assertEqual(trace2.tool_results[0]["output"], "done!")
+
 
 if __name__ == "__main__":
     unittest.main()

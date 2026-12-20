@@ -274,10 +274,18 @@ def collect_provider_prompt_summaries(
     ]
     deferred_count = len(tool_registry.discoverable_deferred_tools())
     if deferred_count > 0 and "tool_search" in tool_registry:
-        summaries.append(
-            f"Deferred tools available ({deferred_count} tools hidden from upfront schemas): "
-            "use `tool_search` to inspect schemas and activate matching tools."
-        )
+        tool_search = tool_registry.get("tool_search")
+        keep_static = bool(getattr(tool_search, "keep_schemas_static", False))
+        if "tool_call" in tool_registry and keep_static:
+            summaries.append(
+                f"Deferred tools available ({deferred_count} tools hidden from upfront schemas): "
+                "use `tool_search` to inspect schemas and `tool_call` to invoke matching tools."
+            )
+        else:
+            summaries.append(
+                f"Deferred tools available ({deferred_count} tools hidden from upfront schemas): "
+                "use `tool_search` to inspect schemas and activate matching tools."
+            )
     return summaries
 
 

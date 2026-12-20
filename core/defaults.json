@@ -15,6 +15,7 @@
   "max_tool_tokens": 8000,
   "max_parallel_tool_workers": 4,
   "tool_search_max_results": 20,
+  "tool_search_keep_schemas_static": true,
   "cache_ttl": "5m",
   "cache_max_breakpoints": 4,
   "cache_rolling_breakpoints": 2,

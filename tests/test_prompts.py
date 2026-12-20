@@ -17,7 +17,7 @@ from core.prompts import (
     load_preset_agents_instructions,
     resolve_base_system_prompt,
 )
-from core.tools import ReadFileTool, ToolRegistry, ToolSearchTool
+from core.tools import ReadFileTool, ToolCallTool, ToolRegistry, ToolSearchTool
 
 
 def _write(path: Path, content: str) -> None:
@@ -269,6 +269,17 @@ class TestHarnessContextAssemblyHelpers(unittest.TestCase):
         summaries = collect_provider_prompt_summaries([_ActiveProvider()], registry)
         self.assertEqual(len(summaries), 2)
         self.assertIn("Deferred tools available (1 tools hidden", summaries[1])
+        self.assertIn("activate matching tools", summaries[1])
+
+        registry.register(ToolCallTool(registry))
+        static_summaries = collect_provider_prompt_summaries([_ActiveProvider()], registry)
+        self.assertEqual(len(static_summaries), 2)
+        self.assertIn("use `tool_search` to inspect schemas and `tool_call`", static_summaries[1])
+
+        registry.register(ToolSearchTool(registry, keep_schemas_static=False))
+        dyn_summaries = collect_provider_prompt_summaries([_ActiveProvider()], registry)
+        self.assertEqual(len(dyn_summaries), 2)
+        self.assertIn("activate matching tools", dyn_summaries[1])
 
         prompt = assemble_harness_system_prompt(
             workspace=self.workspace,

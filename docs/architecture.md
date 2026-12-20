@@ -62,6 +62,7 @@ Tool schemas directly shape model behavior and prompt cost:
 
 - **Focused `edit_file(path, edits)` schema:** Retaining legacy optional `old_str`/`new_str` fields caused `hy4-flash` to emit `0/116` multi-hunk calls on `koota`; requiring `edits=[...]` flipped adoption to `50%` (`26/52` calls), cutting `edit_file` calls by `55.2%` and total steps by `35.9%`.
 - **Lean main-agent loop:** Keeping `grep`, `glob`, and `git_read` opt-in on `bash`-capable main agents (`--inspection-tools`) while omitting redundant prose tool manuals (`--no-tool-docs`) reduced `Mini-SWE` prompt tokens by `59.6%` (`227,974 -> 92,155`).
+- **KV-cache-stable deferred tool dispatch (`tool_search` + `tool_call`):** Whenever discoverable deferred plugin tools exist, `Harness` (and child subagent registries) register both `tool_search` and `tool_call` upfront. Under `"tool_search_keep_schemas_static": true` (default in `core/defaults.json`), `tool_search` returns matching schemas without mutating `ToolRegistry.to_openai_schemas()`, and `tool_call(name, arguments)` transparently forwards through `ToolRegistry.dispatch()`—preserving exact `[tools, system, messages]` KV-cache prefix stability across turns while retaining single-pass `PRE_TOOL`/`POST_TOOL` hooks, `confirm_action` (`ask`/`read-only`), `modifies_files` / `terminates_loop` / `parallel_safe` handling in `AgentLoop`, `format_tool_output` spillover, and image propagation. Opt-in dynamic schema activation remains available via `tool_search(..., activate=true)` or `"tool_search_keep_schemas_static": false`.
 
 ---
 

@@ -57,6 +57,7 @@ _FRONTMATTER_BOOL_KEYS: frozenset[str] = frozenset(
         "finish_review_gate",
         "include_tool_docs",
         "include_inspection_tools",
+        "tool_search_keep_schemas_static",
         "enable_plugins",
         "enable_entrypoint_plugins",
         "enable_code_mode",
