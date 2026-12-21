@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-21
+
 ### Changed
 - **Modular `core/harness/` subpackage decomposition (`core/harness/`, `core/checkpoint_replay.py`, `README.md`, `SPEC.md`, `docs/architecture.md`, `docs/index.md`, `tests/`):** Decomposed the monolithic `core/harness.py` into cohesive collaborators behind a backwards-compatible `core/harness/__init__.py` facade (`from core.harness import ...`): `core/harness/models.py` (`ModelSessionManager` for model resolution, hot-switching, subagent model building, context caps, and auth credential flows), `core/harness/tools.py` (`ToolBootstrapper` for plugin discovery, `ToolProvider` / `code_mode` lifecycle, and `ToolRegistry` assembly), `core/harness/checkpoint.py` (checkpoint replay orchestration backed by pure replay helpers moved into `core/checkpoint_replay.py`), `core/harness/interactive.py` (interactive router and full-screen TUI session bootstrapping), and `core/harness/orchestrator.py` (thin `Harness` chassis), preserving all public signatures, attributes, and test monkeypatch targets (#162).
 
