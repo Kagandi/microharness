@@ -696,6 +696,7 @@ Fast dev prompt.
             "plan-explore-workers": ({"explore", "worker"}, set()),
             "single-agent": (set(), set()),
             "solo": (set(), set()),
+            "solo-checklist": (set(), set()),
             "skilled-solo": (
                 set(),
                 {"adversarial-tests", "self-review", "spec-contract"},
@@ -731,6 +732,19 @@ Fast dev prompt.
         self.assertFalse(solo.inherit_project)
         self.assertEqual(solo.tools, ("bash", "read_file", "write_file", "edit_file"))
         self.assertIsNone(solo.system_prompt)
+
+        solo_checklist = load_preset(examples_dir / "solo-checklist", scope="path")
+        self.assertNotIn("model", solo_checklist.config)
+        self.assertTrue(solo_checklist.config["finish_verification_gate"])
+        self.assertTrue(solo_checklist.config["finish_gate_require_unfiltered"])
+        self.assertFalse(solo_checklist.config.get("finish_review_gate", False))
+        self.assertFalse(solo_checklist.include_builtin_subagents)
+        self.assertFalse(solo_checklist.inherit_global)
+        self.assertFalse(solo_checklist.inherit_project)
+        self.assertEqual(solo_checklist.tools, ("bash", "read_file", "write_file", "edit_file"))
+        self.assertIsNotNone(solo_checklist.system_prompt)
+        assert solo_checklist.system_prompt is not None
+        self.assertIn("exported/public function signatures", solo_checklist.system_prompt)
 
         skilled_solo = load_preset(examples_dir / "skilled-solo", scope="path")
         self.assertNotIn("model", skilled_solo.config)

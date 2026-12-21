@@ -270,6 +270,29 @@ On the 5 tasks that failed in the `main-reviewer` baseline (`bandit-structured-n
 - **Cross-model `reviewer` vs. Skills ceiling & loop caps:** Single-pass `hy4-flash` caught missed root causes across all 5 failed checkpoints for `+16%` spend (`$0.0805` vs `$0.0694`), and req-by-req `reviewer` lifted `main-reviewer` Hard-5 from `0/5` (`0.7925`) to `2/5` (`0.9959`). However, those 2 recovered tasks (`expr`, `yaegi`) were already solved by Bare Solo and pure req-by-req Skills (`11/15`) without any subagent, while all 3 genuine failures (`bandit`, `scc`, `termenv`) still failed `0/3` even after `2x–6x` review loops (`$0.4295`, often triggered by `reviewer` failing `VERDICT` over uncommitted working-tree state). This motivated capping review loops per genuine user turn (`review_loop_guard`, default `2` passes/turn) and preventing `reviewer` from failing `VERDICT` solely on commit/branch hygiene.
 - **Practical selection guide:** Default to pure **req-by-req Skills**—based on these results, `skilled-solo` disables/removes `review-fix` (`subagent` tool removed) so it runs with `0` subagent overhead by default; reserve a **capped (1–2 pass) cross-model read-only `reviewer`** (`main-reviewer`) or **writable cross-model `review-fix`** (on-demand via `--from-run` / custom presets) strictly for high-risk or stuck tasks where a different model family is warranted.
 
+### Issue #159 Case Study: `solo` vs. `solo-checklist` vs. `skilled-solo`
+
+In `v0.8.0`, `skilled-solo` lifted `tencent/hy4-flash` (`10/15 -> 12/15`, `-17.6%` steps) and hit `13/15` on `mistralai/mistral-5-flash`, but trailed `solo` on `deepseek/deepseek-v4.1-flash-1214` (`7/15` vs. `9/15`; `0/4` vs. `4/4` on the 4 `rest10` tasks that failed under `skilled-solo`). Trace forensics across all 45 saved `skilled-solo` runs (`deepseek-v4.1-flash-1214`, `mistral-5-flash`, `mistral-5-nano`) plus a 4-task `solo-checklist` Token Pass ablation ([Issue #159](https://github.com/Kagandi/microharness/issues/159)) isolated what actually happened:
+
+1. **`finish_verification_gate` + `finish_gate_require_unfiltered` did not cause the regression:** `0` gate blocks across all 45 `skilled-solo` runs.
+2. **Skill-file compaction/bloat did not cause it either:** all 3 `SKILL.md` files total `8,472` chars (~`2,118` tokens) and `0` compactions occurred across all 45 runs.
+3. **Efficiency/churn diverges by model family, while binary pass rates are variance-dominated:**
+   - Paired exact McNemar tests: `ds1214` full 15 (`solo` `9/15` vs. `skilled-solo` `7/15`, `p = 0.6875`); `ds1214` matched-CF `rest10` (`9/10` vs. `6/10`, `p = 0.125`); `hy4-flash` full 15 (`10/15` vs. `12/15`, `p = 0.625`); pooled 30 pairs (`19/30` vs. `19/30`, **`p = 1.0`**).
+   - On matched-CF `rest10`, `skilled-solo` added **`+14.4%` steps** (`964 -> 1,103`), **`+38.3%` prompt tokens** (`103.13M -> 142.63M`), **`+21.7%` completion tokens** (`867.0k -> 1,055.1k`), and **`+20.9%` cost** (`$0.3869 -> $0.4678`) on `ds1214`, whereas on `hy4-flash` it cut steps `-17.6%` (`1,500 -> 1,236`).
+4. **4-task `rest10` ablation (`deepseek/deepseek-v4.1-flash-1214`, including `vercel-token-pass` `solo-checklist`):**
+
+| Preset | Pass | Mean Score | Steps | Prompt / Output Tok | Cost |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`solo` (full-15 run)** | **4/4** | **1.0000** | **346** | **33.90M** / 361.4k | $0.1596 *(CF)* |
+| **`single-agent` (fail4)** | **4/4** | **1.0000** | 409 | 45.99M / 368.3k | $0.1657 *(CF)* |
+| **`solo` (fail4)** | 2/4 | 0.9539 | 400 | 39.68M / **321.1k** | $0.1440 *(CF)* |
+| **`solo-checklist` (Token Pass)** | 2/4 | 0.7062 | 390 | 42.00M / 340.0k | **$0.0453** *(TP)* |
+| **`skilled-solo` (rest10)** | 0/4 | 0.6869 | 440 | 45.62M / 358.0k | $0.1594 *(CF)* |
+
+- **`solo-checklist`** ([`examples/presets/solo-checklist`](presets.md#choosing-a-solo-tier), inline 5-step checklist, zero `SKILL.md` reads) cut steps `-11.4%` (`440 -> 390`) vs. `skilled-solo` and set the fastest recorded runs on `aiomonitor` (`76` steps / `396.1s` / `$0.0105`) and `prometheus-typed-label-sorting` (`54` steps / `676.9s` / `$0.0062`).
+- Two failures repeated across presets: `prometheus-transactional-reload-status` (`0.8247`, `F2P 0/15, P2P 80/82` missing-test compile signature in `3/5` runs: `skilled-solo`, `solo-fail4`, `solo-checklist`) and `koota-composite-trait-aspects` (`0.00`, 600s verifier timeout in `2/5` runs: `skilled-solo`, `solo-checklist`).
+- The 4-task Token Pass run (`--jobs 2`, `--docker`, `98.0%` cache hit rate, `0` rate-limit waits, `0` errors) also validated `vercel-token-pass` (#176), `meta.json` live sidecars (#167), parallel tool batches up to `max_batch=5` (#168), and the `core/harness/` + audit fixes (#171, #173–#175) in live Docker execution.
+
 ### Historical Note: Removed Task-Boundary Escalation
 
 Task-boundary escalation (Attempt 2 handoff on failure, including the non-blind `eval_failed` verifier-assisted mode) has been removed and is no longer reproducible. Earlier `experiments.csv` / `experiments_tasks.csv` rows and `trace.json` files that recorded escalation (`escalated_tasks`, `escalate_*`, `escalated`, `escalation_reason`, `escalated_from`, `escalated_to`) still load, merge into cohorts, and export; the `Escalation` column and `--detailed` per-task tags appear only when such historical data is selected. Those runs are not part of the blind 1-shot results above.
