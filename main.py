@@ -328,7 +328,7 @@ def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--provider",
         default=None,
-        help="Provider preset (e.g. 'google-ai-studio', 'openrouter', 'vercel', 'openai', 'anthropic', 'deepseek', 'ollama', 'groq', or custom from providers.json)",
+        help="Provider preset (e.g. 'google-ai-studio', 'openrouter', 'vercel', 'vercel-token-pass', 'openai', 'anthropic', 'deepseek', 'ollama', 'groq', or custom from providers.json)",
     )
     parser.add_argument(
         "--endpoint",

@@ -47,6 +47,10 @@ PROVIDER_ALIASES: dict[str, str] = {
     "vercel_gateway": "vercel",
     "ai-gateway": "vercel",
     "aigateway": "vercel",
+    "vercel_token_pass": "vercel-token-pass",
+    "token-pass": "vercel-token-pass",
+    "token_pass": "vercel-token-pass",
+    "tokenpass": "vercel-token-pass",
 }
 
 # Last-resort API key lookup when neither the spec nor the provider profile names one.

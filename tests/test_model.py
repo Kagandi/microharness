@@ -889,6 +889,7 @@ class TestModel(unittest.TestCase):
         self.assertIn("deepseek", builtin)
         self.assertIn("groq", builtin)
         self.assertIn("vercel", builtin)
+        self.assertIn("vercel-token-pass", builtin)
 
         # Check strict equality of properties
         self.assertEqual(builtin["google-ai-studio"]["default_model"], "gemini-2.5-flash")
@@ -899,6 +900,15 @@ class TestModel(unittest.TestCase):
         self.assertEqual(builtin["vercel"]["endpoint"], "https://ai-gateway.vercel.sh/v1")
         self.assertEqual(builtin["vercel"]["reasoning_format"], "gateway")
         self.assertEqual(builtin["vercel"]["cache_strategy"], "gateway_auto")
+        self.assertEqual(
+            builtin["vercel-token-pass"]["endpoint"],
+            "https://ai-gateway.vercel.sh/coding-agent/v1",
+        )
+        self.assertEqual(builtin["vercel-token-pass"]["default_model"], "zai/glm-5.3")
+        self.assertEqual(
+            builtin["vercel-token-pass"]["provider_options"],
+            {"gateway": {"only": ["token-pass"]}},
+        )
 
     def test_seed_user_providers(self):
         """Invariant: seed_user_providers creates providers.json in target global directory."""

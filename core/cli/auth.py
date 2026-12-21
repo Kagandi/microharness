@@ -56,7 +56,7 @@ def _build_auth_arg_parser() -> argparse.ArgumentParser:
         "provider",
         nargs="?",
         default=None,
-        help="Provider name or alias (e.g. openrouter, vercel, google-ai-studio, openai, anthropic)",
+        help="Provider name or alias (e.g. openrouter, vercel, vercel-token-pass, google-ai-studio, openai, anthropic)",
     )
 
     subparsers.add_parser(

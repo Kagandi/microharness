@@ -29,6 +29,7 @@ from core.providers import (
     resolve_provider,
     seed_user_providers,
 )
+from core.types import Message
 
 
 class TestRegistryLoading(unittest.TestCase):
@@ -39,6 +40,7 @@ class TestRegistryLoading(unittest.TestCase):
             "google-ai-studio",
             "openrouter",
             "vercel",
+            "vercel-token-pass",
             "openai",
             "anthropic",
             "bedrock",
@@ -1668,6 +1670,193 @@ class TestVercelAIGatewayProvider(unittest.TestCase):
         self.assertEqual(
             model.extra_headers,
             {"HTTP-Referer": "https://github.com/microharness", "X-Title": "microharness"},
+        )
+
+
+class TestVercelTokenPassProvider(unittest.TestCase):
+    def test_builtin_profile_exact(self):
+        """Invariant: vercel-token-pass targets the coding-agent surface and pins routing to token-pass."""
+        registry = load_builtin_providers()
+        self.assertIn("vercel-token-pass", registry)
+        self.assertEqual(
+            registry["vercel-token-pass"],
+            {
+                "endpoint": "https://ai-gateway.vercel.sh/coding-agent/v1",
+                "default_model": "zai/glm-5.3",
+                "env_keys": [
+                    "TOKEN_PASS_API_KEY",
+                    "AI_GATEWAY_API_KEY",
+                    "VERCEL_AI_GATEWAY_API_KEY",
+                    "VERCEL_OIDC_TOKEN",
+                ],
+                "headers": {
+                    "HTTP-Referer": "https://github.com/microharness",
+                    "X-Title": "microharness",
+                },
+                "reasoning_format": "gateway",
+                "cache_strategy": "gateway_auto",
+                "session_affinity_header": "x-session-id",
+                "provider_options_key": "providerOptions",
+                "provider_options": {
+                    "gateway": {
+                        "only": ["token-pass"],
+                    }
+                },
+                "supports_streaming": True,
+                "supports_stream_usage": True,
+                "supports_vision": True,
+            },
+        )
+
+    def test_aliases_map_to_vercel_token_pass(self):
+        """Invariant: friendly Token Pass aliases resolve to canonical 'vercel-token-pass'."""
+        registry = load_builtin_providers()
+        for alias in (
+            "vercel-token-pass",
+            "vercel_token_pass",
+            "token-pass",
+            "token_pass",
+            "tokenpass",
+            "Token-Pass",
+        ):
+            name, profile = resolve_provider(registry, alias)
+            self.assertEqual(name, "vercel-token-pass")
+            self.assertEqual(profile["endpoint"], "https://ai-gateway.vercel.sh/coding-agent/v1")
+
+    def test_provider_prefixed_model_and_resolve_model_spec(self):
+        """Invariant: 'vercel-token-pass/<creator>/<model>' strips only the outer provider prefix."""
+        registry = load_builtin_providers()
+        self.assertEqual(
+            parse_model_spec("vercel-token-pass/moonshotai/kimi-k3.1-pro", {}, registry),
+            ModelRequest(model="moonshotai/kimi-k3.1-pro", provider="vercel-token-pass"),
+        )
+        self.assertEqual(
+            parse_model_spec("token-pass/deepseek/deepseek-v4.1-flash", {}, registry),
+            ModelRequest(model="deepseek/deepseek-v4.1-flash", provider="vercel-token-pass"),
+        )
+        self.assertEqual(
+            resolve_model_spec("vercel-token-pass/moonshotai/kimi-k3", [], registry),
+            (True, "vercel-token-pass/moonshotai/kimi-k3", ""),
+        )
+        self.assertEqual(
+            resolve_model_spec("token-pass", [], registry),
+            (True, "token-pass", ""),
+        )
+
+    def test_endpoint_match_separates_coding_agent_surface_from_vercel(self):
+        """Invariant: /coding-agent/v1 attributes to vercel-token-pass; /v1 stays vercel; lookalikes miss."""
+        registry = load_builtin_providers()
+        name, prof = find_provider_by_endpoint(
+            registry, "https://ai-gateway.vercel.sh/coding-agent/v1"
+        )
+        self.assertEqual(name, "vercel-token-pass")
+        self.assertEqual(prof["provider_options"], {"gateway": {"only": ["token-pass"]}})
+
+        name_full, _ = find_provider_by_endpoint(
+            registry, "https://ai-gateway.vercel.sh/coding-agent/v1/chat/completions"
+        )
+        self.assertEqual(name_full, "vercel-token-pass")
+
+        base_name, _ = find_provider_by_endpoint(registry, "https://ai-gateway.vercel.sh/v1")
+        self.assertEqual(base_name, "vercel")
+
+        self.assertEqual(
+            find_provider_by_endpoint(registry, "https://ai-gateway.evil.sh/coding-agent/v1"),
+            (None, {}),
+        )
+
+    def test_env_key_precedence_and_token_pass_isolation(self):
+        """Invariant: TOKEN_PASS_API_KEY takes precedence and never leaks to fallback or other providers."""
+        registry = load_builtin_providers()
+        profile = registry["vercel-token-pass"]
+        self.assertNotIn("TOKEN_PASS_API_KEY", FALLBACK_ENV_KEYS)
+
+        with patch.dict(
+            os.environ,
+            {
+                "TOKEN_PASS_API_KEY": "tp-key",
+                "AI_GATEWAY_API_KEY": "gw-key",
+                "VERCEL_AI_GATEWAY_API_KEY": "v-gw-key",
+                "VERCEL_OIDC_TOKEN": "oidc-tok",
+            },
+            clear=True,
+        ):
+            self.assertEqual(resolve_api_key(ModelRequest(), profile, {}), "tp-key")
+
+        with patch.dict(
+            os.environ,
+            {
+                "AI_GATEWAY_API_KEY": "gw-key",
+                "VERCEL_AI_GATEWAY_API_KEY": "v-gw-key",
+                "VERCEL_OIDC_TOKEN": "oidc-tok",
+            },
+            clear=True,
+        ):
+            self.assertEqual(resolve_api_key(ModelRequest(), profile, {}), "gw-key")
+
+        with patch.dict(os.environ, {"TOKEN_PASS_API_KEY": "tp-key"}, clear=True):
+            self.assertEqual(resolve_api_key(ModelRequest(), profile, {}), "tp-key")
+            self.assertIsNone(resolve_api_key(ModelRequest(), registry["vercel"], {}))
+            self.assertIsNone(resolve_api_key(ModelRequest(), registry["openai"], {}))
+
+    def test_builds_http_client_and_payload_options(self):
+        """Invariant: vercel-token-pass builds a gateway HttpChatModel with only=['token-pass'] merged cleanly."""
+        registry = load_builtin_providers()
+        with patch.dict(os.environ, {}, clear=True):
+            offline_conn = resolve_connection("vercel-token-pass/zai/glm-5.3", registry=registry)
+        self.assertTrue(offline_conn.missing_credentials)
+        self.assertEqual(offline_conn.endpoint, "https://ai-gateway.vercel.sh/coding-agent/v1")
+        self.assertEqual(offline_conn.model, "zai/glm-5.3")
+
+        with patch.dict(os.environ, {"TOKEN_PASS_API_KEY": "tp-test"}, clear=True):
+            model_cached = build_model_from_spec(
+                {"provider": "token-pass"},
+                registry=registry,
+                cache_ttl="5m",
+            )
+            model_uncached = build_model_from_spec(
+                "vercel-token-pass/moonshotai/kimi-k3",
+                registry=registry,
+                cache_ttl="off",
+            )
+            model_override = build_model_from_spec(
+                {
+                    "provider": "vercel-token-pass",
+                    "model": "zai/glm-5.3",
+                    "provider_options": {"gateway": {"only": ["token-pass", "zai"]}},
+                },
+                registry=registry,
+                cache_ttl="off",
+            )
+
+        self.assertIsInstance(model_cached, HttpChatModel)
+        self.assertEqual(
+            model_cached.endpoint,
+            "https://ai-gateway.vercel.sh/coding-agent/v1/chat/completions",
+        )
+        self.assertEqual(model_cached.model, "zai/glm-5.3")
+        self.assertEqual(model_cached.provider, "vercel-token-pass")
+        self.assertEqual(model_cached.api_key, "tp-test")
+        self.assertEqual(model_cached.reasoning_format, "gateway")
+        self.assertEqual(model_cached.cache_strategy, "gateway_auto")
+        self.assertEqual(model_cached.session_affinity_header, "x-session-id")
+        msg = [Message(role="user", content="hi")]
+        self.assertEqual(
+            model_cached._build_payload(msg, [])["providerOptions"],
+            {"gateway": {"caching": "auto", "only": ["token-pass"]}},
+        )
+
+        self.assertIsInstance(model_uncached, HttpChatModel)
+        self.assertEqual(model_uncached.model, "moonshotai/kimi-k3")
+        self.assertEqual(
+            model_uncached._build_payload(msg, [])["providerOptions"],
+            {"gateway": {"only": ["token-pass"]}},
+        )
+
+        self.assertIsInstance(model_override, HttpChatModel)
+        self.assertEqual(
+            model_override._build_payload(msg, [])["providerOptions"],
+            {"gateway": {"only": ["token-pass", "zai"]}},
         )
 
     def test_provider_options_and_session_affinity_merge_and_negative_cases(self):

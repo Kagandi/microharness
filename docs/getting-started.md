@@ -71,12 +71,29 @@ Built-in provider presets live in [`core/providers.json`](https://github.com/Kag
 | `google-ai-studio` | `gemini-2.5-flash` | `GEMINI_API_KEY`, `GOOGLE_API_KEY` |
 | `openrouter` | `anthropic/claude-5.5-sonnet` | `OPENROUTER_API_KEY` |
 | `vercel` | `anthropic/claude-sonnet-5.5` | `AI_GATEWAY_API_KEY`, `VERCEL_AI_GATEWAY_API_KEY`, `VERCEL_OIDC_TOKEN` |
+| `vercel-token-pass` | `zai/glm-5.3` | `TOKEN_PASS_API_KEY`, `AI_GATEWAY_API_KEY`, `VERCEL_AI_GATEWAY_API_KEY`, `VERCEL_OIDC_TOKEN` |
 | `openai` | `gpt-4o` | `OPENAI_API_KEY` |
 | `anthropic` | `claude-5.5-sonnet` | `ANTHROPIC_API_KEY` |
 | `bedrock` | `us.openai.gpt-5.6-sol` | `BEDROCK_API_KEY` (or AWS SSO / SigV4) |
 | `deepseek` | `deepseek-chat` | `DEEPSEEK_API_KEY` |
 | `groq` | `llama-3.3-70b-versatile` | `GROQ_API_KEY` |
 | `ollama`, `lmstudio`, `vllm`, `llamacpp`, `local` | Local endpoint defaults | None required |
+
+### Vercel Token Pass
+
+`vercel-token-pass` (aliases: `token-pass`, `token_pass`, `tokenpass`, `vercel_token_pass`) targets Vercel AI Gateway's coding-agent surface (`https://ai-gateway.vercel.sh/coding-agent/v1`) and pins routing to `"providerOptions": {"gateway": {"only": ["token-pass"]}}` so requests only spend Token Pass credit rather than falling back to regular AI Gateway credits.
+
+```bash
+export TOKEN_PASS_API_KEY="vck_..."   # optional Token Pass-scoped key (or reuse AI_GATEWAY_API_KEY)
+uv run microharness --provider vercel-token-pass "Refactor auth.py"
+# Or pick another featured model:
+uv run microharness --model "vercel-token-pass/moonshotai/kimi-k3" "Refactor auth.py"
+```
+
+- **Featured models**: `zai/glm-5.3` (default), `zai/glm-5.3-flash`, `moonshotai/kimi-k3`, `moonshotai/kimi-k3.1-pro`, `deepseek/deepseek-v4.1-flash`, `deepseek/deepseek-v4.1-flash-1017`, `deepseek/deepseek-v4.1-flash-1214`, `amazon/ergo-1.0`.
+- **Fallback behavior**: `TOKEN_PASS_API_KEY` is intentionally isolated from global fallback lookup so a scoped key is never sent to unrelated providers. For automatic failover to regular AI Gateway credits when Token Pass runs out, use `--provider vercel --model zai/glm-5.3` with a standard `AI_GATEWAY_API_KEY`.
+- **Stored credentials**: `microharness auth login vercel-token-pass` stores a dedicated key in `~/.microharness/auth.json` separate from `vercel`.
+- **Override routing**: Because `provider_options` deep-merges `profile < config < alias`, override `only` explicitly if you want to allow other providers on a standard key.
 
 ### Amazon Bedrock (Zero-Config AWS SSO)
 
