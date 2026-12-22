@@ -736,7 +736,6 @@ Fast dev prompt.
         solo_checklist = load_preset(examples_dir / "solo-checklist", scope="path")
         self.assertNotIn("model", solo_checklist.config)
         self.assertTrue(solo_checklist.config["finish_verification_gate"])
-        self.assertTrue(solo_checklist.config["finish_gate_require_unfiltered"])
         self.assertFalse(solo_checklist.config.get("finish_review_gate", False))
         self.assertFalse(solo_checklist.include_builtin_subagents)
         self.assertFalse(solo_checklist.inherit_global)
@@ -749,7 +748,6 @@ Fast dev prompt.
         skilled_solo = load_preset(examples_dir / "skilled-solo", scope="path")
         self.assertNotIn("model", skilled_solo.config)
         self.assertTrue(skilled_solo.config["finish_verification_gate"])
-        self.assertTrue(skilled_solo.config["finish_gate_require_unfiltered"])
         self.assertFalse(skilled_solo.config.get("finish_review_gate", False))
         self.assertEqual(skilled_solo.tools, ("bash", "read_file", "write_file", "edit_file"))
         hy4_skilled = load_preset(examples_dir / "hy4-skilled", scope="path")
@@ -791,14 +789,12 @@ Fast dev prompt.
             "---\n"
             "name: Unfiltered Override\n"
             "finish_verification_gate: true\n"
-            "finish_gate_require_unfiltered: false\n"
             "include_builtin_subagents: false\n"
             "---\n"
             "Verify carefully.\n",
         )
         override_preset = load_preset(strict_override_dir, scope="global")
         self.assertTrue(override_preset.config["finish_verification_gate"])
-        self.assertFalse(override_preset.config["finish_gate_require_unfiltered"])
 
         xreview_dir = self.global_dir / "presets" / "xreview-override"
         _write(

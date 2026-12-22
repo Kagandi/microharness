@@ -144,7 +144,6 @@ class Harness:
         disabled_hooks: Sequence[str] | None = None,
         include_default_hooks: bool | None = None,
         finish_verification_gate: bool | None = None,
-        finish_gate_require_unfiltered: bool | None = None,
         finish_review_gate: bool | None = None,
         finish_review_gate_model: str | None = None,
         finish_review_gate_effort: str | None = None,
@@ -211,7 +210,6 @@ class Harness:
             disabled_hooks=disabled_hooks,
             include_default_hooks=include_default_hooks,
             finish_verification_gate=finish_verification_gate,
-            finish_gate_require_unfiltered=finish_gate_require_unfiltered,
             finish_review_gate=finish_review_gate,
             finish_review_gate_model=finish_review_gate_model,
             finish_review_gate_effort=finish_review_gate_effort,
@@ -399,7 +397,6 @@ class Harness:
         self.docker_pids_limit = cfg.docker_pids_limit
         self.stream: bool = cfg.stream
         self.finish_verification_gate: bool = cfg.finish_verification_gate
-        self.finish_gate_require_unfiltered: bool = cfg.finish_gate_require_unfiltered
         self.finish_review_gate: bool = cfg.finish_review_gate
         self.finish_review_gate_model: str | None = cfg.finish_review_gate_model
         self.finish_review_gate_effort: str | None = cfg.finish_review_gate_effort
@@ -437,7 +434,6 @@ class Harness:
                 disabled_hooks=cfg.disabled_hooks,
                 trust_project_hooks=self.trust_project_tools,
                 finish_verification_gate=cfg.finish_verification_gate,
-                finish_gate_require_unfiltered=cfg.finish_gate_require_unfiltered,
                 finish_review_gate=cfg.finish_review_gate,
                 finish_review_gate_model=cfg.finish_review_gate_model,
                 finish_review_gate_effort=cfg.finish_review_gate_effort,

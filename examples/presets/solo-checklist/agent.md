@@ -5,7 +5,6 @@ reasoning_effort: high
 max_steps: 500
 bash_timeout: 300
 finish_verification_gate: true
-finish_gate_require_unfiltered: true
 include_builtin_subagents: false
 inherit_global: false
 inherit_project: false

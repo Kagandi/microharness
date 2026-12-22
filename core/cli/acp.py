@@ -134,7 +134,6 @@ def serve_acp(
                 require_finish_tool=False,
                 guard_incomplete_turns=interactive_guards_incomplete_turns(context),
                 finish_verification_gate=context.finish_verification_gate,
-                finish_gate_require_unfiltered=context.finish_gate_require_unfiltered,
                 finish_review_gate=context.finish_review_gate,
                 finish_review_gate_model=context.finish_review_gate_model,
                 finish_review_gate_effort=context.finish_review_gate_effort,

@@ -127,7 +127,6 @@ class CliContext:
     preset: AgentPreset | None = None
     stream: bool | None = None
     finish_verification_gate: bool | None = None
-    finish_gate_require_unfiltered: bool | None = None
     finish_review_gate: bool | None = None
     finish_review_gate_model: str | None = None
     finish_review_gate_effort: str | None = None
@@ -216,7 +215,6 @@ class CliContext:
             preset=self.preset,
             stream=self.stream,
             finish_verification_gate=self.finish_verification_gate,
-            finish_gate_require_unfiltered=self.finish_gate_require_unfiltered,
             finish_review_gate=self.finish_review_gate,
             finish_review_gate_model=self.finish_review_gate_model,
             finish_review_gate_effort=self.finish_review_gate_effort,

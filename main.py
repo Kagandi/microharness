@@ -374,12 +374,6 @@ def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
         help="Require passing verification check after file edits before `finish` (--finish-gate / --no-finish-gate; default from config)",
     )
     parser.add_argument(
-        "--finish-gate-require-unfiltered",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Require an unfiltered verification run (rejecting subset filters like pytest -k or go test -run) to clear `finish_verification_gate` (--finish-gate-require-unfiltered / --no-finish-gate-require-unfiltered; default from config)",
-    )
-    parser.add_argument(
         "--finish-review-gate",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -1056,7 +1050,6 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         preset=preset,
         stream=getattr(args, "stream", None),
         finish_verification_gate=getattr(args, "finish_gate", None),
-        finish_gate_require_unfiltered=getattr(args, "finish_gate_require_unfiltered", None),
         finish_review_gate=getattr(args, "finish_review_gate", None),
         finish_review_gate_model=getattr(args, "finish_review_gate_model", None),
         finish_review_gate_effort=getattr(args, "finish_review_gate_effort", None),
@@ -1435,7 +1428,6 @@ def main(argv: list[str] | None = None) -> None:
         require_finish_tool=False,
         guard_incomplete_turns=_interactive_guards_incomplete_turns(context),
         finish_verification_gate=context.finish_verification_gate,
-        finish_gate_require_unfiltered=context.finish_gate_require_unfiltered,
         finish_review_gate=context.finish_review_gate,
         finish_review_gate_model=context.finish_review_gate_model,
         finish_review_gate_effort=context.finish_review_gate_effort,

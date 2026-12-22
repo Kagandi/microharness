@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Removed
+- **Shell-parsing bloat in `finish_verification_gate` (`core/hooks.py`, `core/defaults.json`, `core/config.py`, `core/presets.py`, `core/cli/`, `core/harness/orchestrator.py`, `main.py`, `examples/presets/`, `docs/`, `tests/`):** Removed `~600` lines of Python shell-parsing heuristics (redirection stripping, wrapper unwrapping, non-verification command lists, `pipefail` / masked exit-code detection, and the 8-runner `finish_gate_filter_rules` table in `core/defaults.json`) along with `finish_gate_require_unfiltered` / `--finish-gate-require-unfiltered`, replacing `finish_verification_gate` with a minimal, generic contract (`verify_tools` + optional explicit `verify_command_pattern` regex + `exit_code == 0`). `EvalResult.raw_output` and `write_run_verifier_log()` (`logs/verifier.log`) remain intact. Also added the **Anti-Bloat / Evidence-Gated Core** guiding principle to `AGENTS.md`.
+
 ### Added
 - **`--benchmark terminal-bench-mini` Harbor support (`benchmarks/harbor.py`, `benchmarks/cli.py`, `main.py`, `docs/benchmarks.md`, `tests/test_harbor.py`, `tests/test_cli.py`):** Added the curated 14-task `LocalLLaMA/terminal-bench-mini` subset (`TERMINAL_BENCH_MINI_TASKS`, `get_terminal_bench_mini_suite()`), extended `HarborEvaluator` with `collect_patch=False` (live-container grading without `git checkout`/`clean`) and `/logs/verifier/reward.txt` fallback (`reward.json` takes precedence), honored `[verifier].timeout_sec` and `[environment].allow_internet` in `load_harbor_task()`, and wired `_run_terminal_bench_mini()` into `BENCHMARK_RUNNERS` and `--benchmark` CLI choices.
 - **Optional git worktree isolation plugin for parallel and speculative worker subagents (`plugins/worktree/`, `core/protocols.py`, `core/subagents.py`, `core/harness/tools.py`, `core/prompts.py`, `docs/`, `README.md`, `tests/test_worktree.py`):**
