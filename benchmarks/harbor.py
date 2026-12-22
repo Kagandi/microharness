@@ -157,7 +157,12 @@ class HarborEvaluator:
             f"Score: {score:.2f} | Partial: {partial_val:.2f} | F2P: {f2p}/{f2p_tot} | P2P: {p2p}/{p2p_tot}\n"
             f"Verifier Output:\n{output_preview}"
         )
-        return EvalResult(passed=passed, score=score, feedback=feedback)
+        raw_output = (
+            f"exit_code={exit_code}\n"
+            f"reward_json={reward_raw.strip() or '(missing)'}\n"
+            f"--- verifier output ---\n{test_output}"
+        )
+        return EvalResult(passed=passed, score=score, feedback=feedback, raw_output=raw_output)
 
 
 def load_harbor_task(

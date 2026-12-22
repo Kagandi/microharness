@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- **Finish verification gate shell redirections & masked exit codes (`core/hooks.py`, `tests/test_hooks.py`):**
+  - Stripped shell redirection tokens (`2>&1`, `>/dev/null`, `> out.log`, `&>/dev/null`, etc.) inside `_tokenize_shell_segment()` so unfiltered commands like `timeout 900 stestr run 2>&1` are no longer misclassified as filtered positional test targets.
+  - Added `_has_masked_verification_exit_code()` so `make_finish_verification_hook()` does not treat `exit_code == 0` verification pipelines lacking `set -o pipefail` (e.g., `pytest | tail -20`) or verification commands followed by `;`/`||`/newline as proof of passing, keeping `dirty_files` uncleared until verified with an unmasked exit status.
+- **Full verifier log persistence (`core/types.py`, `core/finalization.py`, `benchmarks/harbor.py`, `tests/test_harbor.py`):** Added optional `EvalResult.raw_output` and `write_run_verifier_log()` to persist full untruncated evaluator output (plus `exit_code` and `reward_json`) under `<run_dir>/logs/verifier.log` for `HarborEvaluator` runs, avoiding blind spots on timeouts and truncated failures.
+
 ### Changed
 - **Published `v0.9.0` 15-task `solo-checklist` DeepSWE-mini benchmark (`docs/benchmarks.md`, `docs/assets/deepswe_progression.svg`):** Added the full 15-task `tp-deepseek-v4.1-flash-1214-solo-checklist` cohort (`9/15`, `60.00%`, `0.9196` mean score, `1,442` steps, `97.5%` cache hit, **`$0.1959` total / `$0.0218/pass`** on `vercel-token-pass`), regenerated the progression SVG chart, and expanded the Issue #159 case study with the 15-task paired McNemar comparison (`p = 1.0000` vs. `solo`, `p = 0.6250` vs. `skilled-solo`), `rest11` parallel-batch/sidecar telemetry (`99` batches up to `max_batch=6`, `11/11` `meta.json`), and exact `experiments export` reproduction command (#149).
 

@@ -1006,6 +1006,7 @@ class EvalResult:
     passed: bool
     score: float
     feedback: str
+    raw_output: str | None = None
 
 
 @dataclass
