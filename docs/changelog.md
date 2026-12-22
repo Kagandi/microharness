@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Optional git worktree isolation plugin for parallel and speculative worker subagents (`plugins/worktree/`, `core/protocols.py`, `core/subagents.py`, `core/harness/tools.py`, `core/prompts.py`, `docs/`, `README.md`, `tests/test_worktree.py`):**
+  - Added minimal zero-dependency `SubagentWorkspaceHandle` / `SubagentWorkspaceProvider` capability protocols in `core/protocols.py` and wired them into `SubagentTool` (`core/subagents.py`) and `ToolBootstrapper` (`core/harness/tools.py`), keeping `core/loop.py` and `core/subagents.py` free of git worktree and branch lifecycle logic while lifting the same-directory concurrent `worker` write lock only when isolated checkouts differ.
+  - Added opt-in bundled plugin `plugins/worktree/` (`--worktree-isolation` / `--no-worktree-isolation`, `"enable_worktree_isolation": false` default, lazy-activated via `activate_on_config_keys`) with temporary branch/worktree provisioning outside the repo root, per-repo locking around git metadata ops, safe `.worktreeinclude` copying (leading-dot preservation, traversal/symlink/`.git` guards, file/byte caps), trust-gated `worktree_verify_command`, atomic `patch.diff` capture (committed + uncommitted + non-ignored untracked, excluding `.worktreeinclude` copies and gitignored build artifacts), `worktree_apply_on_success` (default `true` for parallel independent slices; set `false` for competing Best-of-N runs) with conflict checks, and guaranteed idempotent cleanup on error, timeout, and `Esc`/`Ctrl+C` (`ModelCancelledError`) cancellation (#53).
+
 ### Fixed
 - **Finish verification gate shell redirections & masked exit codes (`core/hooks.py`, `tests/test_hooks.py`):**
   - Stripped shell redirection tokens (`2>&1`, `>/dev/null`, `> out.log`, `&>/dev/null`, etc.) inside `_tokenize_shell_segment()` so unfiltered commands like `timeout 900 stestr run 2>&1` are no longer misclassified as filtered positional test targets.

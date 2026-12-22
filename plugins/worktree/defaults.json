@@ -1,0 +1,18 @@
+{
+  "enable_worktree_isolation": false,
+  "worktree_base_dir": null,
+  "worktree_branch_prefix": "mh/wt-",
+  "worktree_include_file": ".worktreeinclude",
+  "worktree_copy_max_files": 500,
+  "worktree_copy_max_bytes": 52428800,
+  "worktree_apply_on_success": true,
+  "worktree_verify_command": null,
+  "worktree_verify_timeout": 120.0,
+  "worktree_git_timeout": 30.0,
+  "worktree_cleanup_timeout": 15.0,
+  "worktree_max_active": 8,
+  "worktree_max_patch_preview_chars": 1500,
+  "worktree_allow_agents": [],
+  "worktree_patch_filename": "patch.diff",
+  "worktree_include_untracked_in_patch": true
+}

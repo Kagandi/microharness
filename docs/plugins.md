@@ -310,7 +310,7 @@ Manage it like any other installed plugin with `uv run microharness plugin updat
 
 ## Bundled First-Party Plugins
 
-`microharness` ships two zero-dependency bundled plugins under [`plugins/`](https://github.com/Kagandi/microharness/tree/main/plugins):
+`microharness` ships three zero-dependency bundled plugins under [`plugins/`](https://github.com/Kagandi/microharness/tree/main/plugins):
 
 ### `plugins/mcp/` — Model Context Protocol
 
@@ -347,3 +347,32 @@ When `code_mode` is enabled, `bg` is also exposed as a Python helper (`bg.start(
 - **`read-only` & `ask` modes:** `bg_start`, `bg_write`, and `bg_kill` are denied in `ReadOnlyEnvironment` and prompt via `GuardedEnvironment` in `ask` mode; `bg_status` stays read-only.
 - **Workspace & Container Isolation:** `cwd` is trapped strictly inside the workspace (`/workspace` under `--docker`), OS sandboxes (`sandbox-exec` / `bwrap`) wrap background processes under `--sandbox`, and `--docker` launches/signals processes inside the active container (`DockerEnvironment`).
 - **Zero Orphaned Processes:** Host processes run in isolated sessions/process groups (`SIGTERM` → `bg_grace_timeout` → `SIGKILL`), and `ToolProvider.teardown()` / `Environment.register_teardown_hook()` automatically clean up all live background processes on `Harness` exit, errors, timeouts, or cancellation.
+
+### `plugins/worktree/` — Git Worktree Subagent Isolation *(Opt-in)*
+
+Opt-in `ToolProvider` implementing `SubagentWorkspaceProvider` (`core/protocols.py`) so parallel and speculative (Best-of-N) write-capable subagents (`worker`, `review-fix`, etc.) run concurrently in isolated temporary git worktrees sharing `.git`—keeping `core/loop.py` and `core/subagents.py` free of git worktree and branch lifecycle logic.
+
+#### How It Works
+
+1. **Provisioning:** Creates a temporary branch (`<worktree_branch_prefix><agent>-<id>`) and checkout under `<global_dir>/worktrees/<repo>-<hash>/` (or explicit `worktree_base_dir`), outside the repository tree so `git status`, `glob`, and test runners never see nested checkouts. Metadata operations (`worktree add/remove/prune`, `branch -D`, `apply`) serialize on a per-repo lock while child agent loops, edits, and tests execute concurrently.
+2. **Optional `.worktreeinclude` copy step:** Copies matching untracked/gitignored local config files (e.g. `.env`, `config/local.json`, glob patterns) from the repo root without overwriting tracked files. Rejects absolute paths, `..` traversal, `.git` targets, and escaping symlinks, and enforces `worktree_copy_max_files` / `worktree_copy_max_bytes`.
+3. **Optional verification (`worktree_verify_command`):** Runs inside the isolated worktree using the child `Environment` (respecting `cancel_probe` and `worktree_verify_timeout`). Trust-gated: project config can only set `worktree_verify_command` when `--trust-project-tools` is enabled.
+4. **Patch capture (`patch.diff`) & apply-on-success:** Captures committed, uncommitted, and non-ignored untracked changes relative to the base `HEAD` commit as raw bytes (preserving non-UTF-8/binary diffs while excluding `.worktreeinclude`-copied files and gitignored build artifacts such as `__pycache__/`, `dist/`, and `*.pyc`) into `<child_run_dir>/patch.diff`. By default (`worktree_apply_on_success: true`), clean passing patches apply atomically to the parent working tree under the per-repo lock (reporting conflicts without overwriting the parent tree); set `"worktree_apply_on_success": false` for competing Best-of-N runs so the parent picks among saved `patch.diff` artifacts.
+5. **Guaranteed teardown:** Removes the temporary worktree, prunes stale metadata, and deletes the temporary branch idempotently in `finally`, on exceptions, timeouts, `Esc`/`Ctrl+C` (`ModelCancelledError`), and `Harness`/provider teardown.
+
+#### Configuration & CLI Flags
+
+- **CLI flags:** `--worktree-isolation` / `--no-worktree-isolation`
+- **`agent.md` frontmatter / config:** `"enable_worktree_isolation": true` (alias `"worktree_isolation": true`; default `false` in `plugins/worktree/defaults.json`; also configurable under `plugins.worktree` in `config.json`)
+- **Operational defaults (`plugins/worktree/defaults.json`):**
+  - Location & naming: `worktree_base_dir: null` (`<global_dir>/worktrees/<repo>-<hash>`), `worktree_branch_prefix: "mh/wt-"`, `worktree_patch_filename: "patch.diff"`, `worktree_allow_agents: []` (empty = all write-capable subagents)
+  - Local config copy: `worktree_include_file: ".worktreeinclude"`, `worktree_copy_max_files: 500`, `worktree_copy_max_bytes: 52428800`
+  - Verification & apply: `worktree_apply_on_success: true`, `worktree_verify_command: null`, `worktree_verify_timeout: 120.0`, `worktree_include_untracked_in_patch: true`
+  - Limits & timeouts: `worktree_max_active: 8`, `worktree_git_timeout: 30.0`, `worktree_cleanup_timeout: 15.0`, `worktree_max_patch_preview_chars: 1500`
+
+#### Caveats & Boundaries
+
+- **Local git host repos only:** Gracefully declines isolation (`can_isolate_subagent -> False`) for non-git directories, unborn repos (no `HEAD` commit), `ReadOnlyEnvironment` / `read-only` mode, and Docker `ContainerEnvironment`.
+- **Interactive `ask` mode:** `AgentLoop` and `SubagentTool._run_parallel()` continue to serialize `subagent` calls when interactive confirmation is required.
+- **OS resources are not isolated:** Git worktrees isolate the checkout and branch, not TCP ports, PID files, databases, or global lockfiles outside the worktree. Concurrent tests/servers should bind ephemeral ports (`0`) or pass per-worker env vars/temp paths.
+- **Build caches & lockfiles:** Gitignored directories (`node_modules/`, `.venv/`, `target/`, `dist/`) are not copied unless listed in `.worktreeinclude` (bounded by copy limits) and artifacts produced inside a worktree are excluded from `patch.diff` and removed on teardown.

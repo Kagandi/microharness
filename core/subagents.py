@@ -45,6 +45,8 @@ from core.protocols import (
     Model,
     ModelCancelledError,
     ReasoningAwareModel,
+    SubagentWorkspaceHandle,
+    SubagentWorkspaceProvider,
 )
 from core.session import (
     ERROR,
@@ -656,6 +658,7 @@ class _ChildExecutionContext:
     resolved_effort: str | None
     parent_model: Model
     child_model: Model
+    child_env: Environment
     is_write_capable: bool
     child_memory: Memory
     child_tracer: Tracer
@@ -664,6 +667,7 @@ class _ChildExecutionContext:
     child_budget_usd: float | None
     committed_before_child: float
     child_start_cost: float | None
+    workspace_handle: SubagentWorkspaceHandle | None = None
     prev_status_reporter: Callable[[str], None] | None = None
     status_reporter_propagated: bool = False
 
@@ -756,6 +760,7 @@ class SubagentTool:
         remaining_cost_getter: Callable[[], float | None] | None = None,
         agent_model_overrides: Mapping[str, tuple[str | None, str | None]] | None = None,
         agent_cost_caps: Mapping[str, float] | None = None,
+        workspace_isolator: SubagentWorkspaceProvider | None = None,
     ):
         self.env = env
         self.parent_registry = parent_registry
@@ -783,6 +788,7 @@ class SubagentTool:
         self.on_file_modified = on_file_modified
         self.on_step = on_step
         self.remaining_cost_getter = remaining_cost_getter
+        self.workspace_isolator = workspace_isolator
         self.agent_model_overrides: dict[str, tuple[str | None, str | None]] = {
             str(name).strip().lower(): (
                 str(model).strip() or None if model is not None else None,
@@ -812,8 +818,17 @@ class SubagentTool:
         self.total_cost_usd: float = 0.0
         self.has_reported_cost: bool = False
 
+    def _can_isolate(self, spec: Subagent) -> bool:
+        """Returns True when ``workspace_isolator`` can provision an isolated checkout for ``spec``."""
+        return (
+            self.workspace_isolator is not None
+            and not spec.read_only
+            and self._is_write_capable(spec)
+            and bool(self.workspace_isolator.can_isolate_subagent(self.env, spec))
+        )
+
     def is_call_parallel_safe(self, arguments: Mapping[str, Any] | None) -> bool:
-        """Returns True only when a ``subagent`` call targets read-only preset(s)."""
+        """Returns True when a ``subagent`` call targets read-only or isolatable preset(s)."""
         if not isinstance(arguments, Mapping) or "_raw_arguments" in arguments:
             return False
         tasks = arguments.get("tasks")
@@ -829,7 +844,7 @@ class SubagentTool:
                 if not isinstance(raw_agent, str):
                     return False
                 spec, _ = self._resolve_agent(raw_agent)
-                if spec is None or self._is_write_capable(spec):
+                if spec is None or (self._is_write_capable(spec) and not self._can_isolate(spec)):
                     return False
             return True
 
@@ -839,7 +854,7 @@ class SubagentTool:
         if not isinstance(raw_agent, str):
             return False
         spec, _ = self._resolve_agent(raw_agent)
-        return spec is not None and not self._is_write_capable(spec)
+        return spec is not None and (not self._is_write_capable(spec) or self._can_isolate(spec))
 
     def execute(
         self,
@@ -903,7 +918,11 @@ class SubagentTool:
             resolved_specs.append(spec)
 
         write_capable = sorted(
-            {spec.name for spec in resolved_specs if self._is_write_capable(spec)}
+            {
+                spec.name
+                for spec in resolved_specs
+                if self._is_write_capable(spec) and not self._can_isolate(spec)
+            }
         )
         if write_capable:
             names = ", ".join(f"'{name}'" for name in write_capable)
@@ -1195,11 +1214,14 @@ class SubagentTool:
         effective_max_steps: int | None,
         *,
         model: str | None = None,
+        child_run_dir: Path | None = None,
+        workspace: Path | None = None,
     ) -> Tracer:
-        base_run_dir = (
-            self.run_dir_getter() if self.run_dir_getter is not None else None
-        ) or self.env.logs_dir.parent
-        child_run_dir = base_run_dir / "subagents" / f"{spec.name}_{uuid.uuid4().hex[:6]}"
+        if child_run_dir is None:
+            base_run_dir = (
+                self.run_dir_getter() if self.run_dir_getter is not None else None
+            ) or self.env.logs_dir.parent
+            child_run_dir = base_run_dir / "subagents" / f"{spec.name}_{uuid.uuid4().hex[:6]}"
         child_tracer = Tracer(
             task=Task(
                 id=f"subagent_{spec.name}",
@@ -1207,7 +1229,7 @@ class SubagentTool:
                 max_steps=effective_max_steps or 0,
             ),
             output_dir=child_run_dir,
-            workspace=self.env.workspace_dir,
+            workspace=workspace if workspace is not None else self.env.workspace_dir,
             verbose=False,
             model=model,
         )
@@ -1299,65 +1321,102 @@ class SubagentTool:
         if child_model is None:
             return None, (1, model_err)
 
-        child_env: Environment = ReadOnlyEnvironment(self.env) if spec.read_only else self.env
-        child_registry = self._build_child_registry(spec, child_env)
-        child_system_prompt = build_system_prompt(
-            spec.system_prompt,
-            tool_docs=child_registry.to_system_prompt_snippet() if self.include_tool_docs else "",
-            workspace=child_env.workspace_dir,
-            sandboxed=self.sandboxed,
-            agents_instructions=self.agents_instructions,
-            skills_index=self.skills_index,
-        )
         task_text = task.strip()
-        child_memory = Memory(
-            system_prompt=child_system_prompt,
-            user_prompt=task_text,
-            max_context_tokens=self._resolve_child_max_context_tokens(
-                target_model_spec, child_model
-            ),
-            trigger_ratio=self.trigger_ratio,
-        )
-        child_model_name = getattr(child_model, "model", None)
-        child_tracer = self._build_child_tracer(
-            spec,
-            task_text,
-            effective_max_steps,
-            model=child_model_name if isinstance(child_model_name, str) else None,
-        )
-        parent_deadline = getattr(parent_model, "deadline", None)
-        prev_status_reporter = getattr(child_model, "_status_reporter", None)
-        status_reporter_propagated = (
-            child_model is not parent_model
-            and callable(getattr(parent_model, "_status_reporter", None))
-            and callable(getattr(child_model, "set_status_reporter", None))
-        )
-        self._propagate_model_controls(parent_model, child_model, parent_deadline)
+        base_run_dir = (
+            self.run_dir_getter() if self.run_dir_getter is not None else None
+        ) or self.env.logs_dir.parent
+        child_run_dir = base_run_dir / "subagents" / f"{spec.name}_{uuid.uuid4().hex[:6]}"
+        workspace_handle: SubagentWorkspaceHandle | None = None
+        if self._can_isolate(spec):
+            assert self.workspace_isolator is not None
+            cancel_probe = getattr(parent_model, "_cancel_probe", None) or getattr(
+                self.env, "_cancel_probe", None
+            )
+            if callable(cancel_probe) and cancel_probe():
+                raise ModelCancelledError("Subagent interrupted.")
+            workspace_handle = self.workspace_isolator.create_isolated_subagent_workspace(
+                self.env,
+                agent=spec.name,
+                task=task_text,
+                run_dir=child_run_dir,
+            )
 
-        child_start_cost = (
-            extract_reported_cost(child_model.get_cache_stats())
-            if child_model is parent_model and isinstance(child_model, CacheAwareModel)
-            else None
-        )
-        ctx = _ChildExecutionContext(
-            spec=spec,
-            effective_max_steps=effective_max_steps,
-            has_explicit_effort=has_explicit_effort,
-            resolved_effort=resolved_effort,
-            parent_model=parent_model,
-            child_model=child_model,
-            is_write_capable=self._is_write_capable(spec),
-            child_memory=child_memory,
-            child_tracer=child_tracer,
-            child_loop=AgentLoop(model=child_model, memory=child_memory, tools=child_registry),
-            parent_deadline=parent_deadline,
-            child_budget_usd=child_budget_usd,
-            committed_before_child=committed_before_child,
-            child_start_cost=child_start_cost,
-            prev_status_reporter=prev_status_reporter,
-            status_reporter_propagated=status_reporter_propagated,
-        )
-        return ctx, None
+        try:
+            child_env: Environment = (
+                workspace_handle.env
+                if workspace_handle is not None
+                else (ReadOnlyEnvironment(self.env) if spec.read_only else self.env)
+            )
+            child_registry = self._build_child_registry(spec, child_env)
+            child_system_prompt = build_system_prompt(
+                spec.system_prompt,
+                tool_docs=(
+                    child_registry.to_system_prompt_snippet() if self.include_tool_docs else ""
+                ),
+                workspace=child_env.workspace_dir,
+                sandboxed=self.sandboxed,
+                agents_instructions=self.agents_instructions,
+                skills_index=self.skills_index,
+            )
+            child_memory = Memory(
+                system_prompt=child_system_prompt,
+                user_prompt=task_text,
+                max_context_tokens=self._resolve_child_max_context_tokens(
+                    target_model_spec, child_model
+                ),
+                trigger_ratio=self.trigger_ratio,
+            )
+            child_model_name = getattr(child_model, "model", None)
+            child_tracer = self._build_child_tracer(
+                spec,
+                task_text,
+                effective_max_steps,
+                model=child_model_name if isinstance(child_model_name, str) else None,
+                child_run_dir=child_run_dir,
+                workspace=child_env.workspace_dir,
+            )
+            parent_deadline = getattr(parent_model, "deadline", None)
+            prev_status_reporter = getattr(child_model, "_status_reporter", None)
+            status_reporter_propagated = (
+                child_model is not parent_model
+                and callable(getattr(parent_model, "_status_reporter", None))
+                and callable(getattr(child_model, "set_status_reporter", None))
+            )
+            self._propagate_model_controls(parent_model, child_model, parent_deadline)
+
+            child_start_cost = (
+                extract_reported_cost(child_model.get_cache_stats())
+                if child_model is parent_model and isinstance(child_model, CacheAwareModel)
+                else None
+            )
+            ctx = _ChildExecutionContext(
+                spec=spec,
+                effective_max_steps=effective_max_steps,
+                has_explicit_effort=has_explicit_effort,
+                resolved_effort=resolved_effort,
+                parent_model=parent_model,
+                child_model=child_model,
+                child_env=child_env,
+                is_write_capable=self._is_write_capable(spec),
+                child_memory=child_memory,
+                child_tracer=child_tracer,
+                child_loop=AgentLoop(model=child_model, memory=child_memory, tools=child_registry),
+                parent_deadline=parent_deadline,
+                child_budget_usd=child_budget_usd,
+                committed_before_child=committed_before_child,
+                child_start_cost=child_start_cost,
+                workspace_handle=workspace_handle,
+                prev_status_reporter=prev_status_reporter,
+                status_reporter_propagated=status_reporter_propagated,
+            )
+            return ctx, None
+        except BaseException:
+            if workspace_handle is not None:
+                try:
+                    workspace_handle.cleanup()
+                except Exception:
+                    pass
+            raise
 
     @staticmethod
     def _should_request_wrapup(ctx: _ChildExecutionContext, outcome: StepOutcome) -> bool:
@@ -1368,7 +1427,9 @@ class SubagentTool:
         last_content = ctx.child_tracer.steps[-1].model_response.get("content")
         return not (isinstance(last_content, str) and last_content.strip())
 
-    def _run_child_loop(self, ctx: _ChildExecutionContext) -> tuple[StepOutcome, str]:
+    def _run_child_loop(
+        self, ctx: _ChildExecutionContext
+    ) -> tuple[StepOutcome, str, int | None, str]:
         """Executes the child step loop under write/model isolation locks with cleanup."""
 
         def _child_budget_spent() -> float | None:
@@ -1379,8 +1440,13 @@ class SubagentTool:
                 return None
             return (own_cost or 0.0) + sibling_delta
 
+        same_workspace = ctx.child_env.workspace_dir.resolve() == self.env.workspace_dir.resolve()
+        propagated_env_probe = False
+        exit_code_override: int | None = None
+        workspace_footer = ""
+
         with contextlib.ExitStack() as stack:
-            if ctx.is_write_capable:
+            if ctx.is_write_capable and same_workspace:
                 stack.enter_context(self._write_lock)
             if (
                 ctx.child_model is ctx.parent_model
@@ -1391,6 +1457,15 @@ class SubagentTool:
                 prev_effort = ctx.parent_model.get_reasoning_effort()
                 ctx.parent_model.set_reasoning_effort(ctx.resolved_effort)
                 stack.callback(ctx.parent_model.set_reasoning_effort, prev_effort)
+
+            if ctx.child_env is not self.env:
+                active_probe = getattr(ctx.parent_model, "_cancel_probe", None) or getattr(
+                    self.env, "_cancel_probe", None
+                )
+                setter = getattr(ctx.child_env, "set_cancel_probe", None)
+                if callable(active_probe) and callable(setter):
+                    setter(active_probe)
+                    propagated_env_probe = True
 
             try:
                 outcome = run_steps(
@@ -1412,8 +1487,18 @@ class SubagentTool:
                     if self._should_request_wrapup(ctx, outcome)
                     else ""
                 )
-                return outcome, wrapup_text
+                if ctx.workspace_handle is not None and outcome.reason != INTERRUPTED:
+                    exit_code_override, workspace_footer = ctx.workspace_handle.finish(
+                        succeeded=outcome.finished,
+                        exit_code=0 if outcome.finished else 1,
+                        run_dir=ctx.child_tracer.output_dir,
+                    )
+                return outcome, wrapup_text, exit_code_override, workspace_footer
             finally:
+                if propagated_env_probe:
+                    setter = getattr(ctx.child_env, "set_cancel_probe", None)
+                    if callable(setter):
+                        setter(None)
                 if ctx.child_model is not ctx.parent_model:
                     if isinstance(ctx.child_model, DeadlineAwareModel):
                         ctx.child_model.set_deadline(None)
@@ -1424,8 +1509,18 @@ class SubagentTool:
                         if callable(child_setter):
                             child_setter(ctx.prev_status_reporter)
                 if self.on_file_modified is not None:
-                    for path in sorted(ctx.child_memory.modified_files):
-                        self.on_file_modified(path)
+                    if same_workspace:
+                        for path in sorted(ctx.child_memory.modified_files):
+                            self.on_file_modified(path)
+                    elif ctx.workspace_handle is not None:
+                        applied_files = getattr(ctx.workspace_handle, "applied_files", ()) or ()
+                        for path in applied_files:
+                            self.on_file_modified(str(path))
+                if ctx.workspace_handle is not None:
+                    try:
+                        ctx.workspace_handle.cleanup()
+                    except Exception:
+                        pass
 
     def _finalize_child_outcome(
         self,
@@ -1459,7 +1554,12 @@ class SubagentTool:
 
     @staticmethod
     def _format_child_result(
-        ctx: _ChildExecutionContext, outcome: StepOutcome, wrapup_text: str
+        ctx: _ChildExecutionContext,
+        outcome: StepOutcome,
+        wrapup_text: str,
+        *,
+        exit_code_override: int | None = None,
+        workspace_footer: str = "",
     ) -> tuple[int, str]:
         final_text = wrapup_text
         if not final_text and ctx.child_tracer.steps:
@@ -1468,8 +1568,13 @@ class SubagentTool:
             final_text = f"(Subagent exited with status '{outcome.reason}' without final text.)"
 
         header = f"[Subagent: {ctx.spec.name}] ({outcome.reason} in {len(ctx.child_tracer.steps)} step(s))"
-        exit_code = 0 if outcome.finished else 1
-        return exit_code, f"{header}\n{final_text}"
+        exit_code = (
+            exit_code_override if exit_code_override is not None else (0 if outcome.finished else 1)
+        )
+        body = f"{header}\n{final_text}"
+        if workspace_footer.strip():
+            body = f"{body}\n\n{workspace_footer.strip()}"
+        return exit_code, body
 
     def _run_single(
         self,
@@ -1492,9 +1597,11 @@ class SubagentTool:
 
         outcome: StepOutcome | None = None
         wrapup_text = ""
+        exit_code_override: int | None = None
+        workspace_footer = ""
         failure_reason: str | None = None
         try:
-            outcome, wrapup_text = self._run_child_loop(ctx)
+            outcome, wrapup_text, exit_code_override, workspace_footer = self._run_child_loop(ctx)
         except (KeyboardInterrupt, ModelCancelledError):
             failure_reason = INTERRUPTED
             raise
@@ -1507,7 +1614,13 @@ class SubagentTool:
         if outcome.reason == INTERRUPTED:
             raise ModelCancelledError("Subagent interrupted.")
 
-        return self._format_child_result(ctx, outcome, wrapup_text)
+        return self._format_child_result(
+            ctx,
+            outcome,
+            wrapup_text,
+            exit_code_override=exit_code_override,
+            workspace_footer=workspace_footer,
+        )
 
     @staticmethod
     def _request_wrapup_summary(child_model: Model, child_memory: Memory) -> str:

@@ -1,0 +1,34 @@
+{
+  "name": "worktree",
+  "version": "0.1.0",
+  "description": "Optional git worktree isolation for parallel and speculative worker subagents",
+  "author": "microharness",
+  "defaults": "defaults.json",
+  "provider": "plugin.py:create_worktree_plugin",
+  "activate_on_config_keys": ["enable_worktree_isolation", "worktree_isolation"],
+  "frontmatter_keys": {
+    "enable_worktree_isolation": "bool",
+    "worktree_apply_on_success": "bool",
+    "worktree_verify_command": "str"
+  },
+  "cli": [
+    {
+      "flags": ["--worktree-isolation"],
+      "dest": "enable_worktree_isolation",
+      "action": "store_true",
+      "default": null,
+      "config_key": "enable_worktree_isolation",
+      "group": "sandbox",
+      "help": "Isolate write-capable subagents (e.g. worker) in temporary git worktrees"
+    },
+    {
+      "flags": ["--no-worktree-isolation"],
+      "dest": "enable_worktree_isolation",
+      "action": "store_false",
+      "default": null,
+      "config_key": "enable_worktree_isolation",
+      "group": "sandbox",
+      "help": "Disable git worktree isolation for subagents"
+    }
+  ]
+}
