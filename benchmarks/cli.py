@@ -192,6 +192,19 @@ def _resolve_deepswe_dataset(target_dir: Path) -> Path | None:
     return candidate if candidate.is_dir() else None
 
 
+def _resolve_terminal_bench_dataset(target_dir: Path) -> Path | None:
+    """Locates the Terminal-Bench 2.0 task directory, preferring one inside the target project."""
+    candidates = (
+        target_dir / "datasets" / "terminal-bench-2",
+        target_dir / "datasets" / "terminal-bench-2" / "tasks",
+        target_dir / "datasets" / "terminal-bench-mini",
+        Path("datasets/terminal-bench-2").resolve(),
+        Path("datasets/terminal-bench-2/tasks").resolve(),
+        Path("datasets/terminal-bench-mini").resolve(),
+    )
+    return next((p for p in candidates if p.is_dir()), None)
+
+
 def _resolve_positive_benchmark_int(raw: Any, default_key: str, label: str) -> int:
     value = get_default(default_key) if raw is None else raw
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -443,6 +456,75 @@ def _run_deepswe_mini(
     )
 
 
+def _run_terminal_bench_mini(
+    context: CliContext,
+    *,
+    dataset_resolver: Callable[[Path], Path | None] | None = None,
+) -> None:
+    """Runs the 14-task LocalLLaMA/terminal-bench-mini suite from Harbor Terminal-Bench 2.0 tasks."""
+    from benchmarks.experiments import CsvExperimentTracker
+    from benchmarks.harbor import get_terminal_bench_mini_suite
+    from benchmarks.runner import run_benchmark_suite
+
+    assert context.args is not None
+    args = context.args
+    jobs, repeat = _resolve_benchmark_jobs_and_repeat(context)
+    resolve_dataset = dataset_resolver or _resolve_terminal_bench_dataset
+    dataset_dir = resolve_dataset(context.target_dir or Path.cwd())
+    if dataset_dir is None:
+        print("❌ Terminal-Bench dataset not found at datasets/terminal-bench-2")
+        print(
+            "Tip: Run `git clone --depth 1 https://github.com/laude-institute/terminal-bench-2 "
+            "datasets/terminal-bench-2` to download tasks."
+        )
+        return
+
+    max_steps = args.max_steps or int(context.config.get("max_steps", 50))
+    timeout_seconds = args.timeout or (max_steps * 30.0 if max_steps > 30 else 900.0)
+    suite = get_terminal_bench_mini_suite(
+        dataset_dir=dataset_dir,
+        task_filter=args.task,
+        max_steps=max_steps,
+        timeout_seconds=timeout_seconds,
+    )
+    if not suite:
+        print(f"❌ No Terminal-Bench tasks found matching filter: '{args.task}'")
+        return
+
+    require_finish = task_requires_finish_tool(context)
+    explicit_docker_net = normalize_optional_str(getattr(args, "docker_network", None))
+    for task, _ in suite:
+        if require_finish:
+            task.require_finish_tool = True
+        if explicit_docker_net:
+            task.docker_network = explicit_docker_net
+        elif context.docker_network:
+            task.docker_network = context.docker_network
+        if context.bash_timeout is not None:
+            task.bash_timeout = context.bash_timeout
+        if context.max_cost_usd is not None:
+            task.max_cost_usd = context.max_cost_usd
+
+    meta = _benchmark_metadata(context, docker=True)
+    if jobs > 1:
+        meta["jobs"] = jobs
+    if repeat > 1:
+        meta["repeat"] = repeat
+
+    run_benchmark_suite(
+        harness_factory=_make_benchmark_harness_factory(context, jobs=jobs),
+        tasks=suite,
+        suite_name="Terminal-Bench-mini",
+        output_dir=context.runs_dir,
+        verbose=True,
+        resume=bool(args.resume),
+        config=meta,
+        tracker=CsvExperimentTracker(context.global_dir),
+        jobs=jobs,
+        repeat=repeat,
+    )
+
+
 def _run_demo(context: CliContext, name: str) -> None:
     """Runs one of the built-in single-task demos."""
     task, evaluator = create_calculator_demo() if name == "calculator" else create_greeting_demo()
@@ -457,6 +539,7 @@ BENCHMARK_RUNNERS: dict[str, Callable[[CliContext], None]] = {
     "mcp-mode": _run_mcp_mode,
     "all": _run_mini_swe,
     "deepswe-mini": _run_deepswe_mini,
+    "terminal-bench-mini": _run_terminal_bench_mini,
     "calculator": lambda ctx: _run_demo(ctx, "calculator"),
     "greeting": lambda ctx: _run_demo(ctx, "greeting"),
 }
