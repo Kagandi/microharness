@@ -5,7 +5,7 @@
   "worktree_include_file": ".worktreeinclude",
   "worktree_copy_max_files": 500,
   "worktree_copy_max_bytes": 52428800,
-  "worktree_apply_on_success": false,
+  "worktree_apply_on_success": true,
   "worktree_verify_command": null,
   "worktree_verify_timeout": 120.0,
   "worktree_git_timeout": 30.0,

@@ -68,6 +68,25 @@ def _run_git(
     )
 
 
+def _run_git_bytes(
+    args: Sequence[str],
+    *,
+    cwd: Path,
+    timeout: float,
+    input_bytes: bytes | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    """Executes a git command preserving raw stdout/stderr/stdin bytes (safe for non-UTF-8 diffs)."""
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        input=input_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+        check=False,
+    )
+
+
 def _probe_git_repo(workspace_dir: Path, *, timeout: float) -> tuple[Path, str] | None:
     """Returns ``(repo_root, head_commit)`` when ``workspace_dir`` is in a git repo with HEAD."""
     try:
@@ -225,8 +244,8 @@ def _capture_worktree_patch(
     include_untracked: bool,
     excluded_rel_paths: frozenset[str],
     timeout: float,
-) -> tuple[str, str]:
-    """Captures ``(patch_diff, diff_stat)`` relative to ``base_commit`` cleanly."""
+) -> tuple[bytes, str]:
+    """Captures ``(patch_bytes, diff_stat)`` relative to ``base_commit`` without lossy decoding."""
     untracked: list[str] = []
     if include_untracked:
         ls_res = _run_git(
@@ -248,20 +267,19 @@ def _capture_worktree_patch(
         if untracked:
             add_res = _run_git(["add", "-N", "--", *untracked], cwd=worktree_root, timeout=timeout)
             added_intent = add_res.returncode == 0
-        diff_res = _run_git(
+        diff_res = _run_git_bytes(
             ["diff", "--binary", base_commit],
             cwd=worktree_root,
             timeout=timeout,
         )
         if diff_res.returncode != 0:
-            raise RuntimeError(
-                f"git diff failed in worktree '{worktree_root}': {diff_res.stderr.strip()}"
-            )
-        patch_text = diff_res.stdout
-        if patch_text and not patch_text.endswith("\n"):
-            patch_text += "\n"
+            err_text = diff_res.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git diff failed in worktree '{worktree_root}': {err_text}")
+        patch_bytes = diff_res.stdout
+        if patch_bytes and not patch_bytes.endswith(b"\n"):
+            patch_bytes += b"\n"
         stat_text = ""
-        if patch_text.strip():
+        if patch_bytes.strip():
             stat_res = _run_git(
                 ["diff", "--stat", base_commit],
                 cwd=worktree_root,
@@ -269,16 +287,16 @@ def _capture_worktree_patch(
             )
             if stat_res.returncode == 0:
                 stat_text = stat_res.stdout.strip()
-        return patch_text, stat_text
+        return patch_bytes, stat_text
     finally:
         if added_intent and untracked:
             _run_git(["reset", "-q", "--", *untracked], cwd=worktree_root, timeout=timeout)
 
 
-def _write_patch_atomic(patch_path: Path, content: str) -> None:
+def _write_patch_atomic(patch_path: Path, content: bytes) -> None:
     patch_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = patch_path.with_name(f".{patch_path.name}.{uuid.uuid4().hex[:6]}.tmp")
-    tmp_path.write_text(content, encoding="utf-8")
+    tmp_path.write_bytes(content)
     os.replace(tmp_path, patch_path)
 
 
@@ -325,6 +343,7 @@ class WorktreeHandle:
         self.copied_files = copied_files
         self.run_dir = run_dir
         self.patch_path: Path | None = None
+        self.patch_diff_bytes: bytes = b""
         self.patch_diff: str = ""
         self.diff_stat: str = ""
         self.verify_passed: bool | None = None
@@ -365,31 +384,32 @@ class WorktreeHandle:
                     lines.append(snippet)
 
         # 2. Capture patch relative to base commit (covers committed + uncommitted + non-ignored untracked)
-        patch_text, diff_stat = _capture_worktree_patch(
+        patch_bytes, diff_stat = _capture_worktree_patch(
             self.worktree_root,
             base_commit=self.base_commit,
             include_untracked=cfg.include_untracked_in_patch,
             excluded_rel_paths=frozenset(self.copied_files),
             timeout=cfg.git_timeout,
         )
-        self.patch_diff = patch_text
+        self.patch_diff_bytes = patch_bytes
+        self.patch_diff = patch_bytes.decode("utf-8", errors="replace")
         self.diff_stat = diff_stat
 
-        if patch_text.strip():
+        if patch_bytes.strip():
             if effective_run_dir is not None:
                 target_patch = effective_run_dir / cfg.patch_filename
-                _write_patch_atomic(target_patch, patch_text)
+                _write_patch_atomic(target_patch, patch_bytes)
                 self.patch_path = target_patch
                 lines.append(f"Patch saved: {target_patch}")
             else:
-                lines.append(f"Patch captured: {len(patch_text)} bytes (no run_dir configured)")
+                lines.append(f"Patch captured: {len(patch_bytes)} bytes (no run_dir configured)")
 
             # 3. Optional apply-on-success onto parent repository (serialized per repo)
             if cfg.apply_on_success:
                 if succeeded and verify_ok:
                     applied, applied_files, apply_msg = self._manager._apply_patch_to_parent(
                         self.repo_root,
-                        patch_text,
+                        patch_bytes,
                         patch_path=self.patch_path,
                     )
                     self.applied = applied
@@ -578,11 +598,19 @@ class WorktreeManager:
                 run_dir=resolved_run_dir,
             )
             with self._state_lock:
-                self._active[wt_id] = handle
-                env_key = id(parent_env)
-                should_hook = env_key not in self._hooked_envs
-                if should_hook:
-                    self._hooked_envs.add(env_key)
+                # Guard against cleanup_all() tearing down the placeholder mid-create().
+                aborted = self._active.get(wt_id) is not placeholder or placeholder._cleaned
+                if not aborted:
+                    self._active[wt_id] = handle
+                    env_key = id(parent_env)
+                    should_hook = env_key not in self._hooked_envs
+                    if should_hook:
+                        self._hooked_envs.add(env_key)
+                else:
+                    should_hook = False
+            if aborted:
+                handle.cleanup()
+                raise RuntimeError("Worktree creation aborted by teardown.")
             if should_hook:
                 parent_env.register_teardown_hook(self.cleanup_all)
             return handle
@@ -597,39 +625,50 @@ class WorktreeManager:
     def _apply_patch_to_parent(
         self,
         repo_root: Path,
-        patch_text: str,
+        patch_bytes: bytes,
         *,
         patch_path: Path | None,
     ) -> tuple[bool, tuple[str, ...], str]:
-        """Applies a patch onto ``repo_root`` atomically under the per-repo lock."""
+        """Applies raw patch bytes onto ``repo_root`` atomically under the per-repo lock."""
         del patch_path
         with self._repo_lock(repo_root):
-            check = _run_git(
+            check = _run_git_bytes(
                 ["apply", "--check", "-"],
                 cwd=repo_root,
                 timeout=self.config.git_timeout,
-                input_text=patch_text,
+                input_bytes=patch_bytes,
             )
             if check.returncode != 0:
-                detail = check.stderr.strip() or check.stdout.strip() or "conflict"
+                detail = (
+                    check.stderr.decode("utf-8", errors="replace").strip()
+                    or check.stdout.decode("utf-8", errors="replace").strip()
+                    or "conflict"
+                )
                 return False, (), f"Apply failed (parent tree unchanged): {detail}"
 
-            numstat = _run_git(
+            numstat = _run_git_bytes(
                 ["apply", "--numstat", "-"],
                 cwd=repo_root,
                 timeout=self.config.git_timeout,
-                input_text=patch_text,
+                input_bytes=patch_bytes,
             )
-            applied_files = _parse_numstat_paths(numstat.stdout) if numstat.returncode == 0 else ()
+            applied_files = (
+                _parse_numstat_paths(numstat.stdout.decode("utf-8", errors="replace"))
+                if numstat.returncode == 0
+                else ()
+            )
 
-            apply_res = _run_git(
+            apply_res = _run_git_bytes(
                 ["apply", "-"],
                 cwd=repo_root,
                 timeout=self.config.git_timeout,
-                input_text=patch_text,
+                input_bytes=patch_bytes,
             )
             if apply_res.returncode != 0:
-                detail = apply_res.stderr.strip() or apply_res.stdout.strip()
+                detail = (
+                    apply_res.stderr.decode("utf-8", errors="replace").strip()
+                    or apply_res.stdout.decode("utf-8", errors="replace").strip()
+                )
                 return False, (), f"Apply failed: {detail}"
             return (
                 True,

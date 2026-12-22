@@ -157,7 +157,7 @@ class TestWorktreePluginConfig(unittest.TestCase):
 
         defaults = load_worktree_defaults()
         self.assertEqual(defaults["enable_worktree_isolation"], False)
-        self.assertEqual(get_worktree_default("worktree_apply_on_success"), False)
+        self.assertEqual(get_worktree_default("worktree_apply_on_success"), True)
         self.assertEqual(get_worktree_default("worktree_patch_filename"), "patch.diff")
 
         manifest = load_plugin_manifest(item.manifest.path, scope="bundled")
@@ -348,7 +348,7 @@ class TestWorktreeManagerAndSafety(unittest.TestCase):
         self.assertEqual(_list_worktrees(self.repo), [self.repo.resolve()])
 
     def test_patch_capture_covers_commits_untracked_spaces_and_ignores_artifacts(self):
-        mgr = self._manager()
+        mgr = self._manager(apply_on_success=False)
         handle = mgr.create(self.env, agent="worker", run_dir=self.run_dir / "w_patch")
         try:
             wt = handle.worktree_root
@@ -841,16 +841,233 @@ class TestParallelWorkersAndCancellation(unittest.TestCase):
         )
         result = harness.run(Task(id="wt_e2e", instruction="Run worker isolated", max_steps=5))
         self.assertEqual(result.finish_reason, "completed")
-        # Parent repo untouched under default apply_on_success=False
+        # Parent repo updated automatically under default apply_on_success=True
         self.assertEqual(
             (self.repo / "solution.py").read_text(encoding="utf-8"),
-            "def solve():\n    return 0\n",
+            "def solve():\n    return 77\n",
         )
         self.assertEqual(_list_branches(self.repo), ["main"])
         self.assertEqual(_list_worktrees(self.repo), [self.repo.resolve()])
-        patches = list((self.temp_dir / "runs").rglob("patch.diff"))
-        self.assertEqual(len(patches), 1)
-        self.assertIn("return 77", patches[0].read_text(encoding="utf-8"))
+        worker_patches = list((self.temp_dir / "runs").rglob("subagents/worker_*/patch.diff"))
+        self.assertEqual(len(worker_patches), 1)
+        self.assertIn("return 77", worker_patches[0].read_text(encoding="utf-8"))
+        run_patches = list((self.temp_dir / "runs").glob("wt_e2e_*/patch.diff"))
+        self.assertEqual(len(run_patches), 1)
+        self.assertIn("return 77", run_patches[0].read_text(encoding="utf-8"))
+
+    def test_non_utf8_patch_round_trip_and_teardown_cleanup(self):
+        raw_before = b"header\n\x80\xff\xfe\n"
+        raw_after = b"header\n\x80\xff\xfd\nnew\n"
+        (self.repo / "latin.dat").write_bytes(raw_before)
+        _git(self.repo, "add", "latin.dat")
+        _git(self.repo, "commit", "-m", "add non-utf8 file")
+
+        mgr = WorktreeManager(WorktreeConfig(apply_on_success=True), global_dir=self.global_dir)
+        handle = mgr.create(self.env, agent="worker", run_dir=self.run_dir / "non_utf8")
+        try:
+            (handle.worktree_root / "latin.dat").write_bytes(raw_after)
+            code, footer = handle.finish(succeeded=True, exit_code=0)
+            self.assertEqual(code, 0)
+            self.assertTrue(handle.applied)
+            self.assertEqual(handle.applied_files, ("latin.dat",))
+            self.assertIn("Applied to parent workspace (1 file(s)).", footer)
+            self.assertEqual((self.repo / "latin.dat").read_bytes(), raw_after)
+            assert handle.patch_path is not None
+            self.assertEqual(handle.patch_path.read_bytes(), handle.patch_diff_bytes)
+        finally:
+            handle.cleanup()
+
+        # Provider / parent_env teardown cleans up any leaked active worktrees
+        provider = WorktreeToolProvider(
+            WorktreeConfig(apply_on_success=False), global_dir=self.global_dir
+        )
+        local_env = Environment(workspace_dir=self.repo, logs_dir=self.run_dir / "teardown_logs")
+        provider.startup(local_env)
+        leaked = provider.create_isolated_subagent_workspace(
+            local_env, agent="worker", task="leak", run_dir=self.run_dir / "leaked"
+        )
+        self.assertEqual(provider.manager.active_count(), 1)
+        self.assertTrue(leaked.worktree_root.exists())
+        local_env.teardown()
+        self.assertEqual(provider.manager.active_count(), 0)
+        self.assertFalse(leaked.worktree_root.exists())
+        self.assertEqual(_list_branches(self.repo), ["main"])
+        self.assertEqual(_list_worktrees(self.repo), [self.repo.resolve()])
+
+    def test_concurrent_apply_on_success_disjoint_and_conflict(self):
+        # 1. Disjoint parallel workers both apply cleanly and notify on_file_modified
+        provider = WorktreeToolProvider(
+            WorktreeConfig(apply_on_success=True), global_dir=self.global_dir
+        )
+        provider.startup(self.env)
+        modified_events: list[str] = []
+        mod_lock = threading.Lock()
+        barrier = threading.Barrier(2, timeout=5.0)
+
+        def disjoint_handler(messages, tools):
+            has_tool_result = any(m.role == "tool" for m in messages)
+            user_prompt = str(next(m.content for m in messages if m.role == "user"))
+            if not has_tool_result:
+                barrier.wait()
+                fname = "a.py" if "slice A" in user_prompt else "b.py"
+                return (
+                    f"write {fname}",
+                    [
+                        ToolCall(
+                            id=f"c_{fname}",
+                            name="write_file",
+                            arguments={"path": fname, "content": f"FROM = '{fname}'\n"},
+                        )
+                    ],
+                )
+            return "done", []
+
+        reg = self._make_registry(self.env)
+        model = _CallbackModel(disjoint_handler)
+
+        def on_mod(path: str) -> None:
+            with mod_lock:
+                modified_events.append(path)
+
+        sub_tool = SubagentTool(
+            env=self.env,
+            parent_registry=reg,
+            subagents=dict(BUILTIN_SUBAGENTS),
+            model_getter=lambda: model,
+            run_dir_getter=lambda: self.run_dir / "disjoint",
+            on_file_modified=on_mod,
+            workspace_isolator=provider,
+        )
+        code, _ = sub_tool.execute(
+            tasks=[
+                {"agent": "worker", "task": "slice A"},
+                {"agent": "worker", "task": "slice B"},
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual((self.repo / "a.py").read_text(encoding="utf-8"), "FROM = 'a.py'\n")
+        self.assertEqual((self.repo / "b.py").read_text(encoding="utf-8"), "FROM = 'b.py'\n")
+        self.assertEqual(sorted(modified_events), ["a.py", "b.py"])
+        self.assertEqual(provider.manager.active_count(), 0)
+
+        # 2. Same-file conflict: exactly one applies, the other returns exit 1 and keeps patch.diff
+        barrier_c = threading.Barrier(2, timeout=5.0)
+
+        def conflict_handler(messages, tools):
+            has_tool_result = any(m.role == "tool" for m in messages)
+            user_prompt = str(next(m.content for m in messages if m.role == "user"))
+            if not has_tool_result:
+                barrier_c.wait()
+                val = "10" if "one" in user_prompt else "20"
+                return (
+                    f"set {val}",
+                    [
+                        ToolCall(
+                            id=f"c_{val}",
+                            name="write_file",
+                            arguments={
+                                "path": "solution.py",
+                                "content": f"def solve():\n    return {val}\n",
+                            },
+                        )
+                    ],
+                )
+            return "done", []
+
+        conflict_model = _CallbackModel(conflict_handler)
+        conflict_tool = SubagentTool(
+            env=self.env,
+            parent_registry=reg,
+            subagents=dict(BUILTIN_SUBAGENTS),
+            model_getter=lambda: conflict_model,
+            run_dir_getter=lambda: self.run_dir / "conflict",
+            workspace_isolator=provider,
+        )
+        c_code, c_out = conflict_tool.execute(
+            tasks=[
+                {"agent": "worker", "task": "one"},
+                {"agent": "worker", "task": "two"},
+            ]
+        )
+        self.assertEqual(c_code, 1)
+        self.assertIn("Applied to parent workspace (1 file(s)).", c_out)
+        self.assertIn("Apply failed (parent tree unchanged)", c_out)
+        final_val = (self.repo / "solution.py").read_text(encoding="utf-8")
+        self.assertTrue(
+            final_val == "def solve():\n    return 10\n"
+            or final_val == "def solve():\n    return 20\n"
+        )
+        patches = sorted((self.run_dir / "conflict" / "subagents").glob("worker_*/patch.diff"))
+        self.assertEqual(len(patches), 2)
+        self.assertEqual(_list_branches(self.repo), ["main"])
+        self.assertEqual(_list_worktrees(self.repo), [self.repo.resolve()])
+
+    def test_ask_mode_still_serializes_isolated_workers(self):
+        ask_env = GuardedEnvironment(self.env, mode="ask", confirm_handler=lambda a, d: True)
+        provider = WorktreeToolProvider(
+            WorktreeConfig(apply_on_success=False), global_dir=self.global_dir
+        )
+        provider.startup(ask_env)
+
+        in_flight = 0
+        max_in_flight = 0
+        lock = threading.Lock()
+
+        def handler(messages, tools):
+            nonlocal in_flight, max_in_flight
+            with lock:
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+            try:
+                time.sleep(0.05)
+                return "ok", []
+            finally:
+                with lock:
+                    in_flight -= 1
+
+        model = _CallbackModel(handler)
+        reg = self._make_registry(ask_env)
+        sub_tool = SubagentTool(
+            env=ask_env,
+            parent_registry=reg,
+            subagents=dict(BUILTIN_SUBAGENTS),
+            model_getter=lambda: model,
+            run_dir_getter=lambda: self.run_dir / "ask",
+            workspace_isolator=provider,
+        )
+        code, _ = sub_tool.execute(
+            tasks=[
+                {"agent": "worker", "task": "first"},
+                {"agent": "worker", "task": "second"},
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(max_in_flight, 1)
+        self.assertEqual(provider.manager.active_count(), 0)
+        self.assertEqual(_list_branches(self.repo), ["main"])
+
+    def test_create_aborted_by_concurrent_cleanup_all_leaves_no_worktree(self):
+        from unittest.mock import patch
+
+        mgr = WorktreeManager(WorktreeConfig(apply_on_success=False), global_dir=self.global_dir)
+        real_copy = __import__(
+            "plugins.worktree.manager", fromlist=["_copy_worktree_includes"]
+        )._copy_worktree_includes
+
+        def copy_with_teardown(*args, **kwargs):
+            # Simulate parent teardown calling cleanup_all() right after git worktree add
+            mgr.cleanup_all()
+            return real_copy(*args, **kwargs)
+
+        with patch(
+            "plugins.worktree.manager._copy_worktree_includes", side_effect=copy_with_teardown
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                mgr.create(self.env, agent="worker", run_dir=self.run_dir / "race")
+        self.assertIn("aborted by teardown", str(ctx.exception))
+        self.assertEqual(mgr.active_count(), 0)
+        self.assertEqual(_list_branches(self.repo), ["main"])
+        self.assertEqual(_list_worktrees(self.repo), [self.repo.resolve()])
 
 
 if __name__ == "__main__":
