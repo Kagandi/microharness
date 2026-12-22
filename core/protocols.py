@@ -175,6 +175,39 @@ class CodeModeHelperProvider(Protocol):
 
 
 @runtime_checkable
+class SubagentWorkspaceHandle(Protocol):
+    """Handle for an isolated child subagent workspace with guaranteed teardown."""
+
+    env: Any
+
+    def finish(
+        self,
+        *,
+        succeeded: bool,
+        exit_code: int,
+        run_dir: Any = None,
+    ) -> tuple[int, str]: ...
+
+    def cleanup(self) -> None: ...
+
+
+@runtime_checkable
+class SubagentWorkspaceProvider(Protocol):
+    """Optional capability for a ``ToolProvider`` to isolate subagents in separate workspaces."""
+
+    def can_isolate_subagent(self, env: Any, spec: Any) -> bool: ...
+
+    def create_isolated_subagent_workspace(
+        self,
+        parent_env: Any,
+        *,
+        agent: str,
+        task: str,
+        run_dir: Any = None,
+    ) -> SubagentWorkspaceHandle: ...
+
+
+@runtime_checkable
 class ModelProvider(Protocol):
     """Pluggable backend factory capable of constructing custom ``Model`` instances."""
 

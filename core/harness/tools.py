@@ -29,7 +29,7 @@ from core.prompts import (
     discover_context_skills,
     discover_context_subagents,
 )
-from core.protocols import ToolProvider
+from core.protocols import SubagentWorkspaceProvider, ToolProvider
 from core.skills import Skill, render_skills_index
 from core.subagents import Subagent, SubagentTool
 from core.tools import (
@@ -702,8 +702,13 @@ class ToolBootstrapper:
         sandboxed: bool,
         agents_instructions: str,
         skills_index: str,
+        tool_providers: Sequence[ToolProvider] = (),
     ) -> Callable[[dict[str, Subagent]], SubagentTool]:
         h = self._harness
+        workspace_isolator: SubagentWorkspaceProvider | None = next(
+            (p for p in tool_providers if isinstance(p, SubagentWorkspaceProvider)),
+            None,
+        )
 
         def _make_subagent_tool(subagents: dict[str, Subagent]) -> SubagentTool:
             return SubagentTool(
@@ -737,6 +742,7 @@ class ToolBootstrapper:
                     if h.finish_review_gate_max_cost_usd is not None
                     else None
                 ),
+                workspace_isolator=workspace_isolator,
             )
 
         return _make_subagent_tool
@@ -869,6 +875,7 @@ class ToolBootstrapper:
             sandboxed=effective_sandboxed,
             agents_instructions=effective_agents,
             skills_index=effective_skills,
+            tool_providers=tool_providers,
         )
 
         self.register_base_or_custom_tools(

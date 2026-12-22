@@ -265,10 +265,15 @@ def collect_provider_prompt_summaries(
     tool_registry: ToolRegistry,
 ) -> list[str]:
     """Collects non-empty prompt summaries for active providers and deferred tools."""
+    from core.protocols import SubagentWorkspaceProvider
+
     summaries = [
         summary.strip()
         for provider in providers
-        if any(getattr(tool, "name", "") in tool_registry for tool in provider.get_tools())
+        if (
+            any(getattr(tool, "name", "") in tool_registry for tool in provider.get_tools())
+            or (isinstance(provider, SubagentWorkspaceProvider) and "subagent" in tool_registry)
+        )
         and (summary := provider.prompt_summary())
         and summary.strip()
     ]

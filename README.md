@@ -250,7 +250,7 @@ Export an explicit list of pre-instantiated tool instances:
 tools = [ToolOne(), ToolTwo()]
 ```
 
-### 7. Bundled Plugins (`plugins/mcp/`, `plugins/background_shell/` & Plugin Bundles)
+### 7. Bundled Plugins (`plugins/mcp/`, `plugins/background_shell/`, `plugins/worktree/` & Plugin Bundles)
 `microharness` ships zero-dependency first-party plugins alongside a user-facing plugin bundle system (`plugin.json` manifests, `microharness plugin {install,list,enable,disable,update,remove}`, `/plugin`):
 
 * **MCP Client ([`plugins/mcp/`](plugins/mcp/)):** Lazy-loaded Model Context Protocol client (`stdio`, Streamable HTTP, and legacy `/sse`) implementing `ToolProvider` and `CodeModeHelperProvider`:
@@ -277,6 +277,7 @@ tools = [ToolOne(), ToolTwo()]
   * **Optional & Swappable**: Never imported unless `mcp_servers` is configured. Disable with `--no-mcp` / `enable_mcp=False`, or pass custom `ToolProvider` instances via `Harness(tool_providers=[...])`.
   * **Trust, Sandbox & Permissions**: Non-global MCP servers (e.g. `.microharness/config.json` or path presets) require `--trust-project-tools` (or `"trust_project_tools": true` in `~/.microharness/config.json`); workspace-local/sandbox-configured `stdio` servers run isolated under `--sandbox` (`sandbox-exec`/`bwrap`) and `--docker`; remote HTTP/SSE servers respect `--no-network-tools` and `allowed_hosts`; and mutating tools (`readOnlyHint != true`) obey `ask` / `read-only` permission modes.
 * **Background Shell Processes ([`plugins/background_shell/`](plugins/background_shell/)):** Exposes `bg_start`, `bg_status`, `bg_write`, and `bg_kill` (plus `bg.*` helpers in `code_mode`) to run long-lived servers/daemons with bounded log spillover, `read-only` / `ask` / `--docker` / `--sandbox` isolation, and guaranteed `SIGTERM -> SIGKILL` process-group teardown on exit (`--no-background-shell` disables per run).
+* **Git Worktree Isolation ([`plugins/worktree/`](plugins/worktree/)) *(Opt-in)*:** Enables concurrent parallel and speculative/Best-of-N `worker` subagents across isolated temporary git worktrees sharing `.git` (with optional `.worktreeinclude` copy step, `worktree_verify_command`, `patch.diff` capture, optional `worktree_apply_on_success`, and guaranteed teardown on failure/timeout/`Esc`/`Ctrl+C`). Enable via `--worktree-isolation` or `"enable_worktree_isolation": true` (disabled by default; OS ports and external lockfiles are not isolated).
 * **Example Codex OAuth Plugin ([`examples/plugins/codex/`](examples/plugins/codex/)) *(Unbundled, Manual Install)*:** Stdlib OAuth PKCE login, automatic token refresh, disk-cached `/codex/models` discovery, and sticky `x-codex-turn-state` + `UsageTelemetry` prompt caching. Not bundled in the package—install explicitly via `microharness plugin install https://github.com/Kagandi/microharness/tree/main/examples/plugins/codex` (or `./examples/plugins/codex`) and run `microharness auth login codex`.
 * **Example Claude Subscription Plugin ([`examples/plugins/claude/`](examples/plugins/claude/)) *(Unbundled, Manual Install)*:** Stdlib OAuth PKCE login for a Claude subscription, automatic token refresh, disk-cached `/v1/models` discovery, native Anthropic Messages streaming with tool calls, vision and adaptive thinking, plus `UsageTelemetry` prompt caching. Not bundled in the package—install explicitly via `microharness plugin install https://github.com/Kagandi/microharness/tree/main/examples/plugins/claude` (or `./examples/plugins/claude`) and run `microharness auth login claude`.
 
@@ -591,7 +592,8 @@ microharness/
 │   └── runner.py       # Benchmark orchestrator, scorecard table & incremental JSON report export
 ├── plugins/
 │   ├── mcp/                # Zero-dependency stdlib MCP plugin (stdio, Streamable HTTP & SSE)
-│   └── background_shell/   # Lifecycle-managed background processes (`bg_start`, `bg_status`, `bg_write`, `bg_kill`)
+│   ├── background_shell/   # Lifecycle-managed background processes (`bg_start`, `bg_status`, `bg_write`, `bg_kill`)
+│   └── worktree/           # Opt-in git worktree isolation for parallel/speculative worker subagents
 ├── examples/
 │   ├── plugins/claude/     # External Claude subscription OAuth (PKCE) & Messages API plugin (`microharness plugin install ...`)
 │   ├── plugins/codex/      # External ChatGPT Codex OAuth (PKCE) & Responses API plugin (`microharness plugin install ...`)
@@ -652,6 +654,7 @@ microharness/
     ├── test_auth_store.py  # Global auth.json storage, permissions & masking tests
     ├── test_cli.py         # Modular subcommand CLI (core/cli/, benchmarks/cli.py) & re-export tests
     ├── test_background_shell.py # Background process lifecycle, Docker, sandbox & cleanup tests
+    ├── test_worktree.py    # Git worktree isolation, .worktreeinclude, parallel workers & cleanup tests
     ├── test_codex_plugin.py     # External ChatGPT Codex plugin, git subdirectory install, catalog cache & SSE tests
     ├── test_claude_plugin.py    # External Claude subscription plugin, OAuth login, catalog cache & Messages SSE tests
     ├── test_benchmarks.py  # Mini-SWE baseline failure, anti-cheating & reference tests

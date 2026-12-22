@@ -97,6 +97,7 @@ Inspect changed files, trace authentication and trust boundaries, and report exa
 ## Parallel Delegation & Isolation
 
 - **Concurrent Fan-Out**: Emitting multiple `subagent` tool calls in one turn or passing `tasks: [{agent, task, ...}, ...]` runs child loops concurrently and aggregates findings.
+- **Parallel Write-Capable Workers (Optional Worktree Plugin)**: By default, write-capable subagents (`worker`, `review-fix`) are serialized on the shared workspace to prevent edit races. Enable the opt-in [`plugins/worktree/`](plugins.md#pluginsworktree-git-worktree-subagent-isolation-opt-in) plugin (`--worktree-isolation` or `"enable_worktree_isolation": true`) to isolate concurrent or Best-of-N `worker` runs in temporary git worktrees (supporting `.worktreeinclude`, optional verification, `patch.diff` capture, optional `worktree_apply_on_success`, and deterministic cleanup on failure/timeout/`Esc`/`Ctrl+C`). Note: OS ports and global lockfiles outside the worktree are not isolated.
 - **Safety Boundaries**:
   - Child subagents do not recursively invoke `subagent` or `code_mode` (preventing bypass of child tool allowlists).
   - Read-only subagents (`explore`, `reviewer`, `read_only: true`) never share mutable write paths with concurrent `worker` subagents.
