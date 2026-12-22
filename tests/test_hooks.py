@@ -604,6 +604,8 @@ class TestGenericHooks(unittest.TestCase):
             "python -m unittest -k test_one",
             "python -m unittest discover -k test_one",
             "stestr run tests.test_foo",
+            "stestr run tests.test_foo 2>&1",
+            'pytest -k "a>b"',
             "stestr run --failing",
             "stestr last",
             "stestr -c /tmp/stestr.conf last",
@@ -638,6 +640,11 @@ class TestGenericHooks(unittest.TestCase):
             "python -m unittest tests/test_hooks.py",
             "stestr run",
             "stestr run --concurrency 4",
+            "timeout 900 stestr run 2>&1",
+            "stestr run >/dev/null 2>&1",
+            "go test ./... > /tmp/test.log 2>&1",
+            "cargo test -- --nocapture 2>&1",
+            "python -m unittest discover 2>&1",
             "cargo test",
             "cargo test --workspace",
             "cargo test -p my_crate",
@@ -652,6 +659,103 @@ class TestGenericHooks(unittest.TestCase):
         for cmd in unfiltered_cases:
             with self.subTest(unfiltered=cmd):
                 self.assertFalse(_is_filtered_verification_command(cmd))
+
+    def test_finish_gate_masked_verification_exit_code_detection(self):
+        """Invariant: verification commands whose exit code is masked by pipes without pipefail or trailing separators do not clear dirty_files."""
+        from core.hooks import (
+            FINISH_VERIFICATION_HOOK_NAME,
+            POST_TOOL,
+            PRE_TOOL,
+            HookContext,
+            _has_masked_verification_exit_code,
+            make_finish_verification_hook,
+        )
+
+        masked_cases = [
+            "pytest | tail -20",
+            "pytest | tee test.log",
+            "cd /workspace && go test ./... 2>&1 | tail -10 && git status",
+            "go test ./... 2>&1 | head -5; git log -1",
+            "pytest; echo done",
+            "pytest || true",
+            "set -o pipefail; pytest | tail -20; echo done",
+            "set -o pipefail && set +o pipefail && pytest | tail -20",
+            "pytest\necho done",
+        ]
+        for cmd in masked_cases:
+            with self.subTest(masked=cmd):
+                self.assertTrue(_has_masked_verification_exit_code(cmd))
+
+        unmasked_cases = [
+            "pytest",
+            "pytest && git status",
+            "set -o pipefail && pytest | tail -20",
+            "set -euo pipefail; pytest | tail -20 && git status",
+            "timeout 900 stestr run 2>&1",
+            "git status | head -20; echo done",
+        ]
+        for cmd in unmasked_cases:
+            with self.subTest(unmasked=cmd):
+                self.assertFalse(_has_masked_verification_exit_code(cmd))
+
+        hook = make_finish_verification_hook(max_blocks=1)
+        state: dict[str, object] = {}
+
+        # Edit a file.
+        hook.run(
+            HookContext(
+                event=POST_TOOL,
+                tool_name="edit_file",
+                modifies_files=True,
+                path="app.py",
+                exit_code=0,
+                state=state,
+            )
+        )
+        # Masked exit_code=0 verification leaves dirty_files uncleared and blocks finish.
+        hook.run(
+            HookContext(
+                event=POST_TOOL,
+                tool_name="bash",
+                tool_args={"command": "pytest | tail -10"},
+                exit_code=0,
+                state=state,
+            )
+        )
+        decision = hook.run(HookContext(event=PRE_TOOL, tool_name="finish", state=state))
+        self.assertIsNotNone(decision)
+        assert decision is not None
+        self.assertTrue(decision.block)
+        self.assertIn("set -o pipefail", decision.message)
+        hook_state = state[FINISH_VERIFICATION_HOOK_NAME]
+        assert isinstance(hook_state, dict)
+        self.assertEqual(hook_state["dirty_files"], ["app.py"])
+
+        # Explicit pipefail verification clears dirty_files and allows finish cleanly.
+        hook.run(
+            HookContext(
+                event=POST_TOOL,
+                tool_name="bash",
+                tool_args={"command": "set -o pipefail && pytest | tail -10"},
+                exit_code=0,
+                state=state,
+            )
+        )
+        self.assertEqual(hook_state["dirty_files"], [])
+        self.assertIsNone(hook.run(HookContext(event=PRE_TOOL, tool_name="finish", state=state)))
+
+        # Non-zero exit code reports failure, not masked.
+        hook.run(
+            HookContext(
+                event=POST_TOOL,
+                tool_name="bash",
+                tool_args={"command": "pytest | tail -10"},
+                exit_code=1,
+                state=state,
+            )
+        )
+        self.assertTrue(hook_state["last_verify_failed"])
+        self.assertFalse(hook_state["last_verify_masked"])
 
     def test_finish_verification_gate_enforces_unfiltered_when_enabled(self):
         """Invariant: finish_gate_require_unfiltered keeps dirty_files uncleared after filtered passes, emits an actionable block message, and allows opt-out."""

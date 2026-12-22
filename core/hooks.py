@@ -119,6 +119,8 @@ _DURATION_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s)\b")
 _LINE_COL_RE = re.compile(r":\d+(?::\d+)?\b")
 _LINE_WORD_RE = re.compile(r"\bline\s+\d+\b", re.IGNORECASE)
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_SHELL_REDIRECTION_OP_RE = re.compile(r"^(?:[0-9]+|&)?(?:>>?|<<?<?|<>|>\||[<>]&)$")
+_SHELL_REDIRECTION_ATTACHED_RE = re.compile(r"^(?:[0-9]+|&)?(?:>>?|<<?<?|<>|>\||[<>]&).+$")
 _PYTHON_BIN_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|pypy3?)$", re.IGNORECASE)
 _SHELL_SETUP_CMDS: frozenset[str] = frozenset({"cd", "export", "unset", "set", "pushd", "popd"})
 _SIMPLE_WRAPPERS: frozenset[str] = frozenset({"command", "exec", "nohup", "nice", "time"})
@@ -282,12 +284,30 @@ def _split_shell_segments(cmd_text: str) -> list[str]:
     return [seg for _, seg in _split_shell_segments_with_ops(cmd_text)]
 
 
+def _strip_shell_redirections(tokens: Sequence[str]) -> list[str]:
+    """Removes shell redirection operators (e.g. ``2>&1``, ``> out.log``, ``>/dev/null``) from tokens."""
+    cleaned: list[str] = []
+    skip_next = False
+    for tok in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if _SHELL_REDIRECTION_OP_RE.match(tok):
+            skip_next = True
+            continue
+        if _SHELL_REDIRECTION_ATTACHED_RE.match(tok):
+            continue
+        cleaned.append(tok)
+    return cleaned
+
+
 def _tokenize_shell_segment(seg: str) -> list[str]:
-    """Tokenizes a shell segment and strips leading ``KEY=VAL`` environment assignments."""
+    """Tokenizes a shell segment, stripping shell redirections and leading ``KEY=VAL`` assignments."""
     try:
         tokens = shlex.split(seg)
     except ValueError:
         tokens = seg.split()
+    tokens = _strip_shell_redirections(tokens)
     while tokens and _ENV_ASSIGN_RE.match(tokens[0]):
         tokens.pop(0)
     return tokens
@@ -532,6 +552,54 @@ def _segment_matches_filter_rule(tokens: Sequence[str], rule: Mapping[str, Any])
 
     if has_pos_filter and positionals:
         return _has_filtered_positional(positionals, pos_cfg)
+    return False
+
+
+def _pipefail_toggle(tokens: Sequence[str]) -> bool | None:
+    """Returns ``True``/``False`` when ``set`` toggles ``pipefail``, else ``None``."""
+    for idx in range(1, len(tokens) - 1):
+        tok = tokens[idx]
+        if tok.startswith("-") and not tok.startswith("--") and tok.endswith("o"):
+            if tokens[idx + 1] == "pipefail":
+                return True
+        elif tok.startswith("+") and tok.endswith("o"):
+            if tokens[idx + 1] == "pipefail":
+                return False
+    return None
+
+
+def _has_masked_verification_exit_code(cmd_text: str) -> bool:
+    """True when a verification segment's exit status is masked by a pipe or trailing separator.
+
+    Detects pipelines without ``set -o pipefail`` (e.g. ``pytest | tail -20``) and
+    verification pipelines followed by ``;``, ``||``, or newline (which overwrite ``$?``).
+    """
+    segments = _split_shell_segments_with_ops(cmd_text)
+    if not segments:
+        return False
+    pipefail_enabled = False
+    for i, (op, seg) in enumerate(segments):
+        if op == "|":
+            continue
+        tokens = _tokenize_shell_segment(seg)
+        if not tokens:
+            continue
+        if os.path.basename(tokens[0]).lower() == "set":
+            toggled = _pipefail_toggle(tokens)
+            if toggled is not None:
+                pipefail_enabled = toggled
+            continue
+        if _is_non_verify_segment(tokens):
+            continue
+        end = i
+        has_pipe = False
+        while end + 1 < len(segments) and segments[end + 1][0] == "|":
+            has_pipe = True
+            end += 1
+        if has_pipe and not pipefail_enabled:
+            return True
+        if end + 1 < len(segments) and segments[end + 1][0] in (";", "||", "\n"):
+            return True
     return False
 
 
@@ -1338,6 +1406,8 @@ def make_finish_verification_hook(
                 "last_verify_exit_code": 0,
                 "last_verify_filtered": False,
                 "last_filtered_command": "",
+                "last_verify_masked": False,
+                "last_masked_command": "",
                 "blocks_sent": 0,
             },
         )
@@ -1349,6 +1419,8 @@ def make_finish_verification_hook(
                 state["last_verify_failed"] = False
                 state["last_verify_filtered"] = False
                 state["last_filtered_command"] = ""
+                state["last_verify_masked"] = False
+                state["last_masked_command"] = ""
             elif ctx.tool_name in verify_tool_set:
                 cmd_text = ""
                 if isinstance(ctx.tool_args, dict) and ctx.tool_args.get("command") is not None:
@@ -1366,20 +1438,37 @@ def make_finish_verification_hook(
                     and cmd_text
                     and _is_filtered_verification_command(cmd_text, active_filter_rules)
                 )
+                is_masked = bool(
+                    ctx.tool_name == "bash"
+                    and cmd_text
+                    and _has_masked_verification_exit_code(cmd_text)
+                )
                 if code == 0:
                     if is_filtered:
                         state["last_verify_failed"] = False
                         if state["dirty_files"]:
                             state["last_verify_filtered"] = True
                             state["last_filtered_command"] = state["last_verify_command"]
+                            state["last_verify_masked"] = False
+                            state["last_masked_command"] = ""
+                        return None
+                    if is_masked:
+                        state["last_verify_failed"] = False
+                        if state["dirty_files"]:
+                            state["last_verify_masked"] = True
+                            state["last_masked_command"] = state["last_verify_command"]
                         return None
                     state["dirty_files"] = []
                     state["last_verify_failed"] = False
                     state["last_verify_filtered"] = False
                     state["last_filtered_command"] = ""
+                    state["last_verify_masked"] = False
+                    state["last_masked_command"] = ""
                     state["blocks_sent"] = 0
                 else:
                     state["last_verify_failed"] = True
+                    state["last_verify_masked"] = False
+                    state["last_masked_command"] = ""
                     if is_filtered and state["dirty_files"]:
                         state["last_verify_filtered"] = True
                         state["last_filtered_command"] = state["last_verify_command"]
@@ -1406,6 +1495,13 @@ def make_finish_verification_hook(
             reasons.append(
                 f"the post-edit verification command{filtered_note} only ran a filtered/subset check"
             )
+        elif state["last_verify_masked"]:
+            masked_note = (
+                f" (`{state['last_masked_command']}`)" if state["last_masked_command"] else ""
+            )
+            reasons.append(
+                f"the post-edit verification command{masked_note} may mask its exit code via a pipeline or separator"
+            )
         if state["dirty_files"]:
             preview = ", ".join(state["dirty_files"][:5])
             extra = (
@@ -1414,6 +1510,10 @@ def make_finish_verification_hook(
             if state["last_verify_filtered"]:
                 reasons.append(
                     f"modified file(s) [{preview}{extra}] still require an unfiltered verification run"
+                )
+            elif state["last_verify_masked"]:
+                reasons.append(
+                    f"modified file(s) [{preview}{extra}] still require an unmasked verification exit code"
                 )
             else:
                 reasons.append(
@@ -1428,6 +1528,11 @@ def make_finish_verification_hook(
             guidance = (
                 "Run an unfiltered test suite or package check (without test-selection filters) "
                 "and confirm it exits 0 before calling `finish`."
+            )
+        elif state["last_verify_masked"] and not state["last_verify_failed"]:
+            guidance = (
+                "Re-run the verification command with `set -o pipefail` (or without piping/chaining "
+                "`;`/`||`) and confirm it exits 0 before calling `finish`."
             )
         else:
             guidance = (

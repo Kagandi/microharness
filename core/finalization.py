@@ -162,6 +162,24 @@ def write_run_patch(
     return str(patch_file)
 
 
+def write_run_verifier_log(
+    eval_result: EvalResult | None,
+    run_dir: Path,
+    *,
+    verbose: bool = True,
+) -> str | None:
+    """Persists raw evaluator output under ``<run_dir>/logs/verifier.log`` when provided."""
+    if eval_result is None or not eval_result.raw_output:
+        return None
+    logs_dir = run_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    verifier_log = logs_dir / "verifier.log"
+    verifier_log.write_text(eval_result.raw_output, encoding="utf-8")
+    if verbose:
+        print(f"📝 Verifier log saved to: {verifier_log}")
+    return str(verifier_log)
+
+
 def snapshot_subagent_usage(
     subagent_tool: Any,
 ) -> tuple[int, TokenUsage | None, float | None]:
@@ -283,6 +301,7 @@ def finalize_run_result(
     total_steps = len(tracer.steps)
     reported_steps = total_steps if total_steps_override is None else total_steps_override
     patch_path = write_run_patch(patch_diff, run_dir, verbose=verbose)
+    write_run_verifier_log(eval_result, run_dir, verbose=verbose)
     if snapshot_workspace:
         # Durable checkpoint of the workspace exactly as the run left it
         # (including gitignored files patch.diff cannot represent), so a

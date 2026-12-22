@@ -159,6 +159,58 @@ class TestHarborBenchmark(unittest.TestCase):
             self.assertEqual(res.score, 1.0)
             self.assertIn("PASSED ✅", res.feedback)
 
+    def test_harbor_evaluator_preserves_full_raw_output_and_writes_verifier_log(self):
+        """Invariant: HarborEvaluator retains full untruncated verifier output in raw_output and write_run_verifier_log persists it under logs/verifier.log."""
+        from core.finalization import write_run_verifier_log
+        from core.types import EvalResult
+
+        long_output = "HEADER_START\n" + ("x" * 12000) + "\nTAIL_SENTINEL_124\n"
+
+        class FakeContainerEnv:
+            container_name = "fake_harbor"
+            is_running = True
+
+            def execute_bash(self, command: str, timeout: float = 30.0) -> tuple[int, str]:
+                if "bash /tests/test.sh" in command:
+                    return 124, long_output
+                if "/logs/verifier/reward.json" in command:
+                    return 0, ""
+                return 0, ""
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = Path(tmpdir)
+            evaluator = HarborEvaluator(task_dir=td, base_commit="HEAD")
+            res = evaluator.evaluate(FakeContainerEnv(), steps=[])
+
+            self.assertFalse(res.passed)
+            self.assertEqual(res.score, 0.0)
+            self.assertIsNotNone(res.raw_output)
+            assert res.raw_output is not None
+            self.assertIn("exit_code=124", res.raw_output)
+            self.assertIn("reward_json=(missing)", res.raw_output)
+            self.assertIn("HEADER_START", res.raw_output)
+            self.assertIn("TAIL_SENTINEL_124", res.raw_output)
+            self.assertGreater(len(res.raw_output), len(res.feedback))
+
+            run_dir = td / "run"
+            run_dir.mkdir()
+            saved = write_run_verifier_log(res, run_dir, verbose=False)
+            self.assertEqual(saved, str(run_dir / "logs" / "verifier.log"))
+            self.assertEqual((run_dir / "logs" / "verifier.log").read_text(), res.raw_output)
+
+            # Negative case: no raw_output -> no log directory created.
+            empty_dir = td / "empty"
+            empty_dir.mkdir()
+            self.assertIsNone(write_run_verifier_log(None, empty_dir, verbose=False))
+            self.assertIsNone(
+                write_run_verifier_log(
+                    EvalResult(passed=True, score=1.0, feedback="ok"),
+                    empty_dir,
+                    verbose=False,
+                )
+            )
+            self.assertFalse((empty_dir / "logs").exists())
+
     def test_load_harbor_task_parses_network_mode(self):
         """Invariant: task.toml [agent].network_mode='no-network' enforces docker_network='none' and disables network tools."""
         with tempfile.TemporaryDirectory() as tmpdir:
