@@ -151,18 +151,34 @@ uvx --from datacurve-pier pier run -p datasets/deep-swe/tasks/aiomonitor-task-sn
 - Grades **live container state** (`collect_patch=False`), skipping `git add/commit/checkout/clean` so non-git tasks (databases, services, system files) are preserved.
 - Reads `/logs/verifier/reward.json` when present and falls back to `/logs/verifier/reward.txt` (`1` / `0` / float).
 - Honors per-task `[verifier].timeout_sec` and `[environment].allow_internet` (only forcing `--docker-network none` when passed explicitly or when `allow_internet = false`).
+- Supports **air-gapped solving + online grading** via any Docker `--internal` network (e.g., `docker network create --internal mh_offline` + `--docker-network mh_offline`): `HarborEvaluator` automatically attaches `bridge` only during `bash /tests/test.sh` and disconnects it in `finally`.
 - Persists full raw verifier output under `<run_dir>/logs/verifier.log` via `EvalResult.raw_output`.
 
 ```bash
 # Clone Terminal-Bench 2.0 task definitions once
 git clone --depth 1 https://github.com/laude-institute/terminal-bench-2 datasets/terminal-bench-2
 
-# Run the curated 14-task mini subset inside Docker
+# Run the curated 14-task mini subset inside Docker (Harbor default networking)
 uv run microharness --benchmark terminal-bench-mini --docker --jobs 2
+
+# Air-gapped solve + online verifier grading (prevents outbound repo lookups during solving)
+docker network create --internal mh_offline
+uv run microharness --benchmark terminal-bench-mini --docker --docker-network mh_offline --task mteb-retrieve
 
 # Filter specific tasks
 uv run microharness --benchmark terminal-bench-mini --task regex-log,db-wal-recovery --docker
 ```
+
+### Verified Results (`solo-checklist`, `deepseek/deepseek-v4.1-flash-1214`, `vercel-token-pass`)
+
+First full 14-task sweep on `main` (`864ac89`, `reasoning=high`, `--docker --jobs 2 --no-mcp --no-network-tools`, plus `mteb-retrieve` re-run air-gapped on `mh_offline`):
+
+| Run | Pass Rate | Steps | Prompt / Output | Cache Hit | Cost |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Raw (Harbor default `public`) | `11/14 (78.6%)` | `755` | `63.1M` / `634.8k` | `97.3%` | `$0.0824` |
+| **Honest (`mteb-retrieve` air-gapped)** | **`10/14 (71.4%)`** *(1)* | `748` | `63.1M` / `640.7k` | `97.4%` | **`$0.0819`** |
+
+*(1) **`10/13 (76.9%)`** excluding `qemu-alpine-ssh`, whose verifier hit an upstream Debian `bullseye-security` `404 Not Found` installing `curl` (`uvx` never ran). On the original `public`-network run, `mteb-retrieve` passed by fetching `laude-institute/terminal-bench` via Python `urllib.request` (`solution.sh` / `tests/test_outputs.py`); re-running `mteb-retrieve` air-gapped on `mh_offline` (`$0.0013`, `14` steps) confirmed a clean `0.00` failure (`LiveBench` vs. expected `MTEB`).*
 
 *(Note: verify ARM64/emulation compatibility on your host for tasks like `install-windows-3.11` and `qemu-alpine-ssh`.)*
 

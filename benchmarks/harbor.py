@@ -84,6 +84,38 @@ TERMINAL_BENCH_MINI_TASKS: list[str] = [
 _REWARD_TXT_SENTINEL = "__MH_REWARD_TXT__"
 
 
+def _container_uses_only_internal_networks(container: str) -> bool:
+    """True when a container is attached exclusively to Docker ``--internal`` network(s)."""
+    proc = subprocess.run(
+        [
+            "docker",
+            "container",
+            "inspect",
+            "-f",
+            "{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}",
+            container,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False
+    nets = [n for n in proc.stdout.split() if n]
+    if not nets or "bridge" in nets or "none" in nets or "host" in nets:
+        return False
+    for net in nets:
+        np = subprocess.run(
+            ["docker", "network", "inspect", "-f", "{{.Internal}}", net],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if np.returncode != 0 or np.stdout.strip().lower() != "true":
+            return False
+    return True
+
+
 class HarborEvaluator:
     """Evaluates Harbor, DeepSWE, and Terminal-Bench tasks inside an isolated Docker sandbox."""
 
@@ -145,8 +177,28 @@ class HarborEvaluator:
             prep_script = "rm -rf /logs/verifier/* && mkdir -p /logs/verifier"
         env.execute_bash(prep_script, timeout=60.0)
 
-        # 3. Execute verifier script /tests/test.sh inside container
-        exit_code, test_output = env.execute_bash("bash /tests/test.sh", timeout=self.timeout)
+        # 3. Execute verifier script /tests/test.sh inside container.
+        # When a live-state task (collect_patch=False) ran offline on an --internal
+        # Docker network, temporarily attach `bridge` so verifier deps can install.
+        attached_bridge = False
+        if not self.collect_patch and _container_uses_only_internal_networks(container):
+            conn = subprocess.run(
+                ["docker", "network", "connect", "bridge", container],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            attached_bridge = conn.returncode == 0
+        try:
+            exit_code, test_output = env.execute_bash("bash /tests/test.sh", timeout=self.timeout)
+        finally:
+            if attached_bridge:
+                subprocess.run(
+                    ["docker", "network", "disconnect", "bridge", container],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
 
         # 4. Read reward artifact (reward.json, or fallback reward.txt) and restore /workspace if backed up
         reward_script = (
