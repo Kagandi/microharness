@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+- **Published `v0.9.0` 15-task `solo-checklist` DeepSWE-mini benchmark (`docs/benchmarks.md`, `docs/assets/deepswe_progression.svg`):** Added the full 15-task `tp-deepseek-v4.1-flash-1214-solo-checklist` cohort (`9/15`, `60.00%`, `0.9196` mean score, `1,442` steps, `97.5%` cache hit, **`$0.1959` total / `$0.0218/pass`** on `vercel-token-pass`), regenerated the progression SVG chart, and expanded the Issue #159 case study with the 15-task paired McNemar comparison (`p = 1.0000` vs. `solo`, `p = 0.6250` vs. `skilled-solo`), `rest11` parallel-batch/sidecar telemetry (`99` batches up to `max_batch=6`, `11/11` `meta.json`), and exact `experiments export` reproduction command (#149).
+
 ## [0.9.0] - 2026-12-21
 
 ### Changed
