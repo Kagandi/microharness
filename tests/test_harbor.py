@@ -354,6 +354,43 @@ class TestHarborBenchmark(unittest.TestCase):
                 override_tasks = mock_run.call_args.kwargs["tasks"]
             self.assertEqual(override_tasks[0][0].docker_network, "none")
 
+    def test_harbor_evaluator_reconnects_bridge_for_internal_network_verifier(self):
+        """Invariant: collect_patch=False attaches bridge during test.sh only for internal-only containers and always disconnects afterward."""
+        from subprocess import CompletedProcess
+        from unittest.mock import patch
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(list(cmd))
+            if cmd[:3] == ["docker", "container", "inspect"]:
+                return CompletedProcess(cmd, 0, stdout="mh_offline \n", stderr="")
+            if cmd[:3] == ["docker", "network", "inspect"]:
+                return CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+            return CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        class FailingVerifyEnv:
+            container_name = "tb_offline"
+            is_running = True
+
+            def execute_bash(self, command: str, timeout: float = 30.0) -> tuple[int, str]:
+                if "bash /tests/test.sh" in command:
+                    raise RuntimeError("boom")
+                return 0, ""
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ev = HarborEvaluator(task_dir=Path(tmpdir), base_commit="HEAD", collect_patch=False)
+            with patch("benchmarks.harbor.subprocess.run", side_effect=fake_run):
+                with self.assertRaises(RuntimeError):
+                    ev.evaluate(FailingVerifyEnv(), steps=[])
+
+        self.assertIn(["docker", "network", "connect", "bridge", "tb_offline"], calls)
+        self.assertIn(["docker", "network", "disconnect", "bridge", "tb_offline"], calls)
+        self.assertLess(
+            calls.index(["docker", "network", "connect", "bridge", "tb_offline"]),
+            calls.index(["docker", "network", "disconnect", "bridge", "tb_offline"]),
+        )
+
     def test_load_harbor_task_parses_network_mode(self):
         """Invariant: task.toml [agent].network_mode='no-network' enforces docker_network='none' and disables network tools."""
         with tempfile.TemporaryDirectory() as tmpdir:
