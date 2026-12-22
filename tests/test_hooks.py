@@ -509,560 +509,49 @@ class TestGenericHooks(unittest.TestCase):
         self.assertEqual(cycle_trace["steps"][4]["tool_results"][0]["exit_code"], 1)
         self.assertEqual(cycle_trace["steps"][6]["tool_results"][0]["exit_code"], 0)
 
-    def test_finish_verification_gate_ignores_non_verification_bash_commands(self):
-        """Invariant: git housekeeping and inspection bash commands never clear dirty_files or mark verify failed."""
-        from core.hooks import FINISH_VERIFICATION_HOOK_NAME
-
-        script = [
-            (
-                "Edit code",
-                [
-                    ToolCall(
-                        id="w1",
-                        name="write_file",
-                        arguments={"path": "mod.py", "content": "x = 42\n"},
-                    )
-                ],
-            ),
-            (
-                "Git commit without tests",
-                [
-                    ToolCall(
-                        id="b1",
-                        name="bash",
-                        arguments={"command": "git status --short && ls -la && echo done"},
-                    )
-                ],
-            ),
-            (
-                "Premature finish after git/ls",
-                [ToolCall(id="f1", name="finish", arguments={"summary": "committed"})],
-            ),
-            (
-                "Failing grep should not count as verify failure",
-                [
-                    ToolCall(
-                        id="b2",
-                        name="bash",
-                        arguments={"command": "grep -q NONEXISTENT mod.py"},
-                    )
-                ],
-            ),
-            (
-                "Compound test + git status clears gate",
-                [
-                    ToolCall(
-                        id="b3",
-                        name="bash",
-                        arguments={"command": "python -c 'import mod' && git status --short"},
-                    )
-                ],
-            ),
-            ("Final finish", [ToolCall(id="f2", name="finish", arguments={"summary": "verified"})]),
-        ]
-        harness = Harness(
-            model=MockModel(script),
-            workspace_dir=self.workspace,
-            global_dir=self.global_dir,
-            runs_dir=self.runs_dir,
-            sandbox=False,
-            verbose=False,
-            finish_verification_gate=True,
-            require_finish_tool=True,
-        )
-        self.assertIn(FINISH_VERIFICATION_HOOK_NAME, harness.hooks)
-        res = harness.run(Task(id="non_verify_ignored", instruction="Fix mod.py", max_steps=10))
-        self.assertEqual(res.finish_reason, "completed")
-        self.assertEqual(res.total_steps, 6)
-
-        trace = json.loads(Path(res.trace_path).read_text(encoding="utf-8"))
-        # Step 3 finish must still be blocked because git status/ls did not clear dirty_files
-        self.assertEqual(trace["steps"][2]["tool_results"][0]["exit_code"], 1)
-        self.assertIn("mod.py", trace["steps"][2]["tool_results"][0]["output"])
-        # Step 5 compound command clears the gate so step 6 finish succeeds
-        self.assertEqual(trace["steps"][5]["tool_results"][0]["exit_code"], 0)
-
-    def test_finish_gate_filtered_command_detection_rules(self):
-        """Invariant: declarative finish_gate_filter_rules detect subset/filter commands across runners without false positives on unfiltered runs."""
-        from core.hooks import _is_filtered_verification_command
-
-        filtered_cases = [
-            "pytest -k test_foo",
-            "pytest -k=test_foo",
-            "pytest -ktest_foo",
-            "uv run --frozen pytest -k 'test_a or test_b'",
-            "python3 -m pytest tests/test_hooks.py::TestHooks::test_one",
-            "pytest --lf",
-            "pytest --last-failed",
-            "uv run ruff check . && uv run pytest -k test_foo",
-            "pytest -k test_foo | tee test.log",
-            "pytest -k test_foo || pytest",
-            "GOWORK=off go test ./cmd/prometheus/ -run 'TestFeaturesAPI|TestReload' -count=1",
-            "go test -run=TestFeaturesAPI ./...",
-            "python -m unittest tests.test_hooks.TestHooks.test_one",
-            "python3 -m unittest test_hooks",
-            "python -m unittest -k test_one",
-            "python -m unittest discover -k test_one",
-            "stestr run tests.test_foo",
-            "stestr run tests.test_foo 2>&1",
-            'pytest -k "a>b"',
-            "stestr run --failing",
-            "stestr last",
-            "stestr -c /tmp/stestr.conf last",
-            "cargo test my_filter",
-            "cargo test -p my_crate my_filter",
-            "cargo test -- my_filter",
-            "cargo +nightly test -- --exact my_filter",
-            'jest -t "renders"',
-            'npx vitest run -t "renders"',
-            "vitest --testNamePattern=renders",
-            'npm test -- -t "renders"',
-            "tox -e py311 -- -k test_foo",
-            "tox -e py311 -- tests/test_a.py::test_b",
-        ]
-        for cmd in filtered_cases:
-            with self.subTest(filtered=cmd):
-                self.assertTrue(_is_filtered_verification_command(cmd))
-
-        unfiltered_cases = [
-            "pytest",
-            "uv run pytest",
-            "pytest tests/test_hooks.py",
-            "pytest -x --maxfail=1 -o filterwarnings=ignore",
-            "python app.py",
-            "go test ./cmd/prometheus/ -count=1",
-            "go test ./util/reloadstatus/... ./web/api/v1/ ./web/ -count=1",
-            "go test ./...",
-            "python -m unittest",
-            "python -m unittest discover",
-            "python -m unittest discover -s tests -p 'test_*.py'",
-            "python -m unittest discover tests",
-            "python -m unittest tests/test_hooks.py",
-            "stestr run",
-            "stestr run --concurrency 4",
-            "timeout 900 stestr run 2>&1",
-            "stestr run >/dev/null 2>&1",
-            "go test ./... > /tmp/test.log 2>&1",
-            "cargo test -- --nocapture 2>&1",
-            "python -m unittest discover 2>&1",
-            "cargo test",
-            "cargo test --workspace",
-            "cargo test -p my_crate",
-            "cargo test -- --nocapture",
-            "jest",
-            "npx vitest run",
-            "npm test",
-            "tox -e py311 -- tests/test_hooks.py",
-            "git status --short",
-            "grep -q NONEXISTENT mod.py",
-        ]
-        for cmd in unfiltered_cases:
-            with self.subTest(unfiltered=cmd):
-                self.assertFalse(_is_filtered_verification_command(cmd))
-
-    def test_finish_gate_masked_verification_exit_code_detection(self):
-        """Invariant: verification commands whose exit code is masked by pipes without pipefail or trailing separators do not clear dirty_files."""
-        from core.hooks import (
-            FINISH_VERIFICATION_HOOK_NAME,
-            POST_TOOL,
-            PRE_TOOL,
-            HookContext,
-            _has_masked_verification_exit_code,
-            make_finish_verification_hook,
-        )
-
-        masked_cases = [
-            "pytest | tail -20",
-            "pytest | tee test.log",
-            "cd /workspace && go test ./... 2>&1 | tail -10 && git status",
-            "go test ./... 2>&1 | head -5; git log -1",
-            "pytest; echo done",
-            "pytest || true",
-            "set -o pipefail; pytest | tail -20; echo done",
-            "set -o pipefail && set +o pipefail && pytest | tail -20",
-            "pytest\necho done",
-        ]
-        for cmd in masked_cases:
-            with self.subTest(masked=cmd):
-                self.assertTrue(_has_masked_verification_exit_code(cmd))
-
-        unmasked_cases = [
-            "pytest",
-            "pytest && git status",
-            "set -o pipefail && pytest | tail -20",
-            "set -euo pipefail; pytest | tail -20 && git status",
-            "timeout 900 stestr run 2>&1",
-            "git status | head -20; echo done",
-        ]
-        for cmd in unmasked_cases:
-            with self.subTest(unmasked=cmd):
-                self.assertFalse(_has_masked_verification_exit_code(cmd))
-
-        hook = make_finish_verification_hook(max_blocks=1)
-        state: dict[str, object] = {}
-
-        # Edit a file.
-        hook.run(
-            HookContext(
-                event=POST_TOOL,
-                tool_name="edit_file",
-                modifies_files=True,
-                path="app.py",
-                exit_code=0,
-                state=state,
-            )
-        )
-        # Masked exit_code=0 verification leaves dirty_files uncleared and blocks finish.
-        hook.run(
-            HookContext(
-                event=POST_TOOL,
-                tool_name="bash",
-                tool_args={"command": "pytest | tail -10"},
-                exit_code=0,
-                state=state,
-            )
-        )
-        decision = hook.run(HookContext(event=PRE_TOOL, tool_name="finish", state=state))
-        self.assertIsNotNone(decision)
-        assert decision is not None
-        self.assertTrue(decision.block)
-        self.assertIn("set -o pipefail", decision.message)
-        hook_state = state[FINISH_VERIFICATION_HOOK_NAME]
-        assert isinstance(hook_state, dict)
-        self.assertEqual(hook_state["dirty_files"], ["app.py"])
-
-        # Explicit pipefail verification clears dirty_files and allows finish cleanly.
-        hook.run(
-            HookContext(
-                event=POST_TOOL,
-                tool_name="bash",
-                tool_args={"command": "set -o pipefail && pytest | tail -10"},
-                exit_code=0,
-                state=state,
-            )
-        )
-        self.assertEqual(hook_state["dirty_files"], [])
-        self.assertIsNone(hook.run(HookContext(event=PRE_TOOL, tool_name="finish", state=state)))
-
-        # Non-zero exit code reports failure, not masked.
-        hook.run(
-            HookContext(
-                event=POST_TOOL,
-                tool_name="bash",
-                tool_args={"command": "pytest | tail -10"},
-                exit_code=1,
-                state=state,
-            )
-        )
-        self.assertTrue(hook_state["last_verify_failed"])
-        self.assertFalse(hook_state["last_verify_masked"])
-
-    def test_finish_verification_gate_enforces_unfiltered_when_enabled(self):
-        """Invariant: finish_gate_require_unfiltered keeps dirty_files uncleared after filtered passes, emits an actionable block message, and allows opt-out."""
+    def test_finish_verification_gate_explicit_verify_command_pattern(self):
+        """Invariant: finish_verification_gate uses verify_command_pattern verbatim (no shell parsing) to decide which bash commands count as verification."""
         from core.hooks import FINISH_VERIFICATION_HOOK_NAME, make_finish_verification_hook
-        from main import _build_arg_parser, _resolve_cli_context
 
-        with self.assertRaises(ValueError):
-            make_finish_verification_hook(require_unfiltered="yes")  # type: ignore[arg-type]
-
-        # 1. Filtered pass keeps dirty_files uncleared and blocks finish until unfiltered run passes.
-        (self.workspace / "test_app.py").write_text(
-            "import unittest\n\n"
-            "class TestApp(unittest.TestCase):\n"
-            "    def test_ok(self):\n"
-            "        self.assertEqual(1, 1)\n"
-            "    def test_other(self):\n"
-            "        self.assertEqual(2, 2)\n",
-            encoding="utf-8",
+        hook = make_finish_verification_hook(
+            max_blocks=1,
+            verify_command_pattern=r"\bunittest\b",
         )
-        strict_script = [
-            (
-                "Edit code",
-                [
-                    ToolCall(
-                        id="w1",
-                        name="write_file",
-                        arguments={"path": "app.py", "content": "def ok():\n    return 1\n"},
-                    )
-                ],
-            ),
-            (
-                "Run filtered test",
-                [
-                    ToolCall(
-                        id="b1",
-                        name="bash",
-                        arguments={"command": "python -m unittest test_app.TestApp.test_ok"},
-                    )
-                ],
-            ),
-            (
-                "VCS check does not clear filtered state",
-                [ToolCall(id="b2", name="bash", arguments={"command": "git status --short"})],
-            ),
-            (
-                "Premature finish after filtered check",
-                [ToolCall(id="f1", name="finish", arguments={"summary": "Subset passed."})],
-            ),
-            (
-                "Run unfiltered check",
-                [ToolCall(id="b3", name="bash", arguments={"command": "python -m unittest"})],
-            ),
-            (
-                "Final finish",
-                [ToolCall(id="f2", name="finish", arguments={"summary": "All tests passed."})],
-            ),
-        ]
-        strict_harness = Harness(
-            model=MockModel(strict_script),
-            workspace_dir=self.workspace,
-            global_dir=self.global_dir,
-            runs_dir=self.runs_dir,
-            sandbox=False,
-            verbose=False,
-            finish_verification_gate=True,
-            finish_gate_require_unfiltered=True,
-            require_finish_tool=True,
-        )
-        self.assertTrue(strict_harness.finish_gate_require_unfiltered)
-        strict_res = strict_harness.run(
-            Task(id="strict_unfiltered", instruction="Fix app.py", max_steps=10)
-        )
-        self.assertEqual(strict_res.finish_reason, "completed")
-        self.assertEqual(strict_res.total_steps, 6)
-
-        strict_trace = json.loads(Path(strict_res.trace_path).read_text(encoding="utf-8"))
-        # Step 4 finish must be blocked with the filtered command and file name in the message.
-        step4_res = strict_trace["steps"][3]["tool_results"][0]
-        self.assertEqual(step4_res["exit_code"], 1)
-        self.assertIn("[Verification gate]", step4_res["output"])
-        self.assertIn("python -m unittest test_app.TestApp.test_ok", step4_res["output"])
-        self.assertIn("filtered/subset check", step4_res["output"])
-        self.assertIn("app.py", step4_res["output"])
-        self.assertIn("unfiltered", step4_res["output"])
-        # Step 6 finish succeeds after unfiltered `python -m unittest` ran at step 5.
-        self.assertEqual(strict_trace["steps"][5]["tool_results"][0]["exit_code"], 0)
-
-        # 2. Default finish_gate_require_unfiltered=False allows filtered check to clear dirty_files.
-        lenient_script = [
-            (
-                "Edit",
-                [
-                    ToolCall(
-                        id="w1",
-                        name="write_file",
-                        arguments={"path": "lenient.py", "content": "x = 1\n"},
-                    )
-                ],
-            ),
-            (
-                "Filtered check",
-                [
-                    ToolCall(
-                        id="b1",
-                        name="bash",
-                        arguments={"command": "python -m unittest -k test_ok"},
-                    )
-                ],
-            ),
-            ("Finish", [ToolCall(id="f1", name="finish", arguments={"summary": "Done"})]),
-        ]
-        lenient_harness = Harness(
-            model=MockModel(lenient_script),
-            workspace_dir=self.workspace,
-            global_dir=self.global_dir,
-            runs_dir=self.runs_dir,
-            sandbox=False,
-            verbose=False,
-            finish_verification_gate=True,
-            require_finish_tool=True,
-        )
-        self.assertFalse(lenient_harness.finish_gate_require_unfiltered)
-        lenient_res = lenient_harness.run(
-            Task(id="lenient_filtered", instruction="Fix lenient.py", max_steps=6)
-        )
-        self.assertEqual(lenient_res.finish_reason, "completed")
-        self.assertEqual(lenient_res.total_steps, 3)
-
-        # 3. Extra filtered run AFTER an unfiltered pass (no new edits) does not block finish.
-        post_clean_script = [
-            (
-                "Edit",
-                [
-                    ToolCall(
-                        id="w1",
-                        name="write_file",
-                        arguments={"path": "clean.py", "content": "x = 1\n"},
-                    )
-                ],
-            ),
-            (
-                "Unfiltered check",
-                [ToolCall(id="b1", name="bash", arguments={"command": "python -c 'print(1)'"})],
-            ),
-            (
-                "Follow-up filtered spot check",
-                [
-                    ToolCall(
-                        id="b2",
-                        name="bash",
-                        arguments={"command": "python -m unittest -k test_ok"},
-                    )
-                ],
-            ),
-            ("Finish", [ToolCall(id="f1", name="finish", arguments={"summary": "Done"})]),
-        ]
-        post_clean_harness = Harness(
-            model=MockModel(post_clean_script),
-            workspace_dir=self.workspace,
-            global_dir=self.global_dir,
-            runs_dir=self.runs_dir,
-            sandbox=False,
-            verbose=False,
-            finish_verification_gate=True,
-            finish_gate_require_unfiltered=True,
-            require_finish_tool=True,
-        )
-        post_clean_res = post_clean_harness.run(
-            Task(id="post_clean_filtered", instruction="Fix clean.py", max_steps=6)
-        )
-        self.assertEqual(post_clean_res.finish_reason, "completed")
-        self.assertEqual(post_clean_res.total_steps, 4)
-
-        # 4. Failing unfiltered check after filtered pass clears filtered marker and reports exit code.
-        fail_after_filtered = [
-            (
-                "Edit",
-                [
-                    ToolCall(
-                        id="w1",
-                        name="write_file",
-                        arguments={"path": "broken.py", "content": "x = 1\n"},
-                    )
-                ],
-            ),
-            (
-                "Filtered pass",
-                [
-                    ToolCall(
-                        id="b1",
-                        name="bash",
-                        arguments={"command": "python -m unittest -k test_ok"},
-                    )
-                ],
-            ),
-            (
-                "Unfiltered failure",
-                [
-                    ToolCall(
-                        id="b2",
-                        name="bash",
-                        arguments={"command": 'python -c "raise SystemExit(2)"'},
-                    )
-                ],
-            ),
-            ("Finish", [ToolCall(id="f1", name="finish", arguments={"summary": "Try finish"})]),
-        ]
-        fail_harness = Harness(
-            model=MockModel(fail_after_filtered),
-            workspace_dir=self.workspace,
-            global_dir=self.global_dir,
-            runs_dir=self.runs_dir,
-            sandbox=False,
-            verbose=False,
-            finish_verification_gate=True,
-            finish_gate_require_unfiltered=True,
-            require_finish_tool=True,
-        )
-        fail_res = fail_harness.run(Task(id="fail_after_filtered", instruction="Fix", max_steps=5))
-        self.assertEqual(fail_res.finish_reason, "max_steps_exceeded")
-        fail_trace = json.loads(Path(fail_res.trace_path).read_text(encoding="utf-8"))
-        step4_out = fail_trace["steps"][3]["tool_results"][0]["output"]
-        self.assertEqual(fail_trace["steps"][3]["tool_results"][0]["exit_code"], 1)
-        self.assertIn("exited with code 2", step4_out)
-        self.assertNotIn("filtered/subset check", step4_out)
-
-        # 5. CLI flag --finish-gate-require-unfiltered / --no-finish-gate-require-unfiltered and custom filter_rules wire through.
-        parser = _build_arg_parser()
-        args = parser.parse_args(
-            [
-                "--finish-gate",
-                "--finish-gate-require-unfiltered",
-                "--dir",
-                str(self.workspace),
-                "--global-dir",
-                str(self.global_dir),
-            ]
-        )
-        cli_harness = _resolve_cli_context(args).harness()
-        self.assertTrue(cli_harness.finish_verification_gate)
-        self.assertTrue(cli_harness.finish_gate_require_unfiltered)
-
-        no_unfiltered_args = parser.parse_args(
-            [
-                "--finish-gate",
-                "--no-finish-gate-require-unfiltered",
-                "--dir",
-                str(self.workspace),
-                "--global-dir",
-                str(self.global_dir),
-            ]
-        )
-        no_unfiltered_harness = _resolve_cli_context(no_unfiltered_args).harness()
-        self.assertTrue(no_unfiltered_harness.finish_verification_gate)
-        self.assertFalse(no_unfiltered_harness.finish_gate_require_unfiltered)
-
-        runner_path = self.workspace / "myrunner"
-        runner_path.write_text(
-            "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8"
-        )
-        runner_path.chmod(0o755)
-        (self.workspace / ".microharness").mkdir(exist_ok=True)
-        (self.workspace / ".microharness" / "config.json").write_text(
-            json.dumps(
-                {
-                    "hooks": {
-                        "pre_tool": [
-                            {
-                                "name": FINISH_VERIFICATION_HOOK_NAME,
-                                "require_unfiltered": True,
-                                "filter_rules": [
-                                    {"command": ["myrunner"], "filter_flags": ["--only"]}
-                                ],
-                            }
-                        ]
-                    }
-                }
-            ),
-            encoding="utf-8",
-        )
-        custom_harness = Harness(
+        harness = Harness(
             model=MockModel(
                 [
                     (
-                        "Edit",
+                        "Edit code",
                         [
                             ToolCall(
                                 id="w1",
                                 name="write_file",
-                                arguments={"path": "c.py", "content": "1\n"},
+                                arguments={"path": "mod.py", "content": "x = 42\n"},
                             )
                         ],
                     ),
                     (
-                        "Custom filtered",
+                        "Unrelated bash command does not clear gate",
+                        [ToolCall(id="b1", name="bash", arguments={"command": "echo ok"})],
+                    ),
+                    (
+                        "Premature finish blocked",
+                        [ToolCall(id="f1", name="finish", arguments={"summary": "done"})],
+                    ),
+                    (
+                        "Matching verify command clears gate",
                         [
                             ToolCall(
-                                id="b1", name="bash", arguments={"command": "./myrunner --only a"}
+                                id="b2",
+                                name="bash",
+                                arguments={"command": "python -m unittest --help"},
                             )
                         ],
                     ),
-                    ("Finish", [ToolCall(id="f1", name="finish", arguments={"summary": "Try"})]),
                     (
-                        "Custom unfiltered",
-                        [ToolCall(id="b2", name="bash", arguments={"command": "./myrunner"})],
+                        "Final finish allowed",
+                        [ToolCall(id="f2", name="finish", arguments={"summary": "verified"})],
                     ),
-                    ("Done", [ToolCall(id="f2", name="finish", arguments={"summary": "Done"})]),
                 ]
             ),
             workspace_dir=self.workspace,
@@ -1070,15 +559,18 @@ class TestGenericHooks(unittest.TestCase):
             runs_dir=self.runs_dir,
             sandbox=False,
             verbose=False,
+            include_default_hooks=False,
+            hooks=[hook],
             require_finish_tool=True,
         )
-        custom_res = custom_harness.run(Task(id="custom_rule", instruction="Fix c.py", max_steps=8))
-        self.assertEqual(custom_res.finish_reason, "completed")
-        self.assertEqual(custom_res.total_steps, 5)
-        custom_trace = json.loads(Path(custom_res.trace_path).read_text(encoding="utf-8"))
-        self.assertEqual(custom_trace["steps"][2]["tool_results"][0]["exit_code"], 1)
-        self.assertIn("./myrunner --only a", custom_trace["steps"][2]["tool_results"][0]["output"])
-        self.assertEqual(custom_trace["steps"][4]["tool_results"][0]["exit_code"], 0)
+        self.assertIn(FINISH_VERIFICATION_HOOK_NAME, harness.hooks)
+        res = harness.run(Task(id="explicit_pattern", instruction="Fix mod.py", max_steps=10))
+        self.assertEqual(res.finish_reason, "completed")
+        self.assertEqual(res.total_steps, 5)
+        trace = json.loads(Path(res.trace_path).read_text(encoding="utf-8"))
+        self.assertEqual(trace["steps"][2]["tool_results"][0]["exit_code"], 1)
+        self.assertIn("mod.py", trace["steps"][2]["tool_results"][0]["output"])
+        self.assertEqual(trace["steps"][4]["tool_results"][0]["exit_code"], 0)
 
     def test_finish_review_gate_blocks_until_blind_review_and_again_after_post_review_edits(self):
         """Invariant: finish_review_gate blocks finish after edits until a successful

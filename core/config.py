@@ -422,11 +422,6 @@ _SCALAR_SETTING_SPECS: tuple[_SettingSpec, ...] = (
     ),
     _SettingSpec("include_default_hooks", _coerce_bool, default=True),
     _SettingSpec("finish_verification_gate", _coerce_bool, default_key="finish_verification_gate"),
-    _SettingSpec(
-        "finish_gate_require_unfiltered",
-        _coerce_bool,
-        default_key="finish_gate_require_unfiltered",
-    ),
     _SettingSpec("finish_review_gate", _coerce_bool, default_key="finish_review_gate"),
     _SettingSpec("finish_review_gate_model", _coerce_optional_stripped_str),
     _SettingSpec("finish_review_gate_effort", str, normalizer=normalize_reasoning_effort),
@@ -643,7 +638,6 @@ class HarnessConfig:
     disabled_hooks: Sequence[str] | None = None
     include_default_hooks: bool | None = None
     finish_verification_gate: bool | None = None
-    finish_gate_require_unfiltered: bool | None = None
     finish_review_gate: bool | None = None
     finish_review_gate_model: str | None = None
     finish_review_gate_effort: str | None = None
@@ -711,7 +705,6 @@ class ResolvedConfig:
     disabled_hooks: tuple[str, ...] = ()
     include_default_hooks: bool = True
     finish_verification_gate: bool = False
-    finish_gate_require_unfiltered: bool = False
     finish_review_gate: bool = False
     finish_review_gate_model: str | None = None
     finish_review_gate_effort: str | None = None

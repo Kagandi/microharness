@@ -53,7 +53,6 @@ _FRONTMATTER_BOOL_KEYS: frozenset[str] = frozenset(
         "disable_default_tools",
         "include_default_hooks",
         "finish_verification_gate",
-        "finish_gate_require_unfiltered",
         "finish_review_gate",
         "include_tool_docs",
         "include_inspection_tools",

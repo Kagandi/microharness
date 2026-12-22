@@ -206,7 +206,6 @@ uv run microharness --demo greeting
 | `--trust-project-tools` | Allow project-scoped `.microharness/tools/*.py`, `plugins/`, `mcp_servers`, and command hooks |
 | `--stream`, `--no-stream` | Enable or disable live SSE token streaming (default from config) |
 | `--finish-gate`, `--no-finish-gate` | Require passing verification after edits before `finish` (`finish_verification_gate`, default `false`) |
-| `--finish-gate-require-unfiltered`, `--no-finish-gate-require-unfiltered` | Require an unfiltered verification run (not subset filters like `pytest -k` or `go test -run`) to clear `finish_verification_gate` (`finish_gate_require_unfiltered`, default `false`) |
 | `--finish-review-gate`, `--no-finish-review-gate` | Require one blind `review-fix` subagent pass after edits before `finish` (`finish_review_gate`, default `false`) |
 | `--finish-review-gate-model MODEL`, `--finish-review-gate-effort LEVEL` | Model/effort the review gate asks the agent to use for `review-fix` (asymmetric cross-model review; default: inherit parent model) |
 | `--code-mode` | Enable standalone Python `code_mode` for batching local and plugin tools |
