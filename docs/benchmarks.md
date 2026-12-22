@@ -144,6 +144,30 @@ uvx --from datacurve-pier pier run -p datasets/deep-swe/tasks/aiomonitor-task-sn
 
 ---
 
+## Terminal-Bench Mini (`terminal-bench-mini`)
+
+`microharness` also supports the curated 14-task [`LocalLLaMA/terminal-bench-mini`](https://huggingface.co/datasets/LocalLLaMA/terminal-bench-mini) subset of **Terminal-Bench 2.0** (`harborframework/terminal-bench` / `laude-institute/terminal-bench-2`) via `HarborEvaluator`:
+
+- Grades **live container state** (`collect_patch=False`), skipping `git add/commit/checkout/clean` so non-git tasks (databases, services, system files) are preserved.
+- Reads `/logs/verifier/reward.json` when present and falls back to `/logs/verifier/reward.txt` (`1` / `0` / float).
+- Honors per-task `[verifier].timeout_sec` and `[environment].allow_internet` (only forcing `--docker-network none` when passed explicitly or when `allow_internet = false`).
+- Persists full raw verifier output under `<run_dir>/logs/verifier.log` via `EvalResult.raw_output`.
+
+```bash
+# Clone Terminal-Bench 2.0 task definitions once
+git clone --depth 1 https://github.com/laude-institute/terminal-bench-2 datasets/terminal-bench-2
+
+# Run the curated 14-task mini subset inside Docker
+uv run microharness --benchmark terminal-bench-mini --docker --jobs 2
+
+# Filter specific tasks
+uv run microharness --benchmark terminal-bench-mini --task regex-log,db-wal-recovery --docker
+```
+
+*(Note: verify ARM64/emulation compatibility on your host for tasks like `install-windows-3.11` and `qemu-alpine-ssh`.)*
+
+---
+
 ## Experiment Tracking (`microharness experiments`)
 
 Benchmark runs automatically upsert run-level summaries (`~/.microharness/experiments.csv`) and per-task outcomes (`~/.microharness/experiments_tasks.csv`) via `benchmarks/experiments.py` and `benchmarks/cli.py`, recording:

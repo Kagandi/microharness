@@ -187,7 +187,7 @@ class TestHarborBenchmark(unittest.TestCase):
             self.assertIsNotNone(res.raw_output)
             assert res.raw_output is not None
             self.assertIn("exit_code=124", res.raw_output)
-            self.assertIn("reward_json=(missing)", res.raw_output)
+            self.assertIn("reward=(missing)", res.raw_output)
             self.assertIn("HEADER_START", res.raw_output)
             self.assertIn("TAIL_SENTINEL_124", res.raw_output)
             self.assertGreater(len(res.raw_output), len(res.feedback))
@@ -210,6 +210,149 @@ class TestHarborBenchmark(unittest.TestCase):
                 )
             )
             self.assertFalse((empty_dir / "logs").exists())
+
+            self.assertFalse((empty_dir / "logs").exists())
+
+    def test_harbor_evaluator_collect_patch_false_and_reward_txt(self):
+        """Invariant: Terminal-Bench mode (collect_patch=False) skips git staging/reset and falls back to /logs/verifier/reward.txt while preserving reward.json precedence."""
+        import json
+
+        from benchmarks.harbor import (
+            TERMINAL_BENCH_MINI_TASKS,
+            get_terminal_bench_mini_suite,
+        )
+
+        # 1. reward.txt = 1 -> passed=True, score=1.0, and no git commit/checkout/clean ran.
+        seen_cmds: list[str] = []
+
+        class RewardTxtEnv:
+            container_name = "tb_container"
+            is_running = True
+
+            def __init__(self, reward_payload: str, exit_code: int = 0) -> None:
+                self.reward_payload = reward_payload
+                self.exit_code = exit_code
+
+            def execute_bash(self, command: str, timeout: float = 30.0) -> tuple[int, str]:
+                seen_cmds.append(command)
+                if "bash /tests/test.sh" in command:
+                    return self.exit_code, "pytest passed"
+                if "reward.txt" in command:
+                    return 0, self.reward_payload
+                return 0, ""
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = Path(tmpdir)
+            ev = HarborEvaluator(task_dir=td, base_commit="HEAD", collect_patch=False)
+
+            res_pass = ev.evaluate(RewardTxtEnv("__MH_REWARD_TXT__\n1\n"), steps=[])
+            self.assertTrue(res_pass.passed)
+            self.assertEqual(res_pass.score, 1.0)
+            self.assertIn("Reward: 1.00", res_pass.feedback)
+            self.assertNotIn("F2P:", res_pass.feedback)
+            self.assertTrue(
+                all("git checkout" not in c and "git clean" not in c for c in seen_cmds)
+            )
+
+            # 2. reward.txt = 0.5 -> passed=False, score=0.5.
+            res_partial = ev.evaluate(RewardTxtEnv("__MH_REWARD_TXT__\n0.5\n"), steps=[])
+            self.assertFalse(res_partial.passed)
+            self.assertEqual(res_partial.score, 0.5)
+
+            # 3. reward.txt = invalid -> passed=False, score=0.0.
+            res_bad = ev.evaluate(RewardTxtEnv("__MH_REWARD_TXT__\nnot-a-number\n"), steps=[])
+            self.assertFalse(res_bad.passed)
+            self.assertEqual(res_bad.score, 0.0)
+
+            # 4. reward.json takes precedence when present.
+            res_json = ev.evaluate(
+                RewardTxtEnv(json.dumps({"reward": 1, "f2p_passed": 3, "f2p_total": 3})),
+                steps=[],
+            )
+            self.assertTrue(res_json.passed)
+            self.assertEqual(res_json.score, 1.0)
+            self.assertIn("F2P: 3/3", res_json.feedback)
+
+            # 5. load_harbor_task auto-detects collect_patch=False, verifier.timeout_sec, and allow_internet.
+            task_dir = td / "regex-log"
+            task_dir.mkdir()
+            (task_dir / "instruction.md").write_text("Write the regex.")
+            (task_dir / "task.toml").write_text(
+                '[metadata]\ncategory = "data-processing"\n'
+                "[verifier]\ntimeout_sec = 420.0\n"
+                '[environment]\ndocker_image = "alexgshaw/regex-log:20251031"\nallow_internet = true\n'
+            )
+            task, evaluator = load_harbor_task(task_dir)
+            self.assertEqual(task.id, "regex-log")
+            self.assertEqual(task.docker_image, "alexgshaw/regex-log:20251031")
+            self.assertIsNone(task.docker_network)
+            self.assertTrue(task.allow_network_tools)
+            self.assertFalse(evaluator.collect_patch)
+            self.assertEqual(evaluator.timeout, 420.0)
+
+            # allow_internet = false disables network tools and sets docker_network="none".
+            offline_dir = td / "bn-fit-modify"
+            offline_dir.mkdir()
+            (offline_dir / "instruction.md").write_text("Fit offline.")
+            (offline_dir / "task.toml").write_text(
+                '[environment]\ndocker_image = "example/bn:1"\nallow_internet = false\n'
+            )
+            offline_task, offline_ev = load_harbor_task(offline_dir)
+            self.assertEqual(offline_task.docker_network, "none")
+            self.assertFalse(offline_task.allow_network_tools)
+            self.assertFalse(offline_ev.collect_patch)
+
+            # 6. get_terminal_bench_mini_suite loads matching curated tasks and respects filter.
+            self.assertEqual(len(TERMINAL_BENCH_MINI_TASKS), 14)
+            loaded = get_terminal_bench_mini_suite(dataset_dir=td, task_filter="regex-log")
+            self.assertEqual([t.id for t, _ in loaded], ["regex-log"])
+            self.assertFalse(loaded[0][1].collect_patch)
+
+    def test_terminal_bench_mini_cli_preserves_task_network_and_warns_when_missing(self):
+        """Invariant: --benchmark terminal-bench-mini preserves allow_internet=true unless --docker-network is explicitly passed and prints clone tip when dataset is missing."""
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+
+        import benchmarks.cli as benchmarks_cli
+        import main as cli_main
+
+        parser = cli_main._build_arg_parser()
+        args = parser.parse_args(["--benchmark", "terminal-bench-mini"])
+        ctx = cli_main._resolve_cli_context(args)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            benchmarks_cli._run_terminal_bench_mini(ctx, dataset_resolver=lambda _p: None)
+        self.assertIn("laude-institute/terminal-bench-2", buf.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = Path(tmpdir)
+            task_dir = td / "regex-log"
+            task_dir.mkdir()
+            (task_dir / "instruction.md").write_text("Write the regex.")
+            (task_dir / "task.toml").write_text(
+                '[environment]\ndocker_image = "alexgshaw/regex-log:20251031"\nallow_internet = true\n'
+            )
+            captured_tasks = []
+            with patch("benchmarks.runner.run_benchmark_suite") as mock_run:
+                benchmarks_cli._run_terminal_bench_mini(ctx, dataset_resolver=lambda _p: td)
+                mock_run.assert_called_once()
+                captured_tasks = mock_run.call_args.kwargs["tasks"]
+                self.assertEqual(mock_run.call_args.kwargs["suite_name"], "Terminal-Bench-mini")
+            self.assertEqual(len(captured_tasks), 1)
+            self.assertIsNone(captured_tasks[0][0].docker_network)
+            self.assertTrue(captured_tasks[0][0].allow_network_tools)
+
+            # Explicit --docker-network overrides task default.
+            net_args = parser.parse_args(
+                ["--benchmark", "terminal-bench-mini", "--docker-network", "none"]
+            )
+            net_ctx = cli_main._resolve_cli_context(net_args)
+            with patch("benchmarks.runner.run_benchmark_suite") as mock_run:
+                benchmarks_cli._run_terminal_bench_mini(net_ctx, dataset_resolver=lambda _p: td)
+                override_tasks = mock_run.call_args.kwargs["tasks"]
+            self.assertEqual(override_tasks[0][0].docker_network, "none")
 
     def test_load_harbor_task_parses_network_mode(self):
         """Invariant: task.toml [agent].network_mode='no-network' enforces docker_network='none' and disables network tools."""

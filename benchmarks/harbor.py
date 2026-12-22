@@ -64,9 +64,28 @@ DEEPSWE_MINI_TASKS: list[str] = [
 
 ARM64_UNSUPPORTED_DEEPSWE_TASKS: frozenset[str] = frozenset({"narwhals-rolling-window-suite"})
 
+TERMINAL_BENCH_MINI_TASKS: list[str] = [
+    "bn-fit-modify",
+    "build-pmars",
+    "crack-7z-hash",
+    "custom-memory-heap-crash",
+    "db-wal-recovery",
+    "filter-js-from-html",
+    "install-windows-3.11",
+    "kv-store-grpc",
+    "mcmc-sampling-stan",
+    "mteb-retrieve",
+    "qemu-alpine-ssh",
+    "regex-log",
+    "rstan-to-pystan",
+    "vulnerable-secret",
+]
+
+_REWARD_TXT_SENTINEL = "__MH_REWARD_TXT__"
+
 
 class HarborEvaluator:
-    """Evaluates Harbor and DeepSWE tasks inside an isolated Docker sandbox."""
+    """Evaluates Harbor, DeepSWE, and Terminal-Bench tasks inside an isolated Docker sandbox."""
 
     def __init__(
         self,
@@ -74,11 +93,13 @@ class HarborEvaluator:
         base_commit: str,
         collect_cmd: str | None = None,
         timeout: float = 600.0,
+        collect_patch: bool = True,
     ):
         self.task_dir = Path(task_dir).resolve()
         self.base_commit = base_commit
         self.collect_cmd = collect_cmd
         self.timeout = timeout
+        self.collect_patch = collect_patch
 
     def evaluate(self, env: Environment, steps: list[StepTrace]) -> EvalResult:
         if not isinstance(env, ContainerEnvironment) or not env.is_running:
@@ -100,32 +121,41 @@ class HarborEvaluator:
                 check=False,
             )
 
-        # 2. Snapshot workspace, clear stale verifier artifacts, and collect patch against base_commit
-        collect_core = self.collect_cmd or (
-            f"git diff --binary {self.base_commit} HEAD > /logs/artifacts/model.patch"
-        )
-        collect_script = (
-            "rm -rf /logs/artifacts/* /logs/verifier/* /tmp/_mh_ws_backup && "
-            "mkdir -p /logs/artifacts /logs/verifier && "
-            "if [ -d /workspace ]; then "
-            "mkdir -p /tmp/_mh_ws_backup && cp -a /workspace/. /tmp/_mh_ws_backup/; "
-            "fi && "
-            "cd /app && "
-            "git config --global --add safe.directory /app >/dev/null 2>&1 || true && "
-            "git add -A >/dev/null 2>&1 || true && "
-            "git -c user.name='Verifier' -c user.email='verifier@eval' commit -m 'eval_staging' >/dev/null 2>&1 || true && "
-            f"{collect_core} && "
-            f"git checkout -f {self.base_commit} >/dev/null 2>&1 || true && "
-            "git clean -fd >/dev/null 2>&1 || true"
-        )
-        env.execute_bash(collect_script, timeout=60.0)
+        # 2. Clear stale verifier artifacts; when collect_patch=True, also snapshot
+        # workspace and stage a git diff patch against base_commit before resetting /app.
+        if self.collect_patch:
+            collect_core = self.collect_cmd or (
+                f"git diff --binary {self.base_commit} HEAD > /logs/artifacts/model.patch"
+            )
+            prep_script = (
+                "rm -rf /logs/artifacts/* /logs/verifier/* /tmp/_mh_ws_backup && "
+                "mkdir -p /logs/artifacts /logs/verifier && "
+                "if [ -d /workspace ]; then "
+                "mkdir -p /tmp/_mh_ws_backup && cp -a /workspace/. /tmp/_mh_ws_backup/; "
+                "fi && "
+                "cd /app && "
+                "git config --global --add safe.directory /app >/dev/null 2>&1 || true && "
+                "git add -A >/dev/null 2>&1 || true && "
+                "git -c user.name='Verifier' -c user.email='verifier@eval' commit -m 'eval_staging' >/dev/null 2>&1 || true && "
+                f"{collect_core} && "
+                f"git checkout -f {self.base_commit} >/dev/null 2>&1 || true && "
+                "git clean -fd >/dev/null 2>&1 || true"
+            )
+        else:
+            prep_script = "rm -rf /logs/verifier/* && mkdir -p /logs/verifier"
+        env.execute_bash(prep_script, timeout=60.0)
 
         # 3. Execute verifier script /tests/test.sh inside container
         exit_code, test_output = env.execute_bash("bash /tests/test.sh", timeout=self.timeout)
 
-        # 4. Read reward artifact and restore the pre-eval workspace (eval staging mutated it)
+        # 4. Read reward artifact (reward.json, or fallback reward.txt) and restore /workspace if backed up
         reward_script = (
+            "if [ -f /logs/verifier/reward.json ]; then "
             "cat /logs/verifier/reward.json 2>/dev/null || true; "
+            "elif [ -f /logs/verifier/reward.txt ]; then "
+            f"printf '{_REWARD_TXT_SENTINEL}\\n'; "
+            "cat /logs/verifier/reward.txt 2>/dev/null || true; "
+            "fi; "
             "if [ -d /tmp/_mh_ws_backup ]; then "
             "{ find /workspace -mindepth 1 -maxdepth 1 -exec rm -rf {} + && "
             "cp -a /tmp/_mh_ws_backup/. /workspace/ && "
@@ -135,31 +165,53 @@ class HarborEvaluator:
         _, reward_raw = env.execute_bash(reward_script, timeout=60.0)
 
         reward_data: dict[str, Any] = {}
-        if reward_raw.strip():
+        reward_txt_val: float | None = None
+        stripped_reward = reward_raw.strip()
+        if stripped_reward.startswith(_REWARD_TXT_SENTINEL):
+            txt_payload = stripped_reward[len(_REWARD_TXT_SENTINEL) :].strip()
             try:
-                reward_data = json.loads(reward_raw.strip())
+                reward_txt_val = float(txt_payload)
+            except ValueError:
+                reward_txt_val = None
+        elif stripped_reward:
+            try:
+                parsed = json.loads(stripped_reward)
+                if isinstance(parsed, dict):
+                    reward_data = parsed
             except Exception:
                 pass
 
-        reward = reward_data.get("reward", 0)
-        passed = reward == 1
-        partial = reward_data.get("partial")
-        score = float(partial) if partial is not None else float(reward)
-        f2p = reward_data.get("f2p_passed", 0)
-        f2p_tot = reward_data.get("f2p_total", 0)
-        p2p = reward_data.get("p2p_passed", 0)
-        p2p_tot = reward_data.get("p2p_total", 0)
-        partial_val = float(partial) if partial is not None else float(reward)
-
         output_preview = format_harbor_output_preview(test_output)
-        feedback = (
-            f"Harbor/DeepSWE Verification {'PASSED ✅' if passed else 'FAILED ❌'} (exit {exit_code})\n"
-            f"Score: {score:.2f} | Partial: {partial_val:.2f} | F2P: {f2p}/{f2p_tot} | P2P: {p2p}/{p2p_tot}\n"
-            f"Verifier Output:\n{output_preview}"
-        )
+        if reward_data or reward_txt_val is None:
+            reward = reward_data.get("reward", 0)
+            passed = reward == 1
+            partial = reward_data.get("partial")
+            score = float(partial) if partial is not None else float(reward)
+            f2p = reward_data.get("f2p_passed", 0)
+            f2p_tot = reward_data.get("f2p_total", 0)
+            p2p = reward_data.get("p2p_passed", 0)
+            p2p_tot = reward_data.get("p2p_total", 0)
+            partial_val = float(partial) if partial is not None else float(reward)
+            suite_label = "Harbor/DeepSWE" if self.collect_patch else "Harbor"
+            feedback = (
+                f"{suite_label} Verification {'PASSED ✅' if passed else 'FAILED ❌'} (exit {exit_code})\n"
+                f"Score: {score:.2f} | Partial: {partial_val:.2f} | F2P: {f2p}/{f2p_tot} | P2P: {p2p}/{p2p_tot}\n"
+                f"Verifier Output:\n{output_preview}"
+            )
+            reward_summary = stripped_reward or "(missing)"
+        else:
+            score = float(reward_txt_val)
+            passed = score >= 1.0
+            feedback = (
+                f"Harbor Verification {'PASSED ✅' if passed else 'FAILED ❌'} (exit {exit_code})\n"
+                f"Reward: {score:.2f}\n"
+                f"Verifier Output:\n{output_preview}"
+            )
+            reward_summary = f"reward.txt={score}"
+
         raw_output = (
             f"exit_code={exit_code}\n"
-            f"reward_json={reward_raw.strip() or '(missing)'}\n"
+            f"reward={reward_summary}\n"
             f"--- verifier output ---\n{test_output}"
         )
         return EvalResult(passed=passed, score=score, feedback=feedback, raw_output=raw_output)
@@ -169,8 +221,10 @@ def load_harbor_task(
     task_dir: Path | str,
     max_steps: int = 30,
     timeout_seconds: float = 900.0,
+    *,
+    collect_patch: bool | None = None,
 ) -> tuple[Task, HarborEvaluator]:
-    """Loads a Harbor/DeepSWE task definition from its directory."""
+    """Loads a Harbor/DeepSWE/Terminal-Bench task definition from its directory."""
     path = Path(task_dir).resolve()
     toml_file = path / "task.toml"
     instruction_file = path / "instruction.md"
@@ -184,18 +238,34 @@ def load_harbor_task(
         cfg = tomllib.load(f)
 
     meta = cfg.get("metadata", {})
+    env_cfg = cfg.get("environment", {})
+    verifier_cfg = cfg.get("verifier", {})
     task_id = meta.get("task_id") or path.name
+    has_base_commit = bool(meta.get("base_commit_hash"))
     base_commit = meta.get("base_commit_hash", "HEAD~1")
-    docker_image = cfg.get("environment", {}).get("docker_image")
+    docker_image = env_cfg.get("docker_image")
     if not docker_image:
         raise ValueError(f"Task '{task_id}' has no docker_image in task.toml [environment].")
 
     instruction = instruction_file.read_text(encoding="utf-8", errors="replace").strip()
 
     collect_cmd = None
-    collect_list = cfg.get("verifier", {}).get("collect", [])
+    collect_list = verifier_cfg.get("collect", [])
     if isinstance(collect_list, list) and len(collect_list) > 0:
         collect_cmd = collect_list[0].get("command")
+
+    effective_collect_patch = (
+        bool(collect_cmd or has_base_commit) if collect_patch is None else collect_patch
+    )
+
+    raw_verifier_timeout = verifier_cfg.get("timeout_sec")
+    verifier_timeout = (
+        float(raw_verifier_timeout)
+        if isinstance(raw_verifier_timeout, (int, float))
+        and not isinstance(raw_verifier_timeout, bool)
+        and raw_verifier_timeout > 0
+        else 600.0
+    )
 
     agent_cfg = cfg.get("agent", {})
     raw_network_mode = str(agent_cfg.get("network_mode", "")).strip().lower()
@@ -205,6 +275,9 @@ def load_harbor_task(
     elif raw_network_mode:
         docker_network = raw_network_mode
         allow_network_tools = True
+    elif env_cfg.get("allow_internet") is False:
+        docker_network = "none"
+        allow_network_tools = False
     else:
         docker_network = None
         allow_network_tools = True
@@ -219,7 +292,13 @@ def load_harbor_task(
         docker_network=docker_network,
         allow_network_tools=allow_network_tools,
     )
-    evaluator = HarborEvaluator(task_dir=path, base_commit=base_commit, collect_cmd=collect_cmd)
+    evaluator = HarborEvaluator(
+        task_dir=path,
+        base_commit=base_commit,
+        collect_cmd=collect_cmd,
+        timeout=verifier_timeout,
+        collect_patch=effective_collect_patch,
+    )
     return task, evaluator
 
 
@@ -269,5 +348,51 @@ def get_deepswe_mini_suite(
             suite.append((task, evaluator))
         except Exception as exc:
             print(f"⚠️ Warning: Failed to load DeepSWE task '{tid}': {exc}")
+
+    return suite
+
+
+def get_terminal_bench_mini_suite(
+    dataset_dir: Path | str | None = None,
+    task_filter: str | None = None,
+    max_steps: int = 50,
+    timeout_seconds: float = 900.0,
+) -> list[tuple[Task, HarborEvaluator]]:
+    """Returns list of (Task, HarborEvaluator) for the 14 LocalLLaMA/terminal-bench-mini tasks."""
+    if dataset_dir:
+        base_path = Path(dataset_dir).resolve()
+    else:
+        repo_root = Path(__file__).resolve().parent.parent
+        candidates = (
+            Path("datasets/terminal-bench-2").resolve(),
+            Path("datasets/terminal-bench-mini").resolve(),
+            repo_root / "datasets" / "terminal-bench-2",
+            repo_root / "datasets" / "terminal-bench-mini",
+        )
+        base_path = next((p for p in candidates if p.is_dir()), candidates[0])
+
+    if not base_path.is_dir():
+        return []
+
+    includes, excludes = split_task_filters(task_filter)
+    suite: list[tuple[Task, HarborEvaluator]] = []
+    for tid in TERMINAL_BENCH_MINI_TASKS:
+        if not matches_task_filter((tid,), includes, excludes):
+            continue
+
+        task_path = base_path / tid
+        if not task_path.is_dir():
+            continue
+
+        try:
+            task, evaluator = load_harbor_task(
+                task_path,
+                max_steps=max_steps,
+                timeout_seconds=timeout_seconds,
+                collect_patch=False,
+            )
+            suite.append((task, evaluator))
+        except Exception as exc:
+            print(f"⚠️ Warning: Failed to load Terminal-Bench task '{tid}': {exc}")
 
     return suite
