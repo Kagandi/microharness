@@ -52,7 +52,7 @@
   ],
   "sandbox_proxy_timeout": 30.0,
   "sandbox_teardown_timeout": 2.0,
-  "model_timeout": 90.0,
+  "model_timeout": 180.0,
   "model_metadata_timeout": 1.5,
   "stream": true,
   "checkpoint_workspace_snapshot": false,

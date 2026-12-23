@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+- **Default `model_timeout` raised from `90.0s` to `180.0s` (`core/defaults.json`):** Gives reasoning-heavy requests more headroom before TTFB retries after observing repeated `6 × 90s + 62s` timeouts on `DeepSWE-mini` (`ofetch-per-origin-circuit-breaker` ×2, `termenv-preserve-ansi-resets` ×1).
+
 ## [0.10.0] - 2026-12-23
 
 ### Changed
