@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from core.commands import Command
 from core.environment import Environment, is_read_only_environment
-from core.hooks import DEFAULT_FINISH_REVIEW_GATE_AGENT
+from core.hooks import HookRegistry, build_hook_registry
 from core.plugins import (
     DiscoveredPlugin,
     PluginContext,
@@ -309,6 +309,19 @@ class ToolBootstrapper:
                 existing_names.add(pname)
             h._provider_deferrals[id(prov)] = defer_spec
             providers.append(prov)
+        if contrib.hooks and hasattr(h, "hooks") and isinstance(h.hooks, HookRegistry):
+            for hook in contrib.hooks:
+                if isinstance(hook, Mapping):
+                    for built in build_hook_registry(
+                        include_defaults=False,
+                        hook_specs=[hook],
+                        trust_project_hooks=h.trust_project_tools,
+                    ).list_hooks():
+                        if not h.hooks.is_disabled(built.name):
+                            h.hooks.register(built)
+                elif not h.hooks.is_disabled(hook.name):
+                    h.hooks.register(hook)
+
         return contrib.request_code_mode
 
     def collect_plugin_tool_providers(
@@ -729,19 +742,6 @@ class ToolBootstrapper:
                 skills_index=skills_index,
                 default_max_steps=h.subagent_max_steps,
                 include_tool_docs=h.include_tool_docs,
-                agent_model_overrides={
-                    DEFAULT_FINISH_REVIEW_GATE_AGENT: (
-                        h.finish_review_gate_model,
-                        h.finish_review_gate_effort,
-                    )
-                }
-                if (h.finish_review_gate_model or h.finish_review_gate_effort)
-                else None,
-                agent_cost_caps=(
-                    {DEFAULT_FINISH_REVIEW_GATE_AGENT: h.finish_review_gate_max_cost_usd}
-                    if h.finish_review_gate_max_cost_usd is not None
-                    else None
-                ),
                 workspace_isolator=workspace_isolator,
             )
 

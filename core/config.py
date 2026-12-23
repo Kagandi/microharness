@@ -422,15 +422,6 @@ _SCALAR_SETTING_SPECS: tuple[_SettingSpec, ...] = (
     ),
     _SettingSpec("include_default_hooks", _coerce_bool, default=True),
     _SettingSpec("finish_verification_gate", _coerce_bool, default_key="finish_verification_gate"),
-    _SettingSpec("finish_review_gate", _coerce_bool, default_key="finish_review_gate"),
-    _SettingSpec("finish_review_gate_model", _coerce_optional_stripped_str),
-    _SettingSpec("finish_review_gate_effort", str, normalizer=normalize_reasoning_effort),
-    _SettingSpec(
-        "finish_review_gate_max_cost_usd",
-        _positive_float_parser("finish_review_gate_max_cost_usd"),
-        default_key="finish_review_gate_max_cost_usd",
-        treat_empty_as_default=True,
-    ),
     _SettingSpec("include_tool_docs", _coerce_bool, default_key="include_tool_docs"),
     _SettingSpec("include_inspection_tools", _coerce_bool, default_key="include_inspection_tools"),
     _SettingSpec(
@@ -638,10 +629,6 @@ class HarnessConfig:
     disabled_hooks: Sequence[str] | None = None
     include_default_hooks: bool | None = None
     finish_verification_gate: bool | None = None
-    finish_review_gate: bool | None = None
-    finish_review_gate_model: str | None = None
-    finish_review_gate_effort: str | None = None
-    finish_review_gate_max_cost_usd: float | None = None
     include_tool_docs: bool | None = None
     include_inspection_tools: bool | None = None
     tool_search_keep_schemas_static: bool | None = None
@@ -705,10 +692,6 @@ class ResolvedConfig:
     disabled_hooks: tuple[str, ...] = ()
     include_default_hooks: bool = True
     finish_verification_gate: bool = False
-    finish_review_gate: bool = False
-    finish_review_gate_model: str | None = None
-    finish_review_gate_effort: str | None = None
-    finish_review_gate_max_cost_usd: float | None = None
     include_tool_docs: bool = True
     include_inspection_tools: bool = False
     tool_search_keep_schemas_static: bool = True

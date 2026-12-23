@@ -4,10 +4,12 @@ Lifecycle events: ``pre_turn``, ``post_turn``, ``pre_step``, ``post_step``,
 ``pre_tool``, ``post_tool``.
 
 Built-in default hooks (``python_syntax_diagnostics`` — also addressable via
-the ``syntax_diagnostics`` alias — ``doom_loop_detection``, and
-``review_loop_guard``) are registered automatically and can be removed or
-overridden by name via :meth:`HookRegistry.unregister` /
-:meth:`HookRegistry.disable`, ``disabled_hooks``, or ``hooks`` configuration.
+the ``syntax_diagnostics`` alias — and ``doom_loop_detection``) are registered
+automatically and can be removed or overridden by name via
+:meth:`HookRegistry.unregister` / :meth:`HookRegistry.disable`,
+``disabled_hooks``, or ``hooks`` configuration. External command hooks receive
+a bounded JSON event payload on ``stdin`` and may emit a JSON decision object on
+``stdout`` when exiting ``0``.
 """
 
 from __future__ import annotations
@@ -21,7 +23,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,25 +57,11 @@ _HOOK_NAME_ALIASES: dict[str, str] = {
 _MISSING_BINARY_SENTINEL = "__MH_SYNTAX_MISSING_BINARY__"
 DOOM_LOOP_HOOK_NAME = "doom_loop_detection"
 FINISH_VERIFICATION_HOOK_NAME = "finish_verification_gate"
-FINISH_REVIEW_HOOK_NAME = "finish_review_gate"
-REVIEW_LOOP_GUARD_HOOK_NAME = "review_loop_guard"
 DEFAULT_DOOM_LOOP_THRESHOLD: int = int(_DEFAULTS["doom_loop_threshold"])
 DEFAULT_DOOM_LOOP_THRASH_THRESHOLD: int = int(_DEFAULTS["doom_loop_thrash_threshold"])
 DEFAULT_DOOM_LOOP_REPEAT_THRESHOLD: int = int(_DEFAULTS["doom_loop_repeat_threshold"])
 DEFAULT_DOOM_LOOP_MAX_NUDGES: int = int(_DEFAULTS["doom_loop_max_nudges"])
-DEFAULT_REVIEW_LOOP_MAX_PER_TURN: int = int(_DEFAULTS["review_loop_max_per_turn"])
-DEFAULT_REVIEW_LOOP_AGENTS: tuple[str, ...] = tuple(
-    str(a).strip().lower() for a in _DEFAULTS["review_loop_agents"] if str(a).strip()
-)
 DEFAULT_FINISH_GATE_MAX_BLOCKS: int = int(_DEFAULTS["finish_gate_max_blocks"])
-DEFAULT_FINISH_REVIEW_GATE_AGENT: str = str(_DEFAULTS["finish_review_gate_agent"])
-DEFAULT_FINISH_REVIEW_GATE_MAX_BLOCKS: int = int(_DEFAULTS["finish_review_gate_max_blocks"])
-DEFAULT_FINISH_REVIEW_GATE_MAX_TASK_CHARS: int = int(_DEFAULTS["finish_review_gate_max_task_chars"])
-DEFAULT_FINISH_REVIEW_GATE_MODEL: str | None = _DEFAULTS.get("finish_review_gate_model")  # type: ignore[assignment]
-DEFAULT_FINISH_REVIEW_GATE_EFFORT: str | None = _DEFAULTS.get("finish_review_gate_effort")  # type: ignore[assignment]
-DEFAULT_FINISH_REVIEW_GATE_MAX_COST_USD: float | None = _DEFAULTS.get(  # type: ignore[assignment]
-    "finish_review_gate_max_cost_usd"
-)
 DEFAULT_FINISH_GATE_VERIFY_TOOLS: tuple[str, ...] = tuple(_DEFAULTS["finish_gate_verify_tools"])
 DEFAULT_HOOK_COMMAND_TIMEOUT: float = float(_DEFAULTS["hook_command_timeout"])
 DEFAULT_MAX_HOOK_OUTPUT_CHARS: int = int(_DEFAULTS["max_hook_output_chars"])
@@ -191,6 +178,84 @@ def _matches_path_glob(path_glob: str | None, path: str | None) -> bool:
     return fnmatch.fnmatch(path, path_glob) or fnmatch.fnmatch(Path(path).name, path_glob)
 
 
+def _truncate_hook_payload_value(value: Any, max_chars: int, *, _depth: int = 0) -> Any:
+    """Recursively bounds JSON-serializable hook payload values."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value[:max_chars] if len(value) > max_chars else value
+    if _depth >= 4:
+        text = str(value)
+        return text[:max_chars] if len(text) > max_chars else text
+    if isinstance(value, Mapping):
+        return {
+            str(k): _truncate_hook_payload_value(v, max_chars, _depth=_depth + 1)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_truncate_hook_payload_value(v, max_chars, _depth=_depth + 1) for v in value]
+    text = str(value)
+    return text[:max_chars] if len(text) > max_chars else text
+
+
+def _build_hook_stdin_payload(ctx: HookContext) -> str:
+    """Builds a bounded JSON event payload passed on ``stdin`` to command hooks."""
+    max_chars = DEFAULT_MAX_HOOK_OUTPUT_CHARS
+    max_bytes = max_chars * 8
+    workspace_dir = getattr(ctx.env, "workspace_dir", None) if ctx.env is not None else None
+    payload: dict[str, Any] = {
+        "event": ctx.event,
+        "tool_name": ctx.tool_name,
+        "tool_args": (
+            _truncate_hook_payload_value(ctx.tool_args, max_chars)
+            if ctx.tool_args is not None
+            else None
+        ),
+        "path": ctx.path,
+        "exit_code": ctx.exit_code,
+        "output": (ctx.output or "")[:max_chars],
+        "modifies_files": bool(ctx.modifies_files),
+        "step_index": ctx.step_index,
+        "cwd": str(workspace_dir) if isinstance(workspace_dir, (str, Path)) else None,
+    }
+    if ctx.event == PRE_TOOL and ctx.tool_name == "finish":
+        payload["task"] = _original_task_text(ctx.memory, max_chars)
+    encoded = json.dumps(payload, ensure_ascii=False)
+    if ctx.env is not None and len(encoded.encode("utf-8")) > max_bytes:
+        payload["output"] = ""
+        payload["tool_args"] = None
+        if "task" in payload:
+            payload["task"] = _original_task_text(ctx.memory, max_chars // 2)
+        encoded = json.dumps(payload, ensure_ascii=False)
+    return encoded
+
+
+def _parse_command_hook_decision(output: str) -> HookDecision | None:
+    """Parses optional JSON decision output emitted on exit code 0."""
+    stripped = (output or "").strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        data = json.loads(stripped)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    decision_keys = ("block", "decision", "message", "reason", "stop_reason")
+    if not any(k in data for k in decision_keys):
+        return None
+    raw_decision = data.get("decision")
+    decision_blocks = isinstance(raw_decision, str) and raw_decision.strip().lower() == "block"
+    block = bool(data.get("block", False) or decision_blocks)
+    raw_msg = data.get("message") if data.get("message") is not None else data.get("reason")
+    message = str(raw_msg).strip() if raw_msg is not None else ""
+    raw_stop = data.get("stop_reason")
+    stop_reason = str(raw_stop).strip() if isinstance(raw_stop, str) and raw_stop.strip() else None
+    if not block and not message and stop_reason is None:
+        return None
+    return HookDecision(message=message, block=block, stop_reason=stop_reason)
+
+
 def _run_command_hook(
     command: str, name: str, timeout: float, ctx: HookContext
 ) -> HookDecision | str | None:
@@ -207,13 +272,16 @@ def _run_command_hook(
         if token in rendered:
             rendered = rendered.replace(token, value)
 
+    payload_json = _build_hook_stdin_payload(ctx)
     if ctx.env is not None:
-        exit_code, output = ctx.env.execute_bash(rendered, timeout=timeout)
+        piped = f"printf '%s' {shlex.quote(payload_json)} | (\n{rendered}\n)"
+        exit_code, output = ctx.env.execute_bash(piped, timeout=timeout)
     else:
         try:
             proc = subprocess.run(
                 rendered,
                 shell=True,
+                input=payload_json,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -226,7 +294,7 @@ def _run_command_hook(
             exit_code, output = 124, f"[Hook '{name}' timed out after {timeout}s]"
 
     if exit_code == 0:
-        return None
+        return _parse_command_hook_decision(output)
     cleaned = (output or "").strip()
     if not cleaned:
         cleaned = f"Hook '{name}' command exited with code {exit_code}."
@@ -996,270 +1064,11 @@ def _original_task_text(memory: Memory | None, max_chars: int) -> str:
     return marker + joined[-(max_chars - len(marker)) :].lstrip()
 
 
-def _workspace_patch_digest(env: Environment | None) -> str | None:
-    """Digests the uncommitted workspace diff; ``""`` when clean, ``None`` when undeterminable."""
-    getter = getattr(env, "get_git_patch", None)
-    if not callable(getter):
-        return None
-    try:
-        patch = getter()
-    except Exception:
-        return None
-    if not patch:
-        return ""
-    return hashlib.sha256(patch.encode("utf-8", errors="replace")).hexdigest()
-
-
-def _invokes_review_agent(tool_args: Mapping[str, Any] | None, agent: str) -> bool:
-    """True when a ``subagent`` call targets the review agent (single-task or ``tasks`` form)."""
-    if not isinstance(tool_args, Mapping):
-        return False
-    raw = tool_args.get("agent")
-    if isinstance(raw, str) and raw.strip().lower() == agent.lower():
-        return True
-    tasks = tool_args.get("tasks")
-    if isinstance(tasks, Sequence) and not isinstance(tasks, (str, bytes)):
-        return any(
-            isinstance(entry, Mapping)
-            and isinstance(entry.get("agent"), str)
-            and str(entry["agent"]).strip().lower() == agent.lower()
-            for entry in tasks
-        )
-    return False
-
-
-def make_finish_review_hook(
-    max_blocks: int = DEFAULT_FINISH_REVIEW_GATE_MAX_BLOCKS,
-    *,
-    agent: str = DEFAULT_FINISH_REVIEW_GATE_AGENT,
-    max_task_chars: int = DEFAULT_FINISH_REVIEW_GATE_MAX_TASK_CHARS,
-    model: str | None = DEFAULT_FINISH_REVIEW_GATE_MODEL,
-    effort: str | None = DEFAULT_FINISH_REVIEW_GATE_EFFORT,
-    max_cost_usd: float | None = DEFAULT_FINISH_REVIEW_GATE_MAX_COST_USD,
-    name: str = FINISH_REVIEW_HOOK_NAME,
-) -> Hook:
-    """Creates a hook blocking ``finish`` until one blind review subagent pass covers the edits.
-
-    The gate only evaluates when the agent itself calls ``finish`` (it never fires on
-    ``max_steps``, ``doom_loop``, timeouts, or other harness-driven stops). It is a
-    nudge: after ``max_blocks`` blocks the next ``finish`` is allowed so a run can never
-    deadlock. The review subagent runs in a clean ``Memory``; the block message hands the
-    parent the verbatim original task so the review stays independent of the author's framing.
-    """
-    if isinstance(max_blocks, bool) or not isinstance(max_blocks, int) or max_blocks < 0:
-        raise ValueError(
-            f"Unsupported finish-review-gate max_blocks: {max_blocks!r}. Must be >= 0."
-        )
-    if (
-        isinstance(max_task_chars, bool)
-        or not isinstance(max_task_chars, int)
-        or max_task_chars < 0
-    ):
-        raise ValueError(
-            f"Unsupported finish-review-gate max_task_chars: {max_task_chars!r}. Must be >= 0."
-        )
-    agent_name = str(agent).strip()
-    if not agent_name:
-        raise ValueError("finish-review-gate agent must be a non-empty subagent name.")
-    model_name = str(model).strip() if model is not None else ""
-    if model is not None and not model_name:
-        raise ValueError("finish-review-gate model must be a non-empty string when provided.")
-    effort_name = str(effort).strip() if effort is not None else ""
-    if effort is not None and not effort_name:
-        raise ValueError("finish-review-gate effort must be a non-empty string when provided.")
-    if max_cost_usd is not None and (
-        isinstance(max_cost_usd, bool)
-        or not isinstance(max_cost_usd, (int, float))
-        or not max_cost_usd > 0
-    ):
-        raise ValueError(
-            f"Unsupported finish-review-gate max_cost_usd: {max_cost_usd!r}. Must be > 0."
-        )
-
-    lock = threading.Lock()
-
-    def _run(ctx: HookContext) -> HookDecision | None:
-        with lock:
-            state = ctx.state.setdefault(
-                name,
-                {
-                    "edited": False,
-                    "dirty_since_review": False,
-                    "reviews": 0,
-                    "reviewed_digest": None,
-                    "blocks_sent": 0,
-                },
-            )
-            if ctx.event == POST_TOOL:
-                code = 0 if ctx.exit_code is None else int(ctx.exit_code)
-                if code != 0:
-                    return None
-                if ctx.tool_name == "subagent" and _invokes_review_agent(ctx.tool_args, agent_name):
-                    state["reviews"] += 1
-                    state["dirty_since_review"] = False
-                    state["blocks_sent"] = 0
-                    state["reviewed_digest"] = _workspace_patch_digest(ctx.env)
-                elif ctx.modifies_files:
-                    state["edited"] = True
-                    state["dirty_since_review"] = True
-                return None
-
-            if ctx.event != PRE_TOOL or ctx.tool_name != "finish":
-                return None
-
-            digest = _workspace_patch_digest(ctx.env)
-            if state["reviews"] == 0:
-                needs_review = bool(state["edited"] or digest)
-                reason = "no blind review has run on your changes yet"
-            else:
-                needs_review = bool(
-                    state["dirty_since_review"]
-                    or (digest is not None and digest != state["reviewed_digest"])
-                )
-                reason = "you changed files after the last blind review"
-            if not needs_review or state["blocks_sent"] >= max_blocks:
-                return None
-
-            state["blocks_sent"] += 1
-            task_text = _original_task_text(ctx.memory, max_task_chars)
-            task_block = (
-                f"\n\n<original_task>\n{task_text}\n</original_task>"
-                if task_text
-                else " (the original task statement you were given)"
-            )
-            overrides = ""
-            if model_name:
-                overrides += f', `model="{model_name}"`'
-            if effort_name:
-                overrides += f', `effort="{effort_name}"`'
-            if max_cost_usd is not None:
-                overrides += f" (this review pass is capped at ${float(max_cost_usd):.4f})"
-            return HookDecision(
-                block=True,
-                message=(
-                    f"[Review gate] Cannot finish yet: {reason}. Call the `subagent` tool with "
-                    f'agent="{agent_name}"{overrides} and `task` set to the USER INSTRUCTIONS below, verbatim '
-                    "(do not summarize your work or hint at what you tested): it reviews with a "
-                    "clean context from the task and `git diff`, writes and runs adversarial "
-                    "tests, and fixes missed edge cases in place. When it returns, address "
-                    f"anything it marks UNRESOLVED, then call `finish` again.{task_block}"
-                ),
-            )
-
-    return Hook(name=name, event=PRE_TOOL, events=(PRE_TOOL, POST_TOOL), fn=_run)
-
-
-def _genuine_user_turn_signature(memory: Memory | None) -> tuple[int, str] | None:
-    """Returns ``(genuine_turn_count, last_genuine_user_text)`` or ``None`` without memory."""
-    if memory is None:
-        return None
-    count = 0
-    last_text = ""
-    for message in memory.messages:
-        if message.role != "user":
-            continue
-        text = render_content_text(message.content).strip()
-        if not text or text.startswith("["):
-            continue
-        count += 1
-        last_text = text
-    return (count, last_text)
-
-
-def make_review_loop_guard_hook(
-    max_per_turn: int = DEFAULT_REVIEW_LOOP_MAX_PER_TURN,
-    *,
-    agents: Sequence[str] = DEFAULT_REVIEW_LOOP_AGENTS,
-    name: str = REVIEW_LOOP_GUARD_HOOK_NAME,
-) -> Hook:
-    """Caps review subagent passes per genuine user turn so reviews cannot spin indefinitely.
-
-    The counter resets on every ``pre_turn`` and whenever a new genuine user message
-    appears in ``Memory``, so long multi-turn interactive sessions can run fresh reviews
-    on subsequent user requests without ever hitting a session-wide ceiling.
-    """
-    if isinstance(max_per_turn, bool) or not isinstance(max_per_turn, int) or max_per_turn < 0:
-        raise ValueError(f"Unsupported review-loop max_per_turn: {max_per_turn!r}. Must be >= 0.")
-    if isinstance(agents, (str, bytes)) or not isinstance(agents, Sequence):
-        raise ValueError(f"Unsupported review-loop agents: {agents!r}. Expected sequence of names.")
-    normalized_agents: list[str] = []
-    for raw in agents:
-        if not isinstance(raw, str) or not raw.strip():
-            raise ValueError(
-                f"Unsupported review-loop agent entry: {raw!r}. Must be a non-empty string."
-            )
-        token = raw.strip().lower()
-        if token not in normalized_agents:
-            normalized_agents.append(token)
-    if not normalized_agents:
-        raise ValueError("review-loop agents must contain at least one subagent name.")
-    target_agents = tuple(normalized_agents)
-
-    lock = threading.Lock()
-
-    def _run(ctx: HookContext) -> HookDecision | None:
-        with lock:
-            state = ctx.state.setdefault(
-                name,
-                {
-                    "reviews_in_turn": 0,
-                    "in_flight": 0,
-                    "turn_sig": None,
-                },
-            )
-            state.setdefault("in_flight", 0)
-            if ctx.event == PRE_TURN:
-                state["reviews_in_turn"] = 0
-                state["in_flight"] = 0
-                state["turn_sig"] = _genuine_user_turn_signature(ctx.memory)
-                return None
-
-            if ctx.tool_name != "subagent" or not any(
-                _invokes_review_agent(ctx.tool_args, agent_name) for agent_name in target_agents
-            ):
-                return None
-
-            sig = _genuine_user_turn_signature(ctx.memory)
-            if sig is not None:
-                if state["turn_sig"] is not None and sig != state["turn_sig"]:
-                    state["reviews_in_turn"] = 0
-                    state["in_flight"] = 0
-                state["turn_sig"] = sig
-
-            if ctx.event == POST_TOOL:
-                if state["in_flight"] > 0:
-                    state["in_flight"] -= 1
-                code = 0 if ctx.exit_code is None else int(ctx.exit_code)
-                if code == 0:
-                    state["reviews_in_turn"] += 1
-                return None
-
-            if ctx.event == PRE_TOOL and max_per_turn > 0:
-                if state["reviews_in_turn"] + state["in_flight"] >= max_per_turn:
-                    in_flight_note = (
-                        f" and {state['in_flight']} in flight" if state["in_flight"] > 0 else ""
-                    )
-                    return HookDecision(
-                        block=True,
-                        message=(
-                            f"[Review loop guard] Already completed {state['reviews_in_turn']} review "
-                            f"pass(es){in_flight_note} in the current user turn (limit: {max_per_turn}). "
-                            "Do not re-invoke the review subagent again this turn; resolve any remaining "
-                            "valid issues directly, verify with tests/checks, and finish or respond."
-                        ),
-                    )
-                state["in_flight"] += 1
-            return None
-
-    return Hook(name=name, event=PRE_TOOL, events=(PRE_TURN, PRE_TOOL, POST_TOOL), fn=_run)
-
-
 def build_default_hooks() -> list[Hook]:
     """Returns built-in default hooks registered on new harnesses and registries."""
     return [
         make_syntax_diagnostics_hook(),
         make_doom_loop_hook(),
-        make_review_loop_guard_hook(),
     ]
 
 
@@ -1300,6 +1109,9 @@ class HookRegistry:
     def disable(self, name: str) -> bool:
         self._disabled.add(_canonical_hook_name(name))
         return self.unregister(name)
+
+    def is_disabled(self, name: str) -> bool:
+        return _canonical_hook_name(name) in self._disabled
 
     def get(self, name: str) -> HookProtocol | None:
         canon = _canonical_hook_name(name)
@@ -1371,9 +1183,22 @@ def parse_hook_specs(raw: Any, *, scope: str = "explicit") -> list[dict[str, Any
 
     if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
         for item in raw:
-            if not isinstance(item, Mapping) or item.get("event") not in HOOK_EVENTS:
+            if not isinstance(item, Mapping):
                 raise ValueError(f"Invalid or missing hook event in {scope} hooks list.")
-            specs.append({**item, "_scope": scope})
+            ev = item.get("event")
+            evs = item.get("events")
+            if ev in HOOK_EVENTS:
+                specs.append({**item, "_scope": scope})
+            elif (
+                ev is None
+                and isinstance(evs, Sequence)
+                and not isinstance(evs, (str, bytes))
+                and evs
+                and all(isinstance(e, str) and e in HOOK_EVENTS for e in evs)
+            ):
+                specs.append({"event": evs[0], **item, "_scope": scope})
+            else:
+                raise ValueError(f"Invalid or missing hook event in {scope} hooks list.")
         return specs
 
     raise ValueError("Invalid hooks config: expected an event mapping or list of hooks.")
@@ -1387,23 +1212,11 @@ def build_hook_registry(
     disabled_hooks: Iterable[str] = (),
     trust_project_hooks: bool = False,
     finish_verification_gate: bool = False,
-    finish_review_gate: bool = False,
-    finish_review_gate_model: str | None = DEFAULT_FINISH_REVIEW_GATE_MODEL,
-    finish_review_gate_effort: str | None = DEFAULT_FINISH_REVIEW_GATE_EFFORT,
-    finish_review_gate_max_cost_usd: float | None = DEFAULT_FINISH_REVIEW_GATE_MAX_COST_USD,
 ) -> HookRegistry:
     """Builds a :class:`HookRegistry` from defaults, config specs, and explicit hooks."""
     registry = HookRegistry.with_defaults() if include_defaults else HookRegistry.empty()
     if finish_verification_gate:
         registry.register(make_finish_verification_hook())
-    if finish_review_gate:
-        registry.register(
-            make_finish_review_hook(
-                model=finish_review_gate_model,
-                effort=finish_review_gate_effort,
-                max_cost_usd=finish_review_gate_max_cost_usd,
-            )
-        )
     disabled: set[str] = {str(n).strip() for n in disabled_hooks if str(n).strip()}
     warned_untrusted = False
 
@@ -1499,30 +1312,6 @@ def build_hook_registry(
             )
             return
 
-        if name == FINISH_REVIEW_HOOK_NAME and "command" not in spec and "fn" not in spec:
-            registry.register(
-                make_finish_review_hook(
-                    max_blocks=spec.get("max_blocks", DEFAULT_FINISH_REVIEW_GATE_MAX_BLOCKS),
-                    agent=str(spec.get("agent", DEFAULT_FINISH_REVIEW_GATE_AGENT)),
-                    max_task_chars=spec.get(
-                        "max_task_chars", DEFAULT_FINISH_REVIEW_GATE_MAX_TASK_CHARS
-                    ),
-                    model=spec.get("model", DEFAULT_FINISH_REVIEW_GATE_MODEL),
-                    effort=spec.get("effort", DEFAULT_FINISH_REVIEW_GATE_EFFORT),
-                    max_cost_usd=spec.get("max_cost_usd", DEFAULT_FINISH_REVIEW_GATE_MAX_COST_USD),
-                )
-            )
-            return
-
-        if name == REVIEW_LOOP_GUARD_HOOK_NAME and "command" not in spec and "fn" not in spec:
-            registry.register(
-                make_review_loop_guard_hook(
-                    max_per_turn=spec.get("max_per_turn", DEFAULT_REVIEW_LOOP_MAX_PER_TURN),
-                    agents=spec.get("agents", DEFAULT_REVIEW_LOOP_AGENTS),
-                )
-            )
-            return
-
         raw_timeout = spec.get("timeout", DEFAULT_HOOK_COMMAND_TIMEOUT)
         if (
             isinstance(raw_timeout, bool)
@@ -1532,11 +1321,18 @@ def build_hook_registry(
             raise ValueError(
                 f"Hook '{name}' timeout must be a positive number, got {raw_timeout!r}."
             )
+        raw_events = spec.get("events")
+        events = (
+            tuple(str(ev) for ev in raw_events)
+            if isinstance(raw_events, Sequence) and not isinstance(raw_events, (str, bytes))
+            else None
+        )
 
         registry.register(
             Hook(
                 name=name,
                 event=event,
+                events=events,
                 fn=spec.get("fn"),
                 command=spec.get("command"),
                 matcher=str(spec["matcher"]).strip() if spec.get("matcher") else None,

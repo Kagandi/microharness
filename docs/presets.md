@@ -73,9 +73,6 @@ harness = Harness(
 | `max_steps`, `max_context_tokens`, `max_tool_tokens`, `bash_timeout`, `subagent_max_steps`, `max_cost_usd` | int / float / `null` | Budget and timeout defaults |
 | `disabled_hooks` | list / CSV | Hook names to disable (supports inline or YAML `- item` lists) |
 | `finish_verification_gate` | bool | Require a passing verification command after edits before `finish` (default `false`) |
-| `finish_review_gate` | bool | Block `finish` after edits until the `review-fix` subagent runs from a clean context on the original task (default `false`; requires the `subagent` tool in `tools`) |
-| `finish_review_gate_model`, `finish_review_gate_effort` | string | Model/effort the gate asks the agent to pass to `review-fix` for asymmetric cross-model review (default `null`: inherit parent model/effort) |
-| `finish_review_gate_max_cost_usd` | float | Maximum USD spend for one `review-fix` pass (default `null`: no per-review cap beyond global `max_cost_usd`) |
 | `checkpoint_workspace_snapshot` | bool | Copy the exact finished workspace to `<run_dir>/workspace_snapshot` at run end for verbatim `--review-from-run` restore (default `false`) |
 | `isolated` | bool | Shorthand setting all four `inherit_*` / `include_*` flags below to `false` |
 | `include_builtin_subagents` | bool | Include built-in `explore`, `reviewer`, `worker`, and `review-fix` subagents (default `true`, or `false` when `isolated: true`) |

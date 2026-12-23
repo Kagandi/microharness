@@ -572,723 +572,162 @@ class TestGenericHooks(unittest.TestCase):
         self.assertIn("mod.py", trace["steps"][2]["tool_results"][0]["output"])
         self.assertEqual(trace["steps"][4]["tool_results"][0]["exit_code"], 0)
 
-    def test_finish_review_gate_blocks_until_blind_review_and_again_after_post_review_edits(self):
-        """Invariant: finish_review_gate blocks finish after edits until a successful
-        review-fix subagent call, hands the parent the verbatim original task, allows
-        edit-free runs immediately, and requires a fresh review after post-review edits."""
-        from core.hooks import FINISH_REVIEW_HOOK_NAME, make_finish_review_hook
+    def test_external_command_hook_stdin_json_and_stdout_decision(self):
+        """Invariant: external command hooks receive bounded JSON context on stdin
+        (including task on pre_tool finish), parse optional JSON decision output on
+        exit 0, ignore non-JSON exit-0 output, pipe safely through env.execute_bash,
+        and support multi-event specs without core code changes."""
+        import sys
 
-        for bad_kwargs in (
-            {"max_blocks": -1},
-            {"max_blocks": True},
-            {"max_blocks": 1, "agent": ""},
-            {"max_blocks": 1, "max_task_chars": -1},
-        ):
-            with self.subTest(bad_kwargs=bad_kwargs):
-                with self.assertRaises(ValueError):
-                    make_finish_review_hook(**bad_kwargs)  # type: ignore[arg-type]
+        from core.hooks import Hook, HookContext, build_hook_registry, parse_hook_specs
 
-        class FakeSubagent:
-            name = "subagent"
-            description = "Fake subagent tool for review-gate tests"
-            parameters = {
-                "type": "object",
-                "properties": {
-                    "agent": {"type": "string"},
-                    "task": {"type": "string"},
-                    "tasks": {"type": "array"},
-                },
-            }
-
-            def __init__(self, results):
-                self._results = list(results)
-                self.calls = []
-
-            def execute(self, agent="", task="", tasks=None):
-                self.calls.append({"agent": agent, "task": task, "tasks": tasks})
-                if self._results:
-                    return self._results.pop(0)
-                return 0, "VERDICT: CLEAN"
-
-        def _call(cid, name, arguments):
-            return ToolCall(id=cid, name=name, arguments=arguments)
-
-        # Edit-free run: finish is never blocked and review-fix is not invoked.
-        (self.workspace / "README.md").write_text("hi\n", encoding="utf-8")
-        qa_fake = FakeSubagent([])
-        qa_harness = Harness(
-            model=MockModel(
-                [
-                    ("Read", [_call("r1", "read_file", {"path": "README.md"})]),
-                    ("Done", [_call("f1", "finish", {"summary": "Read it."})]),
-                ]
-            ),
-            workspace_dir=self.workspace,
-            global_dir=self.global_dir,
-            runs_dir=self.runs_dir,
-            sandbox=False,
-            verbose=False,
-            finish_review_gate=True,
-            require_finish_tool=True,
-            extra_tools=[qa_fake],
+        # 1. Host subprocess path: exit 0 JSON block + stdin payload assertions
+        block_script = (
+            f"{sys.executable} -c "
+            '"import json, sys; p = json.load(sys.stdin); '
+            "assert p['event'] == 'pre_tool'; "
+            "assert p['tool_name'] == 'finish'; "
+            "assert p['task'] == 'Ship feature X'; "
+            "assert p['tool_args']['summary'] == 'done'; "
+            "print(json.dumps({'decision': 'block', 'reason': 'Run external check first'}))\""
         )
-        self.assertIn(FINISH_REVIEW_HOOK_NAME, qa_harness.hooks)
-        qa_res = qa_harness.run(Task(id="qa_review", instruction="Read README", max_steps=5))
-        self.assertEqual(qa_res.finish_reason, "completed")
-        self.assertEqual(qa_res.total_steps, 2)
-        self.assertEqual(qa_fake.calls, [])
-
-        instruction = "Fix app.py so it prints hello"
-        fake = FakeSubagent([(0, "VERDICT: CLEAN"), (0, "VERDICT: FIXED")])
-        harness = Harness(
-            model=MockModel(
-                [
-                    (
-                        "Edit",
-                        [
-                            _call(
-                                "w1",
-                                "write_file",
-                                {"path": "app.py", "content": "print('hello')\n"},
-                            )
-                        ],
-                    ),
-                    ("Premature finish", [_call("f1", "finish", {"summary": "Done"})]),
-                    (
-                        "Run blind review",
-                        [_call("s1", "subagent", {"agent": "review-fix", "task": instruction})],
-                    ),
-                    (
-                        "Post-review edit",
-                        [_call("w2", "write_file", {"path": "extra.py", "content": "x = 1\n"})],
-                    ),
-                    ("Premature finish again", [_call("f2", "finish", {"summary": "Done again"})]),
-                    (
-                        "Run blind review again",
-                        [_call("s2", "subagent", {"agent": "review-fix", "task": instruction})],
-                    ),
-                    ("Final finish", [_call("f3", "finish", {"summary": "Reviewed!"})]),
-                ]
-            ),
-            workspace_dir=self.workspace,
-            global_dir=self.global_dir,
-            runs_dir=self.runs_dir,
-            sandbox=False,
-            verbose=False,
-            finish_review_gate=True,
-            require_finish_tool=True,
-            extra_tools=[fake],
-        )
-        res = harness.run(Task(id="review_gated", instruction=instruction, max_steps=10))
-        self.assertEqual(res.finish_reason, "completed")
-        self.assertEqual(res.total_steps, 7)
-        trace = json.loads(Path(res.trace_path).read_text(encoding="utf-8"))
-        first_block = trace["steps"][1]["tool_results"][0]
-        self.assertEqual(first_block["exit_code"], 1)
-        self.assertIn("[Review gate]", first_block["output"])
-        self.assertIn("no blind review has run on your changes yet", first_block["output"])
-        self.assertIn(f"<original_task>\n{instruction}\n</original_task>", first_block["output"])
-        second_block = trace["steps"][4]["tool_results"][0]
-        self.assertEqual(second_block["exit_code"], 1)
-        self.assertIn("changed files after the last blind review", second_block["output"])
-        self.assertEqual(trace["steps"][6]["tool_results"][0]["exit_code"], 0)
-        self.assertEqual(
-            fake.calls,
-            [
-                {"agent": "review-fix", "task": instruction, "tasks": None},
-                {"agent": "review-fix", "task": instruction, "tasks": None},
-            ],
-        )
-
-    def test_finish_review_gate_failed_review_max_blocks_and_cli_wiring(self):
-        """Invariant: a failed review-fix call does not satisfy the gate, the gate stops
-        nudging after max_blocks so finish can never deadlock, and --finish-review-gate
-        wires through the CLI context to the harness hook registry."""
-        from core.hooks import FINISH_REVIEW_HOOK_NAME
-        from main import _build_arg_parser, _resolve_cli_context
-
-        class FakeSubagent:
-            name = "subagent"
-            description = "Fake subagent tool for review-gate tests"
-            parameters = {
-                "type": "object",
-                "properties": {
-                    "agent": {"type": "string"},
-                    "task": {"type": "string"},
-                },
-            }
-
-            def __init__(self, results):
-                self._results = list(results)
-                self.calls = []
-
-            def execute(self, agent="", task="", **_kwargs):
-                self.calls.append((agent, task))
-                return self._results.pop(0)
-
-        def _call(cid, name, arguments):
-            return ToolCall(id=cid, name=name, arguments=arguments)
-
-        (self.workspace / ".microharness").mkdir(exist_ok=True)
-        (self.workspace / ".microharness" / "config.json").write_text(
-            json.dumps(
-                {
-                    "hooks": {
-                        "pre_tool": [{"name": FINISH_REVIEW_HOOK_NAME, "max_blocks": 2}],
-                    }
-                }
-            ),
-            encoding="utf-8",
-        )
-        instruction = "Fix app.py"
-        fake = FakeSubagent([(1, "review exploded"), (0, "VERDICT: CLEAN")])
-        harness = Harness(
-            model=MockModel(
-                [
-                    ("Edit", [_call("w1", "write_file", {"path": "app.py", "content": "1\n"})]),
-                    ("Premature finish", [_call("f1", "finish", {"summary": "Done"})]),
-                    (
-                        "Failing review",
-                        [_call("s1", "subagent", {"agent": "review-fix", "task": instruction})],
-                    ),
-                    ("Finish after failed review", [_call("f2", "finish", {"summary": "Done?"})]),
-                    (
-                        "Passing review",
-                        [_call("s2", "subagent", {"agent": "review-fix", "task": instruction})],
-                    ),
-                    ("Final finish", [_call("f3", "finish", {"summary": "Done"})]),
-                ]
-            ),
-            workspace_dir=self.workspace,
-            global_dir=self.global_dir,
-            runs_dir=self.runs_dir,
-            sandbox=False,
-            verbose=False,
-            require_finish_tool=True,
-            extra_tools=[fake],
-        )
-        self.assertIn(FINISH_REVIEW_HOOK_NAME, harness.hooks)
-        res = harness.run(Task(id="review_failed_first", instruction=instruction, max_steps=10))
-        self.assertEqual(res.finish_reason, "completed")
-        self.assertEqual(res.total_steps, 6)
-        trace = json.loads(Path(res.trace_path).read_text(encoding="utf-8"))
-        self.assertEqual(trace["steps"][1]["tool_results"][0]["exit_code"], 1)
-        self.assertEqual(trace["steps"][3]["tool_results"][0]["exit_code"], 1)
-        self.assertIn("[Review gate]", trace["steps"][3]["tool_results"][0]["output"])
-        self.assertEqual(trace["steps"][5]["tool_results"][0]["exit_code"], 0)
-        self.assertEqual(fake.calls, [("review-fix", instruction), ("review-fix", instruction)])
-
-        # Default max_blocks=1: one nudge, then finish is allowed without any review.
-        (self.workspace / ".microharness" / "config.json").unlink()
-        capped_fake = FakeSubagent([])
-        capped = Harness(
-            model=MockModel(
-                [
-                    ("Edit", [_call("w1", "write_file", {"path": "b.py", "content": "2\n"})]),
-                    ("Premature finish", [_call("f1", "finish", {"summary": "Done"})]),
-                    ("Finish anyway", [_call("f2", "finish", {"summary": "Done anyway"})]),
-                ]
-            ),
-            workspace_dir=self.workspace,
-            global_dir=self.global_dir,
-            runs_dir=self.runs_dir,
-            sandbox=False,
-            verbose=False,
-            finish_review_gate=True,
-            require_finish_tool=True,
-            extra_tools=[capped_fake],
-        )
-        capped_res = capped.run(Task(id="review_capped", instruction="Fix b.py", max_steps=6))
-        self.assertEqual(capped_res.finish_reason, "completed")
-        self.assertEqual(capped_res.total_steps, 3)
-        capped_trace = json.loads(Path(capped_res.trace_path).read_text(encoding="utf-8"))
-        self.assertEqual(capped_trace["steps"][1]["tool_results"][0]["exit_code"], 1)
-        self.assertEqual(capped_trace["steps"][2]["tool_results"][0]["exit_code"], 0)
-        self.assertEqual(capped_fake.calls, [])
-
-        # CLI wiring: --finish-review-gate enables, --no-finish-review-gate disables.
-        parser = _build_arg_parser()
-        cli_args = parser.parse_args(
-            [
-                "--finish-review-gate",
-                "--dir",
-                str(self.workspace),
-                "--global-dir",
-                str(self.global_dir),
-            ]
-        )
-        cli_harness = _resolve_cli_context(cli_args).harness()
-        self.assertTrue(cli_harness.finish_review_gate)
-        self.assertIn(FINISH_REVIEW_HOOK_NAME, cli_harness.hooks)
-
-        no_args = parser.parse_args(
-            [
-                "--no-finish-review-gate",
-                "--dir",
-                str(self.workspace),
-                "--global-dir",
-                str(self.global_dir),
-            ]
-        )
-        no_harness = _resolve_cli_context(no_args).harness()
-        self.assertFalse(no_harness.finish_review_gate)
-        self.assertNotIn(FINISH_REVIEW_HOOK_NAME, no_harness.hooks)
-
-    def test_finish_review_gate_uses_genuine_user_turns_in_interactive_memory(self):
-        """Invariant: in a multi-turn interactive memory the review gate hands the parent
-        every genuine user turn (latest included) and excludes bracket-prefixed harness
-        injections (loop-guard nudges, compaction summaries) that share role="user"."""
-        from core.hooks import POST_TOOL, HookContext, make_finish_review_hook
-
-        memory = Memory(system_prompt="SYS", user_prompt="hello there")
-        memory.add_assistant("Hi! What can I do?")
-        memory.add_user("Fix app.py so it prints hello")
-        memory.add_user("[Loop guard] repetitive failing calls; try something else")
-        memory.add_user("[Context Compaction Summary]\n- prior stuff")
-
-        hook = make_finish_review_hook()
-        state: dict = {}
-        hook.fn(
+        mem = Memory(system_prompt="sys", user_prompt="Ship feature X")
+        hook = Hook(name="ext_gate", event=PRE_TOOL, command=block_script)
+        decision = hook.run(
             HookContext(
-                event=POST_TOOL,
-                tool_name="write_file",
-                exit_code=0,
-                modifies_files=True,
-                memory=memory,
-                state=state,
+                event=PRE_TOOL,
+                memory=mem,
+                tool_name="finish",
+                tool_args={"summary": "done"},
+                step_index=3,
             )
-        )
-        decision = hook.fn(
-            HookContext(event=PRE_TOOL, tool_name="finish", memory=memory, state=state)
         )
         self.assertIsNotNone(decision)
         assert decision is not None
         self.assertTrue(decision.block)
-        self.assertIn("hello there", decision.message)
-        self.assertIn("Fix app.py so it prints hello", decision.message)
-        self.assertNotIn("repetitive failing calls", decision.message)
-        self.assertNotIn("prior stuff", decision.message)
+        self.assertEqual(decision.message, "Run external check first")
 
-    def test_finish_review_gate_cross_model_overrides_reach_block_message_and_call(self):
-        """Invariant: finish_review_gate_model/effort (config, CLI, preset-shaped kwargs, or
-        hook spec) are carried into the gate block message so the agent runs review-fix
-        asymmetrically on a different model/effort; blank values are rejected and invalid
-        efforts fail config resolution instead of silently inheriting."""
-        from core.hooks import (
-            PRE_TOOL,
-            HookContext,
-            make_finish_review_hook,
+        # 2. Exit 0 with non-JSON output or unrelated JSON returns None (backwards compat)
+        noop_hook = Hook(
+            name="ext_noop",
+            event=POST_TOOL,
+            command=f"{sys.executable} -c \"print('all good')\"",
         )
-        from main import _build_arg_parser, _resolve_cli_context
+        self.assertIsNone(noop_hook.run(HookContext(event=POST_TOOL, tool_name="bash")))
 
-        for bad_kwargs in ({"model": "  "}, {"effort": ""}):
-            with self.subTest(bad_kwargs=bad_kwargs):
-                with self.assertRaises(ValueError):
-                    make_finish_review_hook(**bad_kwargs)  # type: ignore[arg-type]
-
-        with self.assertRaises(ValueError):
-            Harness(
-                model=MockModel([]),
-                workspace_dir=self.workspace,
-                global_dir=self.global_dir,
-                runs_dir=self.runs_dir,
-                sandbox=False,
-                verbose=False,
-                finish_review_gate=True,
-                finish_review_gate_effort="bogus",
-            )
-
-        # Hook-spec form: model/effort ride along in the PRE_TOOL block message.
-        spec_hook = make_finish_review_hook(model="spec/model", effort="high")
-        spec_state: dict = {}
-        spec_hook.fn(
-            HookContext(
-                event=POST_TOOL,
-                tool_name="write_file",
-                exit_code=0,
-                modifies_files=True,
-                state=spec_state,
-            )
+        unrelated_json = Hook(
+            name="ext_unrelated",
+            event=POST_TOOL,
+            command=f'{sys.executable} -c "print(\'{{\\"files\\": 3}}\')"',
         )
-        spec_decision = spec_hook.fn(
-            HookContext(event=PRE_TOOL, tool_name="finish", state=spec_state)
-        )
-        self.assertIsNotNone(spec_decision)
-        assert spec_decision is not None
-        self.assertTrue(spec_decision.block)
-        self.assertIn('model="spec/model"', spec_decision.message)
-        self.assertIn('effort="high"', spec_decision.message)
+        self.assertIsNone(unrelated_json.run(HookContext(event=POST_TOOL, tool_name="bash")))
 
-        class FakeSubagent:
-            name = "subagent"
-            description = "Fake subagent tool for review-gate tests"
-            parameters = {"type": "object", "properties": {}}
-
-            def __init__(self):
-                self.calls = []
-
-            def execute(self, agent="", task="", model=None, effort=None, **_kwargs):
-                self.calls.append({"agent": agent, "task": task, "model": model, "effort": effort})
-                return 0, "VERDICT: CLEAN"
-
-        def _call(cid, name, arguments):
-            return ToolCall(id=cid, name=name, arguments=arguments)
-
-        instruction = "Fix app.py"
-        fake = FakeSubagent()
-        harness = Harness(
-            model=MockModel(
-                [
-                    ("Edit", [_call("w1", "write_file", {"path": "app.py", "content": "1\n"})]),
-                    ("Premature finish", [_call("f1", "finish", {"summary": "Done"})]),
-                    (
-                        "Cross-model review",
-                        [
-                            _call(
-                                "s1",
-                                "subagent",
-                                {
-                                    "agent": "review-fix",
-                                    "task": instruction,
-                                    "model": "other/model",
-                                    "effort": "max",
-                                },
-                            )
-                        ],
-                    ),
-                    ("Final finish", [_call("f2", "finish", {"summary": "Done"})]),
-                ]
+        # 3. Exit 0 JSON allow-with-message and stop_reason
+        allow_msg = Hook(
+            name="ext_msg",
+            event=POST_TOOL,
+            command=(
+                f"{sys.executable} -c "
+                "\"import json; print(json.dumps({'block': False, 'message': 'fyi', 'stop_reason': 'ext_stop'}))\""
             ),
-            workspace_dir=self.workspace,
-            global_dir=self.global_dir,
-            runs_dir=self.runs_dir,
-            sandbox=False,
-            verbose=False,
-            finish_review_gate=True,
-            finish_review_gate_model="other/model",
-            finish_review_gate_effort="max",
-            require_finish_tool=True,
-            extra_tools=[fake],
         )
-        self.assertEqual(harness.finish_review_gate_model, "other/model")
-        self.assertEqual(harness.finish_review_gate_effort, "max")
-        res = harness.run(Task(id="xreview", instruction=instruction, max_steps=6))
-        self.assertEqual(res.finish_reason, "completed")
-        trace = json.loads(Path(res.trace_path).read_text(encoding="utf-8"))
-        blocked = trace["steps"][1]["tool_results"][0]
-        self.assertEqual(blocked["exit_code"], 1)
-        self.assertIn('model="other/model"', blocked["output"])
-        self.assertIn('effort="max"', blocked["output"])
-        self.assertEqual(
-            fake.calls,
-            [
-                {
-                    "agent": "review-fix",
-                    "task": instruction,
-                    "model": "other/model",
-                    "effort": "max",
-                }
-            ],
+        res_msg = allow_msg.run(HookContext(event=POST_TOOL, tool_name="bash", exit_code=0))
+        self.assertEqual(res_msg.block, False)
+        self.assertEqual(res_msg.message, "fyi")
+        self.assertEqual(res_msg.stop_reason, "ext_stop")
+
+        # 4. env.execute_bash path pipes JSON payload safely on stdin and caps huge args
+        captured: list[str] = []
+
+        class _PipeEnv:
+            workspace_dir = Path("/tmp/demo-ws")
+
+            def execute_bash(self, command: str, timeout: float = 30.0) -> tuple[int, str]:
+                captured.append(command)
+                return 0, '{"block": true, "message": "blocked via env"}'
+
+        env_hook = Hook(
+            name="env_gate", event=PRE_TOOL, command="cat >/dev/null # trailing comment"
         )
-
-        parser = _build_arg_parser()
-        cli_args = parser.parse_args(
-            [
-                "--finish-review-gate",
-                "--finish-review-gate-model",
-                "cli/model",
-                "--finish-review-gate-effort",
-                "high",
-                "--dir",
-                str(self.workspace),
-                "--global-dir",
-                str(self.global_dir),
-            ]
-        )
-        cli_harness = _resolve_cli_context(cli_args).harness()
-        self.assertEqual(cli_harness.finish_review_gate_model, "cli/model")
-        self.assertEqual(cli_harness.finish_review_gate_effort, "high")
-
-        # Enforcement lives in the real SubagentTool, not only in the block message:
-        # a proactive review-fix call that omits model/effort still runs cross-model.
-        tool_harness = Harness(
-            model=MockModel([]),
-            workspace_dir=self.workspace,
-            global_dir=self.global_dir,
-            runs_dir=self.runs_dir,
-            sandbox=False,
-            verbose=False,
-            finish_review_gate_model="other/model",
-            finish_review_gate_effort="max",
-        )
-        tool_env = Environment(workspace_dir=self.workspace, logs_dir=self.runs_dir / "logs2")
-        tool_registry = tool_harness._init_tools(tool_env)
-        subagent_tool = tool_registry.get("subagent")
-        self.assertIsNotNone(subagent_tool)
-        self.assertEqual(
-            subagent_tool.agent_model_overrides,  # type: ignore[union-attr]
-            {"review-fix": ("other/model", "max")},
-        )
-
-    def test_finish_review_gate_max_cost_caps_paid_reviewer_everywhere(self):
-        """Invariant: finish_review_gate_max_cost_usd (Harness kwarg, CLI flag, hook
-        spec, or config) caps one paid cross-model review pass — the cap rides in the
-        gate block message and is enforced via SubagentTool.agent_cost_caps even with
-        no global budget; non-positive values are rejected at every layer."""
-        from core.hooks import (
-            PRE_TOOL,
-            HookContext,
-            make_finish_review_hook,
-        )
-        from main import _build_arg_parser, _resolve_cli_context
-
-        for bad in (0, -1, True, "0.25"):
-            with self.subTest(hook_bad=bad):
-                with self.assertRaises(ValueError):
-                    make_finish_review_hook(max_cost_usd=bad)  # type: ignore[arg-type]
-        for bad in (0, -1, True):
-            with self.subTest(harness_bad=bad):
-                with self.assertRaises(ValueError):
-                    Harness(
-                        model=MockModel([]),
-                        workspace_dir=self.workspace,
-                        global_dir=self.global_dir,
-                        runs_dir=self.runs_dir,
-                        sandbox=False,
-                        verbose=False,
-                        finish_review_gate=True,
-                        finish_review_gate_max_cost_usd=bad,  # type: ignore[arg-type]
-                    )
-
-        hook = make_finish_review_hook(model="other/model", max_cost_usd=0.25)
-        state: dict = {}
-        hook.fn(
-            HookContext(
-                event=POST_TOOL,
-                tool_name="write_file",
-                exit_code=0,
-                modifies_files=True,
-                state=state,
-            )
-        )
-        decision = hook.fn(HookContext(event=PRE_TOOL, tool_name="finish", state=state))
-        self.assertIsNotNone(decision)
-        assert decision is not None
-        self.assertIn('model="other/model"', decision.message)
-        self.assertIn("capped at $0.2500", decision.message)
-
-        harness = Harness(
-            model=MockModel([]),
-            workspace_dir=self.workspace,
-            global_dir=self.global_dir,
-            runs_dir=self.runs_dir,
-            sandbox=False,
-            verbose=False,
-            finish_review_gate=True,
-            finish_review_gate_model="other/model",
-            finish_review_gate_max_cost_usd=0.25,
-        )
-        self.assertEqual(harness.finish_review_gate_max_cost_usd, 0.25)
-        tool_env = Environment(workspace_dir=self.workspace, logs_dir=self.runs_dir / "logs3")
-        tool_registry = harness._init_tools(tool_env)
-        subagent_tool = tool_registry.get("subagent")
-        self.assertIsNotNone(subagent_tool)
-        self.assertEqual(
-            subagent_tool.agent_cost_caps,  # type: ignore[union-attr]
-            {"review-fix": 0.25},
-        )
-
-        parser = _build_arg_parser()
-        cli_args = parser.parse_args(
-            [
-                "--finish-review-gate",
-                "--finish-review-gate-model",
-                "cli/model",
-                "--finish-review-gate-max-cost-usd",
-                "0.5",
-                "--dir",
-                str(self.workspace),
-                "--global-dir",
-                str(self.global_dir),
-            ]
-        )
-        cli_harness = _resolve_cli_context(cli_args).harness()
-        self.assertEqual(cli_harness.finish_review_gate_max_cost_usd, 0.5)
-        self.assertEqual(cli_harness.finish_review_gate_model, "cli/model")
-
-    def test_review_loop_guard_caps_per_turn_and_resets_across_interactive_turns(self):
-        """Invariant: review_loop_guard allows up to max_per_turn successful review passes
-        within one user turn, ignores failed calls and non-review subagents, resets cleanly on
-        new user turns (both via PRE_TURN and Memory turn changes in long sessions), and
-        supports config overrides, disabling, and validation."""
-        from core.hooks import (
-            REVIEW_LOOP_GUARD_HOOK_NAME,
-            HookContext,
-            build_hook_registry,
-            make_review_loop_guard_hook,
-        )
-        from core.types import Message
-
-        # Registered by default in HookRegistry.with_defaults()
-        default_reg = HookRegistry.with_defaults()
-        self.assertIn(REVIEW_LOOP_GUARD_HOOK_NAME, default_reg)
-
-        # Validation rejects invalid max_per_turn and empty/invalid agents
-        for bad_limit in (-1, True, "2"):
-            with self.assertRaises(ValueError):
-                make_review_loop_guard_hook(max_per_turn=bad_limit)  # type: ignore[arg-type]
-        for bad_agents in ([], [""], "reviewer", [123]):
-            with self.assertRaises(ValueError):
-                make_review_loop_guard_hook(agents=bad_agents)  # type: ignore[arg-type]
-
-        hook = make_review_loop_guard_hook(max_per_turn=2)
-        mem = Memory(system_prompt="sys", user_prompt="Turn 1: implement feature A")
-        state: dict = {}
-
-        # Start Turn 1
-        self.assertIsNone(hook.fn(HookContext(event=PRE_TURN, memory=mem, state=state)))
-
-        # Non-review subagent (explore) is never blocked
-        for _ in range(4):
-            self.assertIsNone(
-                hook.fn(
-                    HookContext(
-                        event=PRE_TOOL,
-                        tool_name="subagent",
-                        tool_args={"agent": "explore", "task": "find files"},
-                        memory=mem,
-                        state=state,
-                    )
-                )
-            )
-            self.assertIsNone(
-                hook.fn(
-                    HookContext(
-                        event=POST_TOOL,
-                        tool_name="subagent",
-                        tool_args={"agent": "explore", "task": "find files"},
-                        exit_code=0,
-                        memory=mem,
-                        state=state,
-                    )
-                )
-            )
-
-        # Failed reviewer call (exit_code=1) does not consume the budget
-        self.assertIsNone(
-            hook.fn(
-                HookContext(
-                    event=PRE_TOOL,
-                    tool_name="subagent",
-                    tool_args={"agent": "reviewer", "task": "spec"},
-                    memory=mem,
-                    state=state,
-                )
-            )
-        )
-        self.assertIsNone(
-            hook.fn(
-                HookContext(
-                    event=POST_TOOL,
-                    tool_name="subagent",
-                    tool_args={"agent": "reviewer", "task": "spec"},
-                    exit_code=1,
-                    memory=mem,
-                    state=state,
-                )
-            )
-        )
-
-        # Pass 1 and Pass 2 succeed (Pass 2 via tasks batch form)
-        for args in (
-            {"agent": "reviewer", "task": "spec"},
-            {"tasks": [{"agent": "review-fix", "task": "spec"}]},
-        ):
-            self.assertIsNone(
-                hook.fn(
-                    HookContext(
-                        event=PRE_TOOL,
-                        tool_name="subagent",
-                        tool_args=args,
-                        memory=mem,
-                        state=state,
-                    )
-                )
-            )
-            self.assertIsNone(
-                hook.fn(
-                    HookContext(
-                        event=POST_TOOL,
-                        tool_name="subagent",
-                        tool_args=args,
-                        exit_code=0,
-                        memory=mem,
-                        state=state,
-                    )
-                )
-            )
-
-        # Harness nudge (bracket-prefixed user message) does NOT reset the turn counter
-        mem.messages.append(Message(role="user", content="[Verification gate] Run tests"))
-        blocked = hook.fn(
+        env_res = env_hook.run(
             HookContext(
                 event=PRE_TOOL,
-                tool_name="subagent",
-                tool_args={"agent": "reviewer", "task": "spec"},
-                memory=mem,
-                state=state,
+                env=_PipeEnv(),
+                tool_name="write_file",
+                tool_args={"path": "a.py", "content": "x" * 20000},
+                path="a.py",
+                modifies_files=True,
             )
         )
-        self.assertIsNotNone(blocked)
-        assert blocked is not None
-        self.assertTrue(blocked.block)
-        self.assertIn("2 review pass(es)", blocked.message)
+        self.assertTrue(env_res.block)
+        self.assertEqual(env_res.message, "blocked via env")
+        self.assertEqual(len(captured), 1)
+        self.assertIn("printf '%s'", captured[0])
+        self.assertIn("\n)", captured[0])
+        self.assertLess(len(captured[0]), 4096)
 
-        # New genuine user turn in a long session resets counter even via Memory alone
-        mem.add_user("Turn 2: now implement feature B")
-        self.assertIsNone(
-            hook.fn(
-                HookContext(
-                    event=PRE_TOOL,
-                    tool_name="subagent",
-                    tool_args={"agent": "reviewer", "task": "spec B"},
-                    memory=mem,
-                    state=state,
-                )
-            )
+        # 5. Multi-event hook spec (list form without top-level 'event')
+        specs = parse_hook_specs(
+            [{"name": "multi", "events": [PRE_TOOL, POST_TOOL], "command": "true"}],
+            scope="explicit",
         )
-        self.assertIsNone(
-            hook.fn(
-                HookContext(
-                    event=POST_TOOL,
-                    tool_name="subagent",
-                    tool_args={"agent": "reviewer", "task": "spec B"},
-                    exit_code=0,
-                    memory=mem,
-                    state=state,
-                )
-            )
+        reg = build_hook_registry(
+            include_defaults=False,
+            hook_specs=specs,
+            trust_project_hooks=True,
         )
+        self.assertEqual(len(reg.list_hooks(PRE_TOOL)), 1)
+        self.assertEqual(len(reg.list_hooks(POST_TOOL)), 1)
+        self.assertEqual(len(reg.list_hooks(PRE_TURN)), 0)
 
-        # PRE_TURN also resets counter cleanly (even if memory wasn't mutated directly)
-        self.assertIsNone(hook.fn(HookContext(event=PRE_TURN, memory=mem, state=state)))
-        self.assertEqual(state[REVIEW_LOOP_GUARD_HOOK_NAME]["reviews_in_turn"], 0)
+        # Invalid event inside 'events' fails fast
+        with self.assertRaises(ValueError):
+            parse_hook_specs([{"events": ["bogus"], "command": "true"}], scope="explicit")
 
-        # Spec override & disabled_hooks wiring
-        custom_reg = build_hook_registry(
-            hook_specs=[
-                {
-                    "event": PRE_TOOL,
-                    "name": REVIEW_LOOP_GUARD_HOOK_NAME,
-                    "max_per_turn": 1,
-                    "agents": ["auditor"],
-                }
+    def test_plugin_contribution_hooks_register_and_respect_disabled_hooks(self):
+        """Invariant: Python hooks returned via PluginContribution.hooks are wired
+        into Harness.hooks unless disabled via disabled_hooks."""
+        from core.hooks import Hook
+        from core.plugins import DiscoveredPlugin, PluginContribution, PluginManifest
+
+        harness = Harness(
+            model=MockModel([("ok", [])]),
+            workspace_dir=self.workspace,
+            global_dir=self.global_dir,
+            runs_dir=self.runs_dir / "plugin-hooks",
+            disabled_hooks=["disabled_plugin_hook"],
+            verbose=False,
+        )
+        manifest = PluginManifest(
+            id="demo",
+            name="demo",
+            version="0.1.0",
+            description="demo",
+            path=self.workspace,
+            scope="global",
+        )
+        item = DiscoveredPlugin(
+            id="demo",
+            manifest=manifest,
+            scope="global",
+            source_path=self.workspace,
+        )
+        contrib = PluginContribution(
+            hooks=[
+                Hook(name="enabled_plugin_hook", event=POST_TOOL, fn=lambda _ctx: None),
+                Hook(name="disabled_plugin_hook", event=POST_TOOL, fn=lambda _ctx: None),
             ]
         )
-        custom_hook = custom_reg.get(REVIEW_LOOP_GUARD_HOOK_NAME)
-        self.assertIsNotNone(custom_hook)
-        disabled_reg = build_hook_registry(disabled_hooks=[REVIEW_LOOP_GUARD_HOOK_NAME])
-        self.assertNotIn(REVIEW_LOOP_GUARD_HOOK_NAME, disabled_reg)
+        harness._tool_bootstrapper.register_plugin_contribution(
+            item,
+            contrib,
+            providers=[],
+            existing_names=set(),
+            plugin_mcp_servers={},
+            extra_helpers=[],
+        )
+        self.assertIn("enabled_plugin_hook", harness.hooks)
+        self.assertNotIn("disabled_plugin_hook", harness.hooks)
 
     def test_multilang_stdlib_syntax_diagnostics_py_json_toml(self):
         """Invariant: built-in post-edit syntax diagnostics validate .py, .json, and .toml
@@ -1911,122 +1350,6 @@ class TestGenericHooks(unittest.TestCase):
         out_t = trace_t["steps"][0]["tool_results"][0]["output"]
         self.assertIn("[Post-edit diagnostics]", out_t)
         self.assertIn("expected package, found BAD_GO", out_t)
-
-    def test_review_loop_guard_blocks_parallel_toctou_burst(self):
-        """Invariant: concurrent PRE_TOOL review calls reserve slots atomically so max_per_turn=2
-        allows exactly 2 and blocks the 3rd and 4th."""
-        import threading
-
-        from core.hooks import HookContext, make_review_loop_guard_hook
-
-        hook = make_review_loop_guard_hook(max_per_turn=2)
-        mem = Memory(system_prompt="sys", user_prompt="Implement feature")
-        state: dict = {}
-        hook.fn(HookContext(event=PRE_TURN, memory=mem, state=state))
-
-        barrier = threading.Barrier(4)
-        decisions: list[bool] = []
-        dec_lock = threading.Lock()
-
-        def _invoke() -> None:
-            barrier.wait(timeout=5)
-            d = hook.fn(
-                HookContext(
-                    event=PRE_TOOL,
-                    tool_name="subagent",
-                    tool_args={"agent": "reviewer", "task": "review"},
-                    memory=mem,
-                    state=state,
-                )
-            )
-            with dec_lock:
-                decisions.append(bool(d is not None and d.block))
-
-        threads = [threading.Thread(target=_invoke) for _ in range(4)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=5)
-
-        self.assertEqual(decisions.count(False), 2)
-        self.assertEqual(decisions.count(True), 2)
-
-        # Failed review releases its reservation so a retry is allowed.
-        hook.fn(
-            HookContext(
-                event=POST_TOOL,
-                tool_name="subagent",
-                tool_args={"agent": "reviewer", "task": "review"},
-                exit_code=1,
-                memory=mem,
-                state=state,
-            )
-        )
-        retry = hook.fn(
-            HookContext(
-                event=PRE_TOOL,
-                tool_name="subagent",
-                tool_args={"agent": "reviewer", "task": "review"},
-                memory=mem,
-                state=state,
-            )
-        )
-        self.assertIsNone(retry)
-
-        # New turn clears both completed count and in-flight reservations.
-        hook.fn(HookContext(event=PRE_TURN, memory=mem, state=state))
-        self.assertEqual(state["review_loop_guard"]["in_flight"], 0)
-        self.assertEqual(state["review_loop_guard"]["reviews_in_turn"], 0)
-
-    def test_finish_review_hook_serializes_patch_digest_and_state_updates(self):
-        """Invariant: concurrent finish_review_gate hook calls serialize get_git_patch() access
-        and preserve review counts without lost updates."""
-        import threading
-        import time
-
-        from core.hooks import FINISH_REVIEW_HOOK_NAME, HookContext, make_finish_review_hook
-
-        active = 0
-        max_active = 0
-        counter_lock = threading.Lock()
-
-        class _PatchEnv:
-            def get_git_patch(self) -> str:
-                nonlocal active, max_active
-                with counter_lock:
-                    active += 1
-                    max_active = max(max_active, active)
-                time.sleep(0.02)
-                with counter_lock:
-                    active -= 1
-                return "diff --git a/x b/x\n"
-
-        hook = make_finish_review_hook()
-        env = _PatchEnv()
-        state: dict = {}
-        barrier = threading.Barrier(4)
-
-        def _post() -> None:
-            barrier.wait(timeout=5)
-            hook.fn(
-                HookContext(
-                    event=POST_TOOL,
-                    env=env,
-                    tool_name="subagent",
-                    tool_args={"agent": "review-fix", "task": "review"},
-                    exit_code=0,
-                    state=state,
-                )
-            )
-
-        threads = [threading.Thread(target=_post) for _ in range(4)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=5)
-
-        self.assertEqual(max_active, 1)
-        self.assertEqual(state[FINISH_REVIEW_HOOK_NAME]["reviews"], 4)
 
 
 if __name__ == "__main__":

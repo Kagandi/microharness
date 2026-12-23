@@ -726,7 +726,6 @@ Fast dev prompt.
         solo = load_preset(examples_dir / "solo", scope="path")
         self.assertNotIn("model", solo.config)
         self.assertFalse(solo.config.get("finish_verification_gate", False))
-        self.assertFalse(solo.config.get("finish_review_gate", False))
         self.assertFalse(solo.include_builtin_subagents)
         self.assertFalse(solo.inherit_global)
         self.assertFalse(solo.inherit_project)
@@ -736,7 +735,6 @@ Fast dev prompt.
         solo_checklist = load_preset(examples_dir / "solo-checklist", scope="path")
         self.assertNotIn("model", solo_checklist.config)
         self.assertTrue(solo_checklist.config["finish_verification_gate"])
-        self.assertFalse(solo_checklist.config.get("finish_review_gate", False))
         self.assertFalse(solo_checklist.include_builtin_subagents)
         self.assertFalse(solo_checklist.inherit_global)
         self.assertFalse(solo_checklist.inherit_project)
@@ -748,7 +746,6 @@ Fast dev prompt.
         skilled_solo = load_preset(examples_dir / "skilled-solo", scope="path")
         self.assertNotIn("model", skilled_solo.config)
         self.assertTrue(skilled_solo.config["finish_verification_gate"])
-        self.assertFalse(skilled_solo.config.get("finish_review_gate", False))
         self.assertEqual(skilled_solo.tools, ("bash", "read_file", "write_file", "edit_file"))
         hy4_skilled = load_preset(examples_dir / "hy4-skilled", scope="path")
         skilled_solo_skills = discover_preset_skills(skilled_solo)
@@ -773,8 +770,6 @@ Fast dev prompt.
             preset=str(examples_dir / "skilled-solo"),
             verbose=False,
         )
-        self.assertFalse(skilled_harness.finish_review_gate)
-        self.assertNotIn("finish_review_gate", skilled_harness.hooks)
         skilled_env = Environment(workspace_dir=self.workspace, logs_dir=self.root / "logs")
         skilled_tools = skilled_harness._init_tools(skilled_env)
         self.assertEqual(
@@ -795,24 +790,6 @@ Fast dev prompt.
         )
         override_preset = load_preset(strict_override_dir, scope="global")
         self.assertTrue(override_preset.config["finish_verification_gate"])
-
-        xreview_dir = self.global_dir / "presets" / "xreview-override"
-        _write(
-            xreview_dir / "agent.md",
-            "---\n"
-            "name: XReview Override\n"
-            "finish_review_gate: true\n"
-            "finish_review_gate_model: other/model\n"
-            "finish_review_gate_effort: max\n"
-            "finish_review_gate_max_cost_usd: 0.25\n"
-            "---\n"
-            "Review blindly.\n",
-        )
-        xreview_preset = load_preset(xreview_dir, scope="global")
-        self.assertTrue(xreview_preset.config["finish_review_gate"])
-        self.assertEqual(xreview_preset.config["finish_review_gate_model"], "other/model")
-        self.assertEqual(xreview_preset.config["finish_review_gate_effort"], "max")
-        self.assertEqual(xreview_preset.config["finish_review_gate_max_cost_usd"], 0.25)
 
 
 if __name__ == "__main__":

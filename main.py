@@ -374,28 +374,6 @@ def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
         help="Require passing verification check after file edits before `finish` (--finish-gate / --no-finish-gate; default from config)",
     )
     parser.add_argument(
-        "--finish-review-gate",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Require one blind `review-fix` subagent pass after file edits before `finish` (--finish-review-gate / --no-finish-review-gate; default from config)",
-    )
-    parser.add_argument(
-        "--finish-review-gate-model",
-        default=None,
-        help="Model alias or provider/model spec the finish review gate asks the agent to use for `review-fix` (asymmetric cross-model review; default from config, null inherits the parent model)",
-    )
-    parser.add_argument(
-        "--finish-review-gate-max-cost-usd",
-        type=float,
-        default=None,
-        help="Maximum USD spend for one `review-fix` pass enforced via the finish review gate (tightens, never loosens, --max-cost; default from config)",
-    )
-    parser.add_argument(
-        "--finish-review-gate-effort",
-        default=None,
-        help="Reasoning effort the finish review gate asks the agent to use for `review-fix` ('low', 'medium', 'high', 'xhigh', 'max', numeric budget, or 'off'; default from config)",
-    )
-    parser.add_argument(
         "--review-from-run",
         default=None,
         metavar="RUN_DIR",
@@ -1050,10 +1028,6 @@ def _resolve_cli_context(args: argparse.Namespace) -> CliContext:
         preset=preset,
         stream=getattr(args, "stream", None),
         finish_verification_gate=getattr(args, "finish_gate", None),
-        finish_review_gate=getattr(args, "finish_review_gate", None),
-        finish_review_gate_model=getattr(args, "finish_review_gate_model", None),
-        finish_review_gate_effort=getattr(args, "finish_review_gate_effort", None),
-        finish_review_gate_max_cost_usd=getattr(args, "finish_review_gate_max_cost_usd", None),
         max_cost_usd=max_cost_usd,
         max_completion_tokens=max_completion_tokens,
         model_providers=model_providers,
@@ -1175,7 +1149,6 @@ def _run_review_variants_cli(args: Any, context: CliContext) -> None:
             runs_dir=logs_dir.parent / "runs",
             sandbox=False,
             verbose=False,
-            finish_review_gate_max_cost_usd=args.reviewer_max_cost_usd,
         )
 
     try:
@@ -1428,10 +1401,6 @@ def main(argv: list[str] | None = None) -> None:
         require_finish_tool=False,
         guard_incomplete_turns=_interactive_guards_incomplete_turns(context),
         finish_verification_gate=context.finish_verification_gate,
-        finish_review_gate=context.finish_review_gate,
-        finish_review_gate_model=context.finish_review_gate_model,
-        finish_review_gate_effort=context.finish_review_gate_effort,
-        finish_review_gate_max_cost_usd=context.finish_review_gate_max_cost_usd,
         max_cost_usd=context.max_cost_usd,
         verbose=True,
     )

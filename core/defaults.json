@@ -90,16 +90,7 @@
   "doom_loop_thrash_threshold": 4,
   "doom_loop_repeat_threshold": 5,
   "doom_loop_max_nudges": 1,
-  "review_loop_max_per_turn": 2,
-  "review_loop_agents": ["reviewer", "review-fix"],
   "finish_verification_gate": false,
-  "finish_review_gate": false,
-  "finish_review_gate_agent": "review-fix",
-  "finish_review_gate_max_blocks": 1,
-  "finish_review_gate_max_task_chars": 8000,
-  "finish_review_gate_model": null,
-  "finish_review_gate_effort": null,
-  "finish_review_gate_max_cost_usd": null,
   "finish_gate_max_blocks": 1,
   "finish_gate_verify_tools": [
     "bash"

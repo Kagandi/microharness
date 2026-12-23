@@ -127,10 +127,6 @@ class CliContext:
     preset: AgentPreset | None = None
     stream: bool | None = None
     finish_verification_gate: bool | None = None
-    finish_review_gate: bool | None = None
-    finish_review_gate_model: str | None = None
-    finish_review_gate_effort: str | None = None
-    finish_review_gate_max_cost_usd: float | None = None
     max_cost_usd: float | None = None
     max_completion_tokens: int | None = None
     model_providers: tuple[ModelProvider, ...] = ()
@@ -215,10 +211,6 @@ class CliContext:
             preset=self.preset,
             stream=self.stream,
             finish_verification_gate=self.finish_verification_gate,
-            finish_review_gate=self.finish_review_gate,
-            finish_review_gate_model=self.finish_review_gate_model,
-            finish_review_gate_effort=self.finish_review_gate_effort,
-            finish_review_gate_max_cost_usd=self.finish_review_gate_max_cost_usd,
             max_cost_usd=self.max_cost_usd,
             max_completion_tokens=self.max_completion_tokens,
         )
