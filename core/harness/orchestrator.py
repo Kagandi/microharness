@@ -144,10 +144,6 @@ class Harness:
         disabled_hooks: Sequence[str] | None = None,
         include_default_hooks: bool | None = None,
         finish_verification_gate: bool | None = None,
-        finish_review_gate: bool | None = None,
-        finish_review_gate_model: str | None = None,
-        finish_review_gate_effort: str | None = None,
-        finish_review_gate_max_cost_usd: float | None = None,
         include_tool_docs: bool | None = None,
         include_inspection_tools: bool | None = None,
         tool_search_keep_schemas_static: bool | None = None,
@@ -210,10 +206,6 @@ class Harness:
             disabled_hooks=disabled_hooks,
             include_default_hooks=include_default_hooks,
             finish_verification_gate=finish_verification_gate,
-            finish_review_gate=finish_review_gate,
-            finish_review_gate_model=finish_review_gate_model,
-            finish_review_gate_effort=finish_review_gate_effort,
-            finish_review_gate_max_cost_usd=finish_review_gate_max_cost_usd,
             include_tool_docs=include_tool_docs,
             include_inspection_tools=include_inspection_tools,
             tool_search_keep_schemas_static=tool_search_keep_schemas_static,
@@ -397,10 +389,6 @@ class Harness:
         self.docker_pids_limit = cfg.docker_pids_limit
         self.stream: bool = cfg.stream
         self.finish_verification_gate: bool = cfg.finish_verification_gate
-        self.finish_review_gate: bool = cfg.finish_review_gate
-        self.finish_review_gate_model: str | None = cfg.finish_review_gate_model
-        self.finish_review_gate_effort: str | None = cfg.finish_review_gate_effort
-        self.finish_review_gate_max_cost_usd: float | None = cfg.finish_review_gate_max_cost_usd
 
     def _init_tools_and_hooks(
         self,
@@ -434,10 +422,6 @@ class Harness:
                 disabled_hooks=cfg.disabled_hooks,
                 trust_project_hooks=self.trust_project_tools,
                 finish_verification_gate=cfg.finish_verification_gate,
-                finish_review_gate=cfg.finish_review_gate,
-                finish_review_gate_model=cfg.finish_review_gate_model,
-                finish_review_gate_effort=cfg.finish_review_gate_effort,
-                finish_review_gate_max_cost_usd=cfg.finish_review_gate_max_cost_usd,
             )
 
         self.custom_tools = tools if tools is not None else custom_tools

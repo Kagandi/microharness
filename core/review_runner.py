@@ -202,6 +202,12 @@ def run_review_fix_variants(
             base_ref = _git_head_ref(workspace_copy)
 
             tool = tool_factory(workspace_copy, logs_dir)
+            if max_cost_usd is not None and hasattr(tool, "agent_cost_caps"):
+                existing_cap = tool.agent_cost_caps.get("review-fix")
+                cap = float(max_cost_usd)
+                tool.agent_cost_caps["review-fix"] = (
+                    cap if existing_cap is None else min(float(existing_cap), cap)
+                )
             exit_code, output = tool.execute(
                 agent="review-fix",
                 task=checkpoint.instruction,

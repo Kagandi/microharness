@@ -53,7 +53,6 @@ _FRONTMATTER_BOOL_KEYS: frozenset[str] = frozenset(
         "disable_default_tools",
         "include_default_hooks",
         "finish_verification_gate",
-        "finish_review_gate",
         "include_tool_docs",
         "include_inspection_tools",
         "tool_search_keep_schemas_static",
@@ -82,7 +81,6 @@ _FRONTMATTER_FLOAT_KEYS: frozenset[str] = frozenset(
         "bash_timeout",
         "docker_cpus",
         "max_cost_usd",
-        "finish_review_gate_max_cost_usd",
     }
 )
 _FRONTMATTER_STR_KEYS: frozenset[str] = frozenset(
@@ -97,8 +95,6 @@ _FRONTMATTER_STR_KEYS: frozenset[str] = frozenset(
         "docker_network",
         "docker_memory",
         "runs_dir",
-        "finish_review_gate_model",
-        "finish_review_gate_effort",
     }
 )
 _PRESET_CONTROL_KEYS: frozenset[str] = frozenset(
