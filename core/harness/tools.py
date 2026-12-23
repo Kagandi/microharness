@@ -312,9 +312,10 @@ class ToolBootstrapper:
         if contrib.hooks and hasattr(h, "hooks") and isinstance(h.hooks, HookRegistry):
             for hook in contrib.hooks:
                 if isinstance(hook, Mapping):
+                    spec = {**hook, "_scope": item.scope}
                     for built in build_hook_registry(
                         include_defaults=False,
-                        hook_specs=[hook],
+                        hook_specs=[spec],
                         trust_project_hooks=h.trust_project_tools,
                     ).list_hooks():
                         if not h.hooks.is_disabled(built.name):

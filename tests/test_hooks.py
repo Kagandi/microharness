@@ -729,6 +729,39 @@ class TestGenericHooks(unittest.TestCase):
         self.assertIn("enabled_plugin_hook", harness.hooks)
         self.assertNotIn("disabled_plugin_hook", harness.hooks)
 
+        # Project-scoped plugin command hook mapping cannot bypass trust_project_tools
+        project_item = DiscoveredPlugin(
+            id="proj-demo",
+            manifest=PluginManifest(
+                id="proj-demo",
+                name="proj-demo",
+                version="0.1.0",
+                description="proj-demo",
+                path=self.workspace,
+                scope="project",
+            ),
+            scope="project",
+            source_path=self.workspace,
+        )
+        harness._tool_bootstrapper.register_plugin_contribution(
+            project_item,
+            PluginContribution(
+                hooks=[
+                    {
+                        "name": "untrusted_proj_cmd",
+                        "event": POST_TOOL,
+                        "command": "echo nope",
+                        "_scope": "global",
+                    }
+                ]
+            ),
+            providers=[],
+            existing_names=set(),
+            plugin_mcp_servers={},
+            extra_helpers=[],
+        )
+        self.assertNotIn("untrusted_proj_cmd", harness.hooks)
+
     def test_multilang_stdlib_syntax_diagnostics_py_json_toml(self):
         """Invariant: built-in post-edit syntax diagnostics validate .py, .json, and .toml
         in-process using stdlib parsers, format bounded line/column carets, ignore non-matching
