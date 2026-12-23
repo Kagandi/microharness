@@ -56,6 +56,7 @@ Switching models dynamically with `/model` applies the new model's context cap i
 
 ### Streaming, Vision & Provider Capabilities
 
+- `"model_timeout"` (default `180.0` seconds in `core/defaults.json`) sets the per-request HTTP/TTFB timeout used by `HttpChatModel` (bounded by any active task deadline).
 - `"stream"` (default `true` in `core/defaults.json`; toggle via `--stream` / `--no-stream` or `Harness(..., stream=...)`) controls live Server-Sent Events (SSE) token, reasoning, and tool-call streaming.
 - Provider profiles in `core/providers.json` (or `~/.microharness/providers.json`) accept `"supports_streaming"` and `"supports_stream_usage"` (both `true` by default) to disable SSE streaming or `stream_options: {"include_usage": true}` for incompatible endpoints; `HttpChatModel` also auto-falls back and latches on rejection.
 - `"supports_vision"` (default `false` in `core/defaults.json`; set per provider in `core/providers.json` and overridable per `models.<alias>` or top-level `config.json`) controls whether multimodal `image_url` blocks are sent directly to the model or degraded into concise text placeholders (`[image: image/png, N KB]`) to prevent HTTP 400 rejections on text-only models.
