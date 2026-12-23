@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Changed
 - **Default `model_timeout` raised from `90.0s` to `180.0s` (`core/defaults.json`):** Gives reasoning-heavy requests more headroom before TTFB retries after observing repeated `6 × 90s + 62s` timeouts on `DeepSWE-mini` (`ofetch-per-origin-circuit-breaker` ×2, `termenv-preserve-ansi-resets` ×1).
+- **Published `v0.10.0` `DeepSWE-mini` `solo-checklist` results (`docs/benchmarks.md`, `docs/assets/deepswe_progression.svg`):** Added the 15-task `tp-ds1214-v0100-solo-checklist` cohort (`10/15 = 66.67%`, `0.9864` mean score, `99.2%` cached, `$0.1559` / `$0.0156/pass`), confirming zero regression after `#183` + `#185` and validating `model_timeout=180s` (`#187`) on `ofetch`.
 
 ## [0.10.0] - 2026-12-23
 
