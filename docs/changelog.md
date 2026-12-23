@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-23
+
 ### Changed
 - **External command hook JSON protocol & plugin Python hooks (`core/hooks.py`, `core/harness/tools.py`, `docs/`, `README.md`, `tests/test_hooks.py`):** External command hooks now receive a bounded JSON event payload on `stdin` (`event`, `tool_name`, `tool_args`, `path`, `exit_code`, `output`, `modifies_files`, `step_index`, `cwd`, plus `task` on `pre_tool` `finish`) and may return a JSON decision object on `stdout` when exiting `0` (`block`, `decision`, `message`/`reason`, `stop_reason`), keeping non-JSON exit-`0` output and non-zero exit behavior backwards compatible. Hook specs also accept an `events` list so a single external script can observe multiple lifecycle events without modifying `microharness`, and `PluginContribution.hooks` returned by plugin factories are now registered into `Harness.hooks` while honoring `disabled_hooks`.
 
