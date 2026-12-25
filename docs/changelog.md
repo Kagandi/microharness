@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Changed
 - **Default `model_timeout` raised from `90.0s` to `180.0s` (`core/defaults.json`):** Gives reasoning-heavy requests more headroom before TTFB retries after observing repeated `6 × 90s + 62s` timeouts on `DeepSWE-mini` (`ofetch-per-origin-circuit-breaker` ×2, `termenv-preserve-ansi-resets` ×1).
 - **Published `v0.10.0` `DeepSWE-mini` `solo-checklist` results (`docs/benchmarks.md`, `docs/assets/deepswe_progression.svg`):** Added the 15-task `tp-ds1214-v0100-solo-checklist` cohort (`10/15 = 66.67%`, `0.9864` mean score, `99.2%` cached, `$0.1559` / `$0.0156/pass`), confirming zero regression after `#183` + `#185` and validating `model_timeout=180s` (`#187`) on `ofetch`.
+- **Published `tencent/hy4.1-flash` `DeepSWE-mini` and `terminal-bench-mini` results (`docs/benchmarks.md`, `docs/assets/deepswe_progression.svg`):** Added `hy41-flash-or-v0100-skilled-solo` (OpenRouter `tencent/fp8`, `10/15 = 66.67%`, `98.5%` cached, `$0.4443` / `$0.0444/pass`, plus 4-task `v0.1.23`-skills ablation note and failure forensics) and `hy41-flash-or-v0100-tb-mini` (`9/14` / `9/13` excl. broken `qemu-alpine-ssh` with `build-pmars` re-run on `public`, `597` steps excl. `qemu`, `$0.1045` excl. `qemu`).
 
 ## [0.10.0] - 2026-12-23
 
