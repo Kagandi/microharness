@@ -1153,15 +1153,16 @@ class KnowledgeStore:
                 return ""
             return (
                 f"{header}\n"
-                "No topics saved yet. Call `knowledge(action='save', ...)` once you verify a durable repo fact, "
-                "unwritten domain term/convention, or failure lesson so future sessions do not repeat the same mistake; "
-                "never save unverified guesses, transcripts, or secrets."
+                "No topics saved yet. Call `knowledge(action='save', ...)` ONLY for: "
+                "(1) user preferences, (2) short verified recipes for bigger solved problems, "
+                "(3) resolved failures and how they were fixed, (4) infra/build/env/test quirks, or "
+                "(5) confirmed business logic/unwritten domain terms. Never summarize easily greppable "
+                "code, and never save unverified guesses, unresolved diffs, transcripts, or secrets."
             )
 
         tip = (
-            "Tip: Use `read_file` only when a 1-line summary is insufficient. "
-            "Use `knowledge(action='save'|'delete'|'search')` to update/refresh verified facts "
-            "(never unverified guesses), archive obsolete notes, or search."
+            "Tip: `read_file` if needed; only save/delete on changed facts or verified non-greppable "
+            "lessons (no save churn, guesses, or greppable summaries)."
         )
         max_topics = self.config.max_index_topics
         max_chars = self.config.max_index_chars

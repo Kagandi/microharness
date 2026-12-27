@@ -63,10 +63,12 @@ class KnowledgeTool:
     description = (
         "Manage durable repository knowledge under .microharness/knowledge/ "
         "(use `read_file` to read indexed topic files). "
-        "Actions: `save` (upsert verified repo facts, unwritten domain terms/conventions, or "
-        "confirmed failure lessons as soon as verified so future sessions do not repeat the "
-        "same mistake; never save unverified guesses, unconfirmed assumptions, transcripts, "
-        "or secrets), `delete` (soft-archive to _archive/ by default), "
+        "Actions: `save` (upsert ONLY: 1) user preferences, 2) short verified recipes for bigger "
+        "solved problems, 3) resolved failures and how they were fixed, 4) infra/build/env/test "
+        "quirks, or 5) confirmed business logic and unwritten domain terms. Never summarize code "
+        "that is easy to `grep`/`read_file`, never save unverified guesses/unresolved diffs, "
+        "transcripts, or secrets, and do not churn saves on routine tasks when no stored fact "
+        "actually changed), `delete` (soft-archive to _archive/ by default), "
         "`search` (read-only lexical/path/tag search)."
     )
     parameters: dict[str, Any] = {

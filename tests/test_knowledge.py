@@ -625,8 +625,28 @@ class TestKnowledgeSecurityAndHarnessIntegration(unittest.TestCase):
         tools = list(provider.get_tools())
         self.assertEqual([t.name for t in tools], ["knowledge"])
         kb_tool = tools[0]
-        self.assertIn("never save unverified guesses", kb_tool.description)
-        self.assertIn("never save unverified guesses", provider.prompt_summary())
+        for phrase in (
+            "user preferences",
+            "short verified recipes",
+            "resolved failures",
+            "infra/build/env/test quirks",
+            "confirmed business logic",
+            "Never summarize code",
+            "never save unverified guesses",
+            "do not churn saves",
+        ):
+            self.assertIn(phrase, kb_tool.description)
+        empty_summary = provider.prompt_summary()
+        for phrase in (
+            "user preferences",
+            "short verified recipes",
+            "resolved failures",
+            "infra/build/env/test quirks",
+            "confirmed business logic/unwritten domain terms",
+            "Never summarize easily greppable",
+            "never save unverified guesses",
+        ):
+            self.assertIn(phrase, empty_summary)
 
         # KnowledgeTool schema dynamically states configured char limits
         custom_provider = KnowledgeToolProvider(
@@ -679,7 +699,9 @@ class TestKnowledgeSecurityAndHarnessIntegration(unittest.TestCase):
         )
         ro_provider.startup(ReadOnlyEnvironment(env))
         ro_tool = ro_provider.get_tools()[0]
-        self.assertIn("never unverified guesses", ro_provider.prompt_summary())
+        ro_summary = ro_provider.prompt_summary()
+        self.assertIn("no save churn", ro_summary)
+        self.assertIn("non-greppable", ro_summary)
         self.assertIn("good-note", ro_provider.prompt_summary())
         rc, msg = ro_tool.execute(
             action="save", topic="ro-note", title="RO", summary="RO", content="body"

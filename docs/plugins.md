@@ -393,12 +393,24 @@ Uses **2-tier progressive retrieval** (no embeddings, zero runtime dependencies,
 
 Reading individual topics uses the built-in `read_file` tool directly (no extra `knowledge_read` schema). When active, the plugin also contributes the `/knowledge` slash command (`plugins/knowledge/commands/knowledge.md`) for inspecting, saving, pruning, and restoring topics.
 
+#### Admission Policy (What to Save vs. Skip)
+
+Save **only** these 5 non-greppable, high-signal categories:
+
+1. **User preferences** (style, tooling, explicit rules like "never mock X")
+2. **Short verified recipes** for bigger multi-step problems already solved
+3. **Resolved failures** (root cause → verified fix; never unverified/failing diffs)
+4. **Infra / build / env / test quirks** (non-obvious flags, env vars, CI/Docker/conda gotchas)
+5. **Confirmed business logic & unwritten domain terms** (owner/QA/test-confirmed conventions)
+
+**Do not save:** code walkthroughs or summaries of files that are cheap to `grep`/`read_file`, unverified guesses or unresolved diffs, transcripts, secrets, or routine save churn when no stored fact actually changed.
+
 #### Storage Format & 3-State Staleness/Archival Lifecycle
 
 Each topic is stored as Markdown with deterministic YAML frontmatter (`title`, `summary`, `tags`, `paths`, `updated_at`, `last_verified_commit`, plus `archived_at` and `archive_reason` inside `_archive/`). Reads never mutate files on disk.
 
 - **`active`:** Listed in the startup index.
-- **`needs_recheck`:** Computed in memory when `git diff --name-only <commit>..HEAD -- <paths>` shows anchored files changed, when *some* (not all) anchored paths are missing, or when `updated_at` exceeds `knowledge_stale_after_days`. Appears as `(needs-recheck)` in the startup index.
+- **`needs_recheck`:** Computed in memory when `git diff --name-only <commit>..HEAD -- <paths>` shows anchored files changed, when `last_verified_commit` is missing/unreachable in a valid git repository, when *some* (not all) anchored paths are missing, or when `updated_at` exceeds `knowledge_stale_after_days`. Appears as `(needs-recheck)` in the startup index.
 - **`stale` → `archived`:** When *all* anchored paths of a project note are deleted, startup automatically moves the note into `.microharness/knowledge/_archive/<slug>.md` when `knowledge_auto_archive_dead_paths: true` and writes are allowed (otherwise flags `(stale)` without touching disk). Archived topics cost zero prompt tokens and remain discoverable via `knowledge(action="search", include_archived=true)`.
 
 #### Configuration, CLI Flags & Boundaries
