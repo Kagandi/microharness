@@ -38,6 +38,7 @@ class TestCliRefactorArchitecture(unittest.TestCase):
                 "mini-swe",
                 "compaction-stress",
                 "mcp-mode",
+                "knowledge",
                 "all",
                 "deepswe-mini",
                 "terminal-bench-mini",
@@ -51,6 +52,7 @@ class TestCliRefactorArchitecture(unittest.TestCase):
                 "mini-swe",
                 "compaction-stress",
                 "mcp-mode",
+                "knowledge",
                 "all",
                 "deepswe-mini",
                 "terminal-bench-mini",
@@ -290,6 +292,41 @@ class TestBenchmarksCli(unittest.TestCase):
             handled = benchmarks_cli.dispatch_benchmark(demo_ctx)
         self.assertTrue(handled)
         self.assertIn("PASSED ✅", out.getvalue())
+
+    def test_knowledge_bench_rejects_preset_excluding_knowledge_tools(self):
+        from core.presets import AgentPreset
+
+        restrictive = AgentPreset(
+            id="solo-only",
+            name="solo-only",
+            description="Restrictive preset",
+            path=self.tmp / "preset",
+            scope="path",
+            tools=("bash", "read_file", "write_file", "edit_file"),
+        )
+        ctx = core_cli.CliContext(
+            model=MockModel([]),
+            global_dir=self.global_dir,
+            runs_dir=self.runs_dir,
+            preset=restrictive,
+            plugin_args={"enable_knowledge": True},
+            args=argparse.Namespace(
+                benchmark="knowledge",
+                demo=None,
+                task="term_freeze_semantics",
+                jobs=1,
+                repeat=1,
+                max_steps=None,
+                timeout=None,
+                resume=False,
+            ),
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            handled = benchmarks_cli.dispatch_benchmark(ctx)
+        self.assertTrue(handled)
+        self.assertIn("excludes knowledge tools", out.getvalue())
+        self.assertFalse((self.runs_dir / "knowledge_transfer_report.json").exists())
 
 
 if __name__ == "__main__":

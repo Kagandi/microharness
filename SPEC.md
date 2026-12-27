@@ -40,7 +40,11 @@ microharness/
 │   ├── cli.py                  # Benchmark dispatch, demo tasks & `microharness experiments` CLI
 │   ├── mini_swe.py             # 5 real-world SWE tasks & PristineTestEvaluator
 │   ├── compaction.py           # Compaction-stress suite & CompactionAwareEvaluator
-│   ├── harbor.py               # Harbor / DeepSWE-mini loader & Docker verifier adapter
+│   ├── harbor.py               # Harbor / DeepSWE-mini & Terminal-Bench Mini loader & Docker verifier adapter
+│   ├── checkpoint_replay.py    # Generalized --from-run / --from-step replay & suite runner
+│   ├── mcp_bench_server.py     # Deterministic local stdio MCP benchmark server
+│   ├── mcp_mode.py             # MCP exposure-mode benchmark suite & McpAnswerEvaluator
+│   ├── knowledge_bench.py      # 3-session Discover/Transfer/Drift knowledge benchmark suite
 │   ├── experiments.py          # Central CSV experiment tracking, backfill & SVG export
 │   ├── pier_agent.py           # Datacurve Pier framework agent adapter
 │   └── runner.py               # Benchmark orchestrator, scorecard table & JSON export
@@ -75,6 +79,14 @@ microharness/
 │   │   ├── session.py          # Per-session ACP runtime, config options & history replay
 │   │   └── server.py           # Multi-session AcpServer & declarative RPC routing
 │   ├── session.py              # Step driver, session index, resumption & trace reconstruction
+│   ├── checkpoints.py          # Pre-turn workspace snapshots & /undo rollback
+│   ├── defaults.json           # Declarative operational defaults
+│   ├── defaults.py             # Declarative defaults loader
+│   ├── editing.py              # Atomic multi-hunk edits & stdlib syntax validators
+│   ├── hooks.py                # Generic lifecycle hook registry, built-in hooks & JSON command hook protocol
+│   ├── presets.py              # AgentPreset frontmatter & directory bundle loader
+│   ├── review_runner.py        # Checkpoint standalone review-fix runner
+│   ├── sandbox.py              # Workspace/plugin sandbox policies
 │   ├── loop.py                 # Native tool-calling loop (~40 lines)
 │   ├── evaluator.py            # Automated graders (CommandTestEvaluator, FileContentEvaluator)
 │   ├── tracer.py               # Telemetry collector & trace exporter
@@ -106,13 +118,30 @@ microharness/
 │   │   ├── defaults.json       # Declarative MCP timeouts & sandbox defaults
 │   │   ├── plugin.json         # Plugin manifest (`activate_on_config_keys`, CLI flags)
 │   │   └── plugin.py           # MCP ToolProvider & CodeModeHelperProvider registration
-│   └── background_shell/       # Background shell process manager plugin
+│   ├── background_shell/       # Background shell process manager plugin
+│   │   ├── __init__.py         # Package exports
+│   │   ├── config.py           # Background shell config normalization
+│   │   ├── defaults.json       # Declarative buffer & lifecycle defaults
+│   │   ├── manager.py          # Process lifecycle, output buffering & sandboxed execution
+│   │   ├── plugin.json         # Plugin manifest (`bg_start`, `bg_status`, `bg_write`, `bg_kill`)
+│   │   └── plugin.py           # BackgroundShellToolProvider & `bg` code-mode helper
+│   ├── worktree/               # Optional git worktree isolation for parallel/speculative workers
+│   │   ├── __init__.py         # Package exports
+│   │   ├── config.py           # Worktree config normalization
+│   │   ├── defaults.json       # Declarative worktree caps & defaults
+│   │   ├── manager.py          # WorktreeToolProvider, git worktree lifecycle & patch capture
+│   │   ├── plugin.json         # Plugin manifest (`--worktree-isolation`, `activate_on_config_keys`)
+│   │   └── plugin.py           # Worktree plugin factory (`create_worktree_plugin`)
+│   └── knowledge/              # Optional cross-session repository knowledge (.microharness/knowledge/)
 │       ├── __init__.py         # Package exports
-│       ├── config.py           # Background shell config normalization
-│       ├── defaults.json       # Declarative buffer & lifecycle defaults
-│       ├── manager.py          # Process lifecycle, output buffering & sandboxed execution
-│       ├── plugin.json         # Plugin manifest (`bg_start`, `bg_status`, `bg_write`, `bg_kill`)
-│       └── plugin.py           # BackgroundShellToolProvider & `bg` code-mode helper
+│       ├── commands/knowledge.md # /knowledge slash command template
+│       ├── config.py           # Knowledge config normalization
+│       ├── defaults.json       # Declarative topic/index/TTL defaults
+│       ├── plugin.json         # Plugin manifest (`--knowledge`, `activate_on_config_keys`)
+│       ├── plugin.py           # Knowledge plugin factory (`create_knowledge_plugin`)
+│       ├── provider.py         # KnowledgeToolProvider (static startup index)
+│       ├── store.py            # Frontmatter store, staleness checks, archival & lexical search
+│       └── tools.py            # Compact knowledge tool (save, delete, search)
 └── tests/
     ├── test_benchmarks.py      # Mini-SWE baseline failure, anti-cheating & reference tests
     ├── test_environment.py     # Path sandboxing, traversal rejection & bash timeout tests
@@ -132,6 +161,12 @@ microharness/
     ├── test_interactive.py     # Command router & rendering
     ├── test_tui_session.py     # TUI turn rendering & cancellation
     ├── test_run_finalization.py # Run finalization & telemetry helper tests
+    ├── test_hooks.py           # Lifecycle hooks, JSON command hook protocol & PluginContribution.hooks
+    ├── test_worktree.py        # Git worktree isolation, .worktreeinclude, patch capture & cleanup
+    ├── test_knowledge.py       # Knowledge store, staleness, archival & security boundaries
+    ├── test_knowledge_bench.py # 3-session Discover/Transfer/Drift benchmark suite
+    ├── test_checkpoint_replay.py # --from-run / --from-step replay & lineage tracking
+    ├── test_mcp_benchmarks.py  # MCP-Mode suite & deterministic stdio server
     └── test_harness.py         # End-to-end lifecycle, multi-turn chat, skills & guardrails
 ```
 
@@ -190,6 +225,7 @@ class EvalResult:
     passed: bool
     score: float
     feedback: str
+    raw_output: Optional[str] = None
 
 
 @dataclass
@@ -481,7 +517,7 @@ $$N_{\text{pings}} = \frac{0.75 \times B}{0.10 \times B} = \mathbf{7.5 \text{ pi
 
 ---
 
-### 3.11 DeepSWE-mini Benchmark Suite & Harbor Architecture (`benchmarks/harbor.py`)
+### 3.11 DeepSWE-mini, Terminal-Bench Mini & Harbor Architecture (`benchmarks/harbor.py`)
 `microharness` natively supports the **Harbor task standard** and the **DeepSWE-mini** benchmark (curated from [Datacurve DeepSWE](https://github.com/datacurve-ai/deep-swe) and [`LocalLLaMA/deepswe-mini`](https://huggingface.co/datasets/LocalLLaMA/deepswe-mini)):
 * **16 Curated Real-World Repositories**: Across Python, Go, and TypeScript (`aiomonitor`, `bandit`, `ipython`, `narwhals`, `textual`, `prometheus-typed-label`, `prometheus-reload`, `valibot`, `dasel`, `expr`, `koota`, `ofetch`, `scc`, `termenv`, `dynamodb-toolbox`, `yaegi`).
 * **Zero-Dependency Harbor Parser**: Uses Python 3.11's standard library `tomllib` to extract task metadata (`task_id`, `base_commit_hash`, `docker_image`, `collect_cmd`) and `instruction.md`.
@@ -492,11 +528,33 @@ $$N_{\text{pings}} = \frac{0.75 \times B}{0.10 \times B} = \mathbf{7.5 \text{ pi
   * Executes `/tests/test.sh` via `DockerEnvironment.execute_bash()` and parses `/logs/verifier/reward.json`.
   * Computes binary reward (0 or 1), partial score, and fail-to-pass / pass-to-pass test ratios.
 * **Pier Framework Adapter (`benchmarks/pier_agent.py`)**: Implements `BaseAgent` adapter so `microharness` can also be evaluated directly using Datacurve's official `pier run` CLI.
+* **Terminal-Bench Mini (`terminal-bench-mini`)**:
+  * Curated 14-task subset from [`LocalLLaMA/terminal-bench-mini`](https://huggingface.co/datasets/LocalLLaMA/terminal-bench-mini) (`TERMINAL_BENCH_MINI_TASKS`).
+  * Live container grading (`collect_patch=False`), skipping `git checkout`/`clean` so non-git container state (databases, services, system files) is preserved.
+  * Reads `/logs/verifier/reward.json` when present and falls back to `/logs/verifier/reward.txt` (`1` / `0` / float).
+  * Honors `[verifier].timeout_sec` and `[environment].allow_internet` from `task.toml`.
+  * Air-gapped solve + online grading: when attached exclusively to Docker `--internal` network(s) (e.g., `--docker-network mh_offline`), `HarborEvaluator` temporarily attaches `bridge` only during `bash /tests/test.sh` and disconnects it in `finally`.
+  * Full untruncated verifier output is persisted under `<run_dir>/logs/verifier.log` via `EvalResult.raw_output` and `write_run_verifier_log()`.
+
+---
+
+### 3.12 Lifecycle Hooks & External Hook Protocol (`core/hooks.py`)
+`HookRegistry` dispatches structured lifecycle events across every turn and step:
+
+* **Events**: `pre_turn`, `pre_step`, `pre_tool`, `post_tool`, `post_step`, `post_turn`.
+* **Built-in Default Hooks** (registered automatically; disable via `disabled_hooks` or `include_default_hooks=False`):
+  * `python_syntax_diagnostics` (alias `syntax_diagnostics`): stdlib validators for `.py` (`ast.parse`), `.json` (`json.loads`), and `.toml` (`tomllib.loads`), plus optional declarative external checkers (e.g., `gofmt -e {path} >/dev/null` for `.go`) bounded by `hook_command_timeout` and `max_hook_output_chars`.
+  * `doom_loop_detection`: detects repeated failing calls, SHA-256 edit oscillation, and normalized error-signature thrashing.
+* **Optional `finish_verification_gate`**: Minimal, generic contract (`finish_gate_verify_tools` + optional explicit `verify_command_pattern` regex + `exit_code == 0`, bounded by `finish_gate_max_blocks`) with zero shell-syntax parsing in `core/hooks.py`. Hardcoded review policy hooks (`finish_review_gate`, `review_loop_guard`) were removed from `core/` in `v0.10.0` under the Anti-Bloat / Evidence-Gated Core principle.
+* **External Command Hooks & Plugin Python Hooks**:
+  * External command hooks receive a bounded JSON event payload on `stdin` (`event`, `tool_name`, `tool_args`, `path`, `exit_code`, `output`, `modifies_files`, `step_index`, `cwd`, plus `task` on `pre_tool` `finish`) and may return a JSON decision object on `stdout` when exiting `0` (`block`, `decision`, `message`/`reason`, `stop_reason`), keeping non-JSON exit-`0` output and non-zero exit behavior backwards compatible.
+  * Hook specs accept an `events` list for multi-event observers; `PluginContribution.hooks` Python hooks are registered into `Harness.hooks` while honoring `disabled_hooks`.
+  * Project-scoped command hooks require `trust_project_tools=True`.
 
 ---
 
 ## 4. Verification & Testing Standards
-All features are tested against rigorous, non-tautological standards in `tests/` (270 passing tests in ~7s):
+All features are tested against rigorous, non-tautological standards in `tests/` (1,490+ passing tests across 50+ test modules):
 * `test_benchmarks.py`: Verifies all Mini-SWE benchmark tasks fail baseline before fixes, confirms `PristineTestEvaluator` rejects cheating attempts, validates reference solutions for all 5 tasks, and checks the benchmark runner, task filtering, and graceful handling of malformed resume rows.
 * `test_harbor.py`: Verifies `task.toml` parsing, missing metadata rejection, missing file errors, evaluator `ContainerEnvironment` enforcement, and task filtering.
 * `test_environment.py`: Directory traversal attacks (relative, absolute, and sibling directory prefix spoofing), missing files, directory write rejection, bash exit codes, allowed external read directories vs. strictly sandboxed writes, Docker container lifecycle, command execution, and timeout enforcement.
@@ -508,6 +566,8 @@ All features are tested against rigorous, non-tautological standards in `tests/`
 * `test_evaluator.py`: Strict equality assertions, missing target files, forbidden string rejection.
 * `test_harness.py`: Batch runs, timeout and max_steps guardrails, crash resilience, multi-turn chat sessions, `AGENTS.md` and skills progressive disclosure, custom commands expansion and shadowing, global config (`config.json`) cascading precedence, dynamic cache TTL switching, dynamic model switching (including index bounds and resume step numbering), and Docker sandboxing with evaluator assertions.
 * `test_tui.py`: Table rendering and CJK width handling, key decoding including Shift+Enter, floating autocomplete menus for commands/files/skills/models/sessions, Enter-key menu selection, mid-turn `Esc` cancellation, and the headless `run_tui` flow including resume step-numbering continuity.
+* `test_hooks.py`: Lifecycle hook events, built-in diagnostics and doom-loop detection, minimal `finish_verification_gate`, external JSON `stdin`/`stdout` command hook protocol, multi-event `events` lists, and `PluginContribution.hooks` registration.
+* `test_worktree.py`: Opt-in git worktree isolation, `.worktreeinclude` safety guards and caps, trust-gated verification commands, atomic `patch.diff` capture, `worktree_apply_on_success` conflict checks, and idempotent cleanup on error, timeout, and cancellation.
 
 ### Mutation Testing
 Correctness claims above are enforced by mutation testing rather than assertion count. Each guard is verified by introducing a deliberate defect and confirming the suite fails, so a passing test cannot be satisfied by a no-op. Current status: every mutant across the plugin trust boundary, deadline clamping, throttle-wait accounting, tool shadowing, project-tool discovery scoping, model-name recognition, session reconstruction, crash recovery, serialization resilience, session-discovery ordering, and resume step numbering is killed by at least one test. Equivalent mutants (e.g. removing an explicit `flush()` immediately before a `with`-block close) are verified as equivalent by construction rather than counted as coverage.
@@ -550,7 +610,7 @@ The split `Esc` / `Ctrl+C` limitation previously tracked here has been implement
    * **Fail-open startup**: Unhealthy servers warn and are skipped by default (`"required": true` per server opts into fail-fast).
    * **v1 Non-Goals**: Tools only (Resources, Prompts, Roots, Sampling/Elicitation deferred); no OAuth 2.1 browser flow in core (Bearer/static/`env:VAR` headers only).
 3. **Configuration & Security Boundaries**:
-   * Cascading `mcp_servers`, `enable_mcp`, and `mcp_mode` (`"progressive"` default, `"direct"`, `"code_mode"`) across `~/.microharness/config.json`, `.microharness/config.json`, `AgentPreset` `config.json`, CLI flags (`--no-mcp`, `--mcp-mode`), and `Harness(...)` kwargs.
+   * Cascading `mcp_servers`, `enable_mcp`, and `mcp_mode` (`"progressive"` default, `"auto"`, `"direct"`, `"code_mode"`) across `~/.microharness/config.json`, `.microharness/config.json`, `AgentPreset` `config.json`, CLI flags (`--no-mcp`, `--mcp-mode`), and `Harness(...)` kwargs. In `"auto"` mode, small servers (`<= mcp_auto_direct_max_tools`, default `6` in `plugins/mcp/defaults.json`) route to `"direct"` and larger servers route to `"code_mode"` (falling back to `"progressive"` when read-only or disallowed).
    * **Non-global config gating**: Project/path-scoped MCP servers require `trust_project_tools=True` for both `stdio` and `http`/`sse` transports.
    * **Network gating**: Remote HTTP/SSE servers respect `allow_network_tools`.
    * **Permissions & read-only subagents**: Honors MCP `annotations.readOnlyHint`; prompts via `env.confirm_action` in `ask` mode and blocks mutating/unannotated calls in `read-only` mode and read-only subagents. Built-in `explore`/`reviewer` stay on their local allowlist; `worker` inherits MCP tools.
@@ -558,3 +618,19 @@ The split `Esc` / `Ctrl+C` limitation previously tracked here has been implement
 4. **Exposure Modes (Phase 1 & Phase 2)**:
    * **Phase 1 — Progressive Disclosure + Direct**: Compact 1-line-per-server index in the system prompt, `mcp_search` + `mcp_call` (`"progressive"` default), plus `"direct"` mode (`mcp__<server>__<tool>`).
    * **Phase 2 — Python Code Mode (`core/code_mode.py`)**: `CodeModeToolProvider` exposes `code_mode` backed by an authenticated loopback HTTP bridge (`127.0.0.1`, per-run `secrets.token_urlsafe` bearer token) so models run Python scripts calling `tools.call(...)` or `mcp.search(...)`/`mcp.call(...)` in batches through `ToolRegistry` without JS/Wasm dependencies. When `mcp_mode="code_mode"`, `mcp_call` is registered as `deferred` while `mcp_search` + `code_mode` stay active.
+   * **KV-cache-stable deferred tool dispatch (`tool_search` + `tool_call`)**: When discoverable deferred plugin tools exist, `tool_search` and `tool_call` are registered upfront. Under `"tool_search_keep_schemas_static": true` (default in `core/defaults.json`), `tool_search` inspects schemas without mutating `ToolRegistry.to_openai_schemas()` mid-session, preserving prompt KV-cache prefixes while `tool_call` forwards through `ToolRegistry.dispatch()`.
+
+### 5.5 Optional Git Worktree Isolation (Implemented, `plugins/worktree/`)
+* **Zero-dependency core protocols (`core/protocols.py`)**: `SubagentWorkspaceHandle` and `SubagentWorkspaceProvider` are wired into `SubagentTool` (`core/subagents.py`) and `ToolBootstrapper` (`core/harness/tools.py`). The same-directory concurrent `worker` write lock is lifted only when isolated checkouts differ, keeping git worktree and branch lifecycle logic completely out of `core/`.
+* **Opt-in bundled plugin (`plugins/worktree/`)**: Disabled by default (`"enable_worktree_isolation": false`, toggled via `--worktree-isolation` / `--no-worktree-isolation`, lazy-activated via `activate_on_config_keys`).
+  * Creates temporary branches/worktrees outside the repo root with per-repo locking around git metadata operations.
+  * Supports safe `.worktreeinclude` copying (leading-dot preservation, traversal/symlink/`.git` guards, file/byte caps) and trust-gated `worktree_verify_command`.
+  * Captures atomic `patch.diff` (committed + uncommitted + non-ignored untracked changes, excluding `.worktreeinclude` copies and gitignored build artifacts).
+  * Applies patches automatically on success when `worktree_apply_on_success` is `true` (default; set `false` for competing Best-of-N runs) with conflict checks.
+  * Guarantees idempotent cleanup on error, timeout, and `Esc`/`Ctrl+C` (`ModelCancelledError`) cancellation.
+
+### 5.6 Optional Cross-Session Repository Knowledge (Implemented, `plugins/knowledge/`)
+* **Zero changes to `core/`**: Built entirely as an opt-in bundled plugin (`"enable_knowledge": false`, toggled via `--knowledge` / `--no-knowledge`, lazy-activated via `activate_on_config_keys`) implementing `ToolProvider` and `PluginContribution`.
+* **2-tier progressive retrieval (no embeddings)**: Injects a deterministic, sorted 1-line-per-topic index once at startup (bounded by `knowledge_max_index_topics` and `knowledge_max_index_chars` in `plugins/knowledge/defaults.json`) with readable file paths for `read_file` (matching `skills/` token discipline), paired with a single compact `knowledge` tool (`action`: `save`, `delete`, `search`).
+* **Admission guards & 3-state lifecycle**: `knowledge(action="save")` upserts by slug, enforces size/topic caps (exposed dynamically in tool schema; `knowledge_max_summary_chars: 320`, `knowledge_max_topic_chars: 3000`), instructs saving only verified facts/lessons (never unverified guesses, transcripts, or secrets), validates project `paths` exist, blocks secret-token patterns, stamps `updated_at` and `last_verified_commit`, and rejects new topics at `knowledge_max_topics` with the oldest/stalest slugs. Reads never mutate disk. Freshness is computed in memory (`active` → `needs_recheck` on anchored git diffs, partial anchor loss, or `knowledge_stale_after_days` → auto-archived `stale` under `_archive/` when all anchored paths are deleted and writable). `knowledge(action="delete")` soft-archives to `_archive/` by default (`hard=true` deletes permanently).
+* **Evaluation**: Validated via `benchmarks/knowledge_bench.py` (`--benchmark knowledge`), a deterministic 3-session Docker-isolated (`python:3.11`, `--network none` via the CLI; host mode retained for unit tests) held-out failure-to-transfer suite (`sanity_retry_trap`, `term_freeze_semantics`, `term_soft_void_ledger`, `term_quarantine_envelope`) across `control`, `knowledge`, and `stale_seed` arms, carrying only `.microharness/knowledge/` across sessions.

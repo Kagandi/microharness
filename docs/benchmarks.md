@@ -197,6 +197,40 @@ Full 14-task sweep on `b3a9e6c` (`v0.10.0` + `#187`, `reasoning=high`, `--docker
 
 ---
 
+## Knowledge Transfer Benchmark (`knowledge`)
+
+Because single-session suites cannot measure cross-session learning, **`Knowledge-Transfer`** (`benchmarks/knowledge_bench.py`) evaluates [`plugins/knowledge/`](plugins.md#pluginsknowledge-cross-session-repository-knowledge-opt-in) across four git repositories with **strictly held-out grading tests** (injected only by `PristineTestEvaluator` at evaluation time) and **per-session Docker isolation** (`python:3.11`, `--network none` by default via the CLI so host `~/.microharness/` and sibling workspaces are never reachable; host mode is kept only for unit tests). Only `.microharness/knowledge/` is carried across S1 → S2 → S3:
+
+- **`sanity_retry_trap`:** Minimal same-task sanity check (`banker-floor-bps` QA feedback in S1 → clean reset repeating the same task with no clarification in S2 → `rules.py` drift in S3).
+- **`term_freeze_semantics`, `term_soft_void_ledger`, `term_quarantine_envelope`:** Generalization scenarios where S1 learns an unwritten domain term/invariant via PR clarification, S2 resets source code and implements a **different function/module** with no clarification, and S3 drifts the underlying contract module and removes the legacy anchor.
+
+```bash
+# Run with cross-session knowledge enabled vs. control arm
+uv run microharness --benchmark knowledge --knowledge --repeat 2
+uv run microharness --benchmark knowledge --no-knowledge --repeat 2
+
+# Filter scenarios
+uv run microharness --benchmark knowledge --knowledge --task freeze --repeat 2
+```
+
+#### Docker-Isolated A/B Results (`deepseek/deepseek-v4.1-flash-1214`, `vercel-token-pass`, `reasoning: high`, `--repeat 2`)
+
+Run inside isolated `python:3.11` (`--network none`) containers with zero host or sibling-run file leakage (`24` sessions per arm; `vercel-token-pass` reports `cost=None`):
+
+| Arm | Run ID | Overall | `pass@2` / `pass^2` | `s1_discover` | `s2_transfer` | `s3_drift` | Steps | Prompt Tokens | Uncached | Output | Cache % | Wall Time |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Control (`--no-knowledge`) | `kb-docker-control` | `8/24 (33.3%)` | `33.3%` / `33.3%` | `8/8 (100.0%)` | `0/8 (0.0%)` | `0/8 (0.0%)` | `252` | `2,019,908` | `223,044` | `189,932` | `89.0%` | `1,929.2s` |
+| **Knowledge (`--knowledge`)** | `kb-docker-knowledge` | **`20/24 (83.3%)`** (`+50.0 pp`) | **`83.3%` / `83.3%`** | `8/8 (100.0%)` | **`6/8 (75.0%)`** (`+75.0 pp`) | **`6/8 (75.0%)`** (`+75.0 pp`) | `258` | **`1,820,067`** (`-9.9%`) | **`201,123`** (`-9.8%`) | **`130,332`** (`-31.4%`) | `88.9%` | **`986.7s`** (`-48.9%`) |
+
+Key findings:
+
+- **S1 save compliance drives the entire remaining gap:** When S1 saved a note (`6/8` chains: `sanity_retry_trap`, `term_freeze_semantics`, `term_quarantine_envelope`), S2 + S3 passed **`12/12 (100.0%)`**. When S1 skipped saving (`2/8` chains: both `term_soft_void_ledger` attempts), S2 + S3 passed **`0/4 (0.0%)`**.
+- **Net token and speed win:** Even including S1 save overhead (`432,339` vs. `245,054` prompt tokens), Knowledge cut S2 prompt tokens by `34.0%` (`592,399` vs. `897,491`) and output tokens by `53.3%`, finishing `~2×` faster overall.
+- **Schema friction:** With `knowledge_max_summary_chars = 320`, only `2/22` `save` calls hit validation errors (`359` and `531` chars vs. max `320`, both in `s3_drift`), with `0` path/format errors.
+- **Scope caveat:** These synthetic repos validate the cross-session capture, transfer, and drift mechanism cleanly; real-repo lift remains to be validated on continual SWE suites (e.g., `SWE-Bench-CL`).
+
+---
+
 ## Experiment Tracking (`microharness experiments`)
 
 Benchmark runs automatically upsert run-level summaries (`~/.microharness/experiments.csv`) and per-task outcomes (`~/.microharness/experiments_tasks.csv`) via `benchmarks/experiments.py` and `benchmarks/cli.py`, recording:

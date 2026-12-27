@@ -1,0 +1,36 @@
+{
+  "name": "knowledge",
+  "version": "0.1.0",
+  "description": "Opt-in cross-session repository knowledge store with progressive index and staleness/archival lifecycle",
+  "author": "microharness",
+  "defaults": "defaults.json",
+  "provider": "plugin.py:create_knowledge_plugin",
+  "commands": "commands",
+  "activate_on_config_keys": ["enable_knowledge", "knowledge"],
+  "frontmatter_keys": {
+    "enable_knowledge": "bool",
+    "knowledge_include_global": "bool",
+    "knowledge_allow_writes_in_sandbox": "bool",
+    "knowledge_auto_archive_dead_paths": "bool"
+  },
+  "cli": [
+    {
+      "flags": ["--knowledge"],
+      "dest": "enable_knowledge",
+      "action": "store_true",
+      "default": null,
+      "config_key": "enable_knowledge",
+      "group": "plugin",
+      "help": "Enable cross-session repository knowledge (.microharness/knowledge/)"
+    },
+    {
+      "flags": ["--no-knowledge"],
+      "dest": "enable_knowledge",
+      "action": "store_false",
+      "default": null,
+      "config_key": "enable_knowledge",
+      "group": "plugin",
+      "help": "Disable cross-session repository knowledge plugin"
+    }
+  ]
+}
