@@ -456,6 +456,45 @@ class TestKnowledgeStoreLifecycle(unittest.TestCase):
         aged = self.store.read_note("auth-note", today=future_day)
         self.assertEqual(aged.status, "needs_recheck")
 
+        # Unreachable commit SHA in a git repo flags needs_recheck (and appears in render_index)
+        dead_note = KnowledgeNote(
+            slug="dead-commit-note",
+            title="Dead commit",
+            summary="Saved on another git history",
+            content="Check before trusting.",
+            scope="project",
+            path=self.ws / ".microharness" / "knowledge" / "dead-commit-note.md",
+            paths=("src/auth.py",),
+            updated_at=today.isoformat(),
+            last_verified_commit="deadbee",
+        )
+        dead_note.path.write_text(serialize_knowledge_note(dead_note), encoding="utf-8")
+        dead_status = assess_note_staleness(
+            dead_note,
+            workspace_dir=self.ws,
+            config=self.cfg,
+            today=today,
+        )
+        self.assertEqual(dead_status.status, "needs_recheck")
+        self.assertIn("not found in git history", dead_status.reason)
+        self.assertIn(
+            "dead-commit-note (needs-recheck):",
+            self.store.render_index([dead_status], writes_allowed=True),
+        )
+        dead_note.path.unlink()
+
+        # Negative case: in a non-git directory, missing commit SHA does NOT falsely trigger needs_recheck
+        non_git_ws = self.tmp / "non_git_repo"
+        (non_git_ws / "src").mkdir(parents=True)
+        (non_git_ws / "src" / "auth.py").write_text("TOKEN = 1\n", encoding="utf-8")
+        non_git_status = assess_note_staleness(
+            dead_note,
+            workspace_dir=non_git_ws,
+            config=self.cfg,
+            today=today,
+        )
+        self.assertEqual(non_git_status.status, "active")
+
         # Restore archived note back into active
         restored = self.store.restore_note("make-note", today=today)
         self.assertFalse(restored.archived)

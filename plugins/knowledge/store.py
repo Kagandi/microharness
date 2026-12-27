@@ -466,15 +466,22 @@ def get_git_head_short(workspace_dir: Path, timeout: float) -> str:
     return res.stdout.strip()
 
 
-def git_paths_changed_since(
+def check_git_paths_since(
     workspace_dir: Path,
     commit: str,
     paths: Sequence[str],
     timeout: float,
-) -> tuple[str, ...]:
-    """Returns anchored paths modified between ``commit`` and ``HEAD``, or ``()`` on error."""
+) -> tuple[str, tuple[str, ...]]:
+    """Checks anchored path drift since ``commit`` against ``HEAD``.
+
+    Returns ``(state, changed_paths)`` where ``state`` is one of:
+    - ``"changed"``: ``commit`` is reachable and one or more anchored paths changed.
+    - ``"unchanged"``: ``commit`` is reachable and none of the anchored paths changed.
+    - ``"commit_missing"``: ``HEAD`` resolves in a git repo, but ``commit`` is unreachable.
+    - ``"unavailable"``: not a git repo, empty inputs, or git execution error.
+    """
     if not commit or not paths:
-        return ()
+        return "unavailable", ()
     try:
         res = subprocess.run(
             ["git", "diff", "--name-only", f"{commit}..HEAD", "--", *paths],
@@ -486,10 +493,35 @@ def git_paths_changed_since(
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return ()
-    if res.returncode != 0:
-        return ()
-    return tuple(line.strip() for line in res.stdout.splitlines() if line.strip())
+        return "unavailable", ()
+    if res.returncode == 0:
+        changed = tuple(line.strip() for line in res.stdout.splitlines() if line.strip())
+        return ("changed", changed) if changed else ("unchanged", ())
+    try:
+        head_res = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=str(workspace_dir),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unavailable", ()
+    if head_res.returncode == 0:
+        return "commit_missing", ()
+    return "unavailable", ()
+
+
+def git_paths_changed_since(
+    workspace_dir: Path,
+    commit: str,
+    paths: Sequence[str],
+    timeout: float,
+) -> tuple[str, ...]:
+    """Returns anchored paths modified between ``commit`` and ``HEAD``, or ``()`` on error."""
+    state, changed = check_git_paths_since(workspace_dir, commit, paths, timeout)
+    return changed if state == "changed" else ()
 
 
 def _parse_iso_date(raw: str) -> dt.date | None:
@@ -544,19 +576,27 @@ def assess_note_staleness(
                 reason=f"missing anchored path(s): {', '.join(missing[:3])}",
             )
         if note.last_verified_commit:
-            changed = git_paths_changed_since(
+            git_state, changed = check_git_paths_since(
                 resolved_ws,
                 note.last_verified_commit,
                 existing,
                 config.git_timeout,
             )
-            if changed:
+            if git_state == "changed":
                 return KnowledgeStatus(
                     note=note,
                     status="needs_recheck",
                     reason=(
                         f"anchored file(s) changed since {note.last_verified_commit}: "
                         f"{', '.join(changed[:3])}"
+                    ),
+                )
+            if git_state == "commit_missing":
+                return KnowledgeStatus(
+                    note=note,
+                    status="needs_recheck",
+                    reason=(
+                        f"last_verified_commit {note.last_verified_commit} not found in git history"
                     ),
                 )
 
