@@ -1,0 +1,18 @@
+{
+  "enable_knowledge": false,
+  "knowledge_dir": ".microharness/knowledge",
+  "knowledge_archive_subdir": "_archive",
+  "knowledge_include_global": true,
+  "knowledge_allow_writes_in_sandbox": false,
+  "knowledge_max_topics": 12,
+  "knowledge_max_topic_chars": 3000,
+  "knowledge_max_summary_chars": 320,
+  "knowledge_max_index_topics": 15,
+  "knowledge_max_index_chars": 1500,
+  "knowledge_max_search_results": 8,
+  "knowledge_max_paths_per_topic": 16,
+  "knowledge_max_tags_per_topic": 10,
+  "knowledge_stale_after_days": 90,
+  "knowledge_auto_archive_dead_paths": true,
+  "knowledge_git_timeout": 5.0
+}

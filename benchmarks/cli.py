@@ -386,6 +386,101 @@ def _run_mcp_mode(context: CliContext) -> None:
     )
 
 
+def _run_knowledge_bench(context: CliContext) -> None:
+    """Runs the 3-session repository knowledge transfer and drift benchmark suite."""
+    from benchmarks.experiments import CsvExperimentTracker
+    from benchmarks.knowledge_bench import (
+        DEFAULT_KNOWLEDGE_DOCKER_IMAGE,
+        DEFAULT_KNOWLEDGE_DOCKER_NETWORK,
+        get_knowledge_scenarios,
+        run_knowledge_benchmark,
+    )
+    from core.environment import is_docker_available
+    from core.model import MockModel
+    from plugins.knowledge.config import KNOWLEDGE_TOOL_NAMES
+
+    assert context.args is not None
+    args = context.args
+    _, repeat = _resolve_benchmark_jobs_and_repeat(context)
+    use_docker = bool(context.use_docker) or not isinstance(context.model, MockModel)
+    if use_docker and not is_docker_available():
+        print(
+            "❌ `--benchmark knowledge` requires Docker for per-session workspace isolation "
+            "(prevents host `~/.microharness/` and sibling-run leakage). "
+            "Start Docker and retry."
+        )
+        return
+
+    docker_image = context.docker_image or DEFAULT_KNOWLEDGE_DOCKER_IMAGE
+    docker_network = (
+        normalize_optional_str(getattr(args, "docker_network", None))
+        or context.docker_network
+        or DEFAULT_KNOWLEDGE_DOCKER_NETWORK
+    )
+
+    scenarios = get_knowledge_scenarios(args.task, docker=use_docker)
+    if not scenarios:
+        print(f"❌ No knowledge scenarios found matching filter: '{args.task}'")
+        return
+
+    arm = "control" if context.plugin_args.get("enable_knowledge") is False else "knowledge"
+    if (
+        arm != "control"
+        and context.preset is not None
+        and context.preset.tools is not None
+        and not any(name in context.preset.tools for name in KNOWLEDGE_TOOL_NAMES)
+    ):
+        print(
+            f"❌ Preset '{context.preset.id}' has a tools allowlist that excludes knowledge tools "
+            f"({', '.join(KNOWLEDGE_TOOL_NAMES)}). Add them to the preset or run with --no-knowledge."
+        )
+        return
+
+    require_finish = task_requires_finish_tool(context)
+
+    def _factory(
+        evaluator: Evaluator, workspace_dir: Path, plugin_options: dict[str, Any]
+    ) -> Harness:
+        effective_ctx = replace(
+            context,
+            target_dir=workspace_dir,
+            use_docker=use_docker,
+            docker_image=docker_image,
+            docker_network=docker_network,
+            allow_network_tools=False,
+            plugin_args={**context.plugin_args, **plugin_options},
+        )
+        return effective_ctx.harness(evaluator, sandbox=False)
+
+    meta = _benchmark_metadata(context, docker=use_docker)
+    meta["knowledge_arm"] = arm
+    if use_docker:
+        meta["docker_image"] = docker_image
+        meta["docker_network"] = docker_network
+    if repeat > 1:
+        meta["repeat"] = repeat
+
+    run_knowledge_benchmark(
+        scenarios=scenarios,
+        harness_factory=_factory,
+        output_dir=context.runs_dir,
+        arm=arm,
+        repeat=repeat,
+        docker=use_docker,
+        docker_image=docker_image,
+        docker_network=docker_network,
+        max_steps=args.max_steps,
+        timeout_seconds=args.timeout,
+        require_finish_tool=require_finish,
+        bash_timeout=context.bash_timeout,
+        max_cost_usd=context.max_cost_usd,
+        allow_network_tools=False,
+        verbose=True,
+        config=meta,
+        tracker=CsvExperimentTracker(context.global_dir),
+    )
+
+
 def _run_deepswe_mini(
     context: CliContext,
     *,
@@ -537,6 +632,7 @@ BENCHMARK_RUNNERS: dict[str, Callable[[CliContext], None]] = {
     "mini-swe": _run_mini_swe,
     "compaction-stress": _run_compaction_stress,
     "mcp-mode": _run_mcp_mode,
+    "knowledge": _run_knowledge_bench,
     "all": _run_mini_swe,
     "deepswe-mini": _run_deepswe_mini,
     "terminal-bench-mini": _run_terminal_bench_mini,

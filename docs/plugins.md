@@ -310,7 +310,7 @@ Manage it like any other installed plugin with `uv run microharness plugin updat
 
 ## Bundled First-Party Plugins
 
-`microharness` ships three zero-dependency bundled plugins under [`plugins/`](https://github.com/Kagandi/microharness/tree/main/plugins):
+`microharness` ships four zero-dependency bundled plugins under [`plugins/`](https://github.com/Kagandi/microharness/tree/main/plugins):
 
 ### `plugins/mcp/` — Model Context Protocol
 
@@ -376,3 +376,46 @@ Opt-in `ToolProvider` implementing `SubagentWorkspaceProvider` (`core/protocols.
 - **Interactive `ask` mode:** `AgentLoop` and `SubagentTool._run_parallel()` continue to serialize `subagent` calls when interactive confirmation is required.
 - **OS resources are not isolated:** Git worktrees isolate the checkout and branch, not TCP ports, PID files, databases, or global lockfiles outside the worktree. Concurrent tests/servers should bind ephemeral ports (`0`) or pass per-worker env vars/temp paths.
 - **Build caches & lockfiles:** Gitignored directories (`node_modules/`, `.venv/`, `target/`, `dist/`) are not copied unless listed in `.worktreeinclude` (bounded by copy limits) and artifacts produced inside a worktree are excluded from `patch.diff` and removed on teardown.
+
+### `plugins/knowledge/` — Cross-Session Repository Knowledge *(Opt-in)*
+
+Opt-in `ToolProvider` storing durable, verified repository facts (build/test commands, environment flags, hidden module invariants) under `.microharness/knowledge/<slug>.md` (and optional global `~/.microharness/knowledge/<slug>.md`, shadowed by project scope)—keeping `AGENTS.md` untouched and `core/` completely free of knowledge logic.
+
+#### Retrieval & Tool
+
+Uses **2-tier progressive retrieval** (no embeddings, zero runtime dependencies, offline/air-gap safe): a deterministic, sorted 1-line-per-topic index injected once at session startup (never mutated mid-session to preserve KV-cache prefixes) with readable file paths for `read_file` (matching `skills/` token discipline), plus one compact `knowledge` tool (`action`: `"save"`, `"delete"`, `"search"`).
+
+| Action | Read-Only? | Purpose | Key Parameters |
+| :--- | :--- | :--- | :--- |
+| `search` | Yes | Lexical, anchored-path, and tag search (empty query lists topics) | `query`, `path`, `tag`, `include_archived`, `limit` |
+| `save` | No | Upsert a focused topic with frontmatter, commit stamp, and admission guards | `topic`, `title`, `summary`, `content` *(required)*, `paths`, `tags`, `scope` |
+| `delete` | No | Soft-archive to `_archive/<slug>.md` (default) or permanently delete | `topic`, `reason` *(required)*, `hard`, `scope` |
+
+Reading individual topics uses the built-in `read_file` tool directly (no extra `knowledge_read` schema). When active, the plugin also contributes the `/knowledge` slash command (`plugins/knowledge/commands/knowledge.md`) for inspecting, saving, pruning, and restoring topics.
+
+#### Admission Policy (What to Save vs. Skip)
+
+Save **only** these 5 non-greppable, high-signal categories:
+
+1. **User preferences** (style, tooling, explicit rules like "never mock X")
+2. **Short verified recipes** for bigger multi-step problems already solved
+3. **Resolved failures** (root cause → verified fix; never unverified/failing diffs)
+4. **Infra / build / env / test quirks** (non-obvious flags, env vars, CI/Docker/conda gotchas)
+5. **Confirmed business logic & unwritten domain terms** (owner/QA/test-confirmed conventions)
+
+**Do not save:** code walkthroughs or summaries of files that are cheap to `grep`/`read_file`, unverified guesses or unresolved diffs, transcripts, secrets, or routine save churn when no stored fact actually changed.
+
+#### Storage Format & 3-State Staleness/Archival Lifecycle
+
+Each topic is stored as Markdown with deterministic YAML frontmatter (`title`, `summary`, `tags`, `paths`, `updated_at`, `last_verified_commit`, plus `archived_at` and `archive_reason` inside `_archive/`). Reads never mutate files on disk.
+
+- **`active`:** Listed in the startup index.
+- **`needs_recheck`:** Computed in memory when `git diff --name-only <commit>..HEAD -- <paths>` shows anchored files changed, when `last_verified_commit` is missing/unreachable in a valid git repository, when *some* (not all) anchored paths are missing, or when `updated_at` exceeds `knowledge_stale_after_days`. Appears as `(needs-recheck)` in the startup index.
+- **`stale` → `archived`:** When *all* anchored paths of a project note are deleted, startup automatically moves the note into `.microharness/knowledge/_archive/<slug>.md` when `knowledge_auto_archive_dead_paths: true` and writes are allowed (otherwise flags `(stale)` without touching disk). Archived topics cost zero prompt tokens and remain discoverable via `knowledge(action="search", include_archived=true)`.
+
+#### Configuration, CLI Flags & Boundaries
+
+- **CLI flags:** `--knowledge` / `--no-knowledge`
+- **`agent.md` frontmatter / config:** `"enable_knowledge": true` (alias `"knowledge": true`; default `false` in `plugins/knowledge/defaults.json`; lazy-activated via `activate_on_config_keys`; also configurable under `plugins.knowledge`)
+- **Operational defaults (`plugins/knowledge/defaults.json`):** `knowledge_dir: ".microharness/knowledge"`, `knowledge_archive_subdir: "_archive"`, `knowledge_include_global: true`, `knowledge_allow_writes_in_sandbox: false`, `knowledge_max_topics: 12`, `knowledge_max_topic_chars: 3000`, `knowledge_max_summary_chars: 320`, `knowledge_max_index_topics: 15`, `knowledge_max_index_chars: 1500`, `knowledge_max_search_results: 8`, `knowledge_max_paths_per_topic: 16`, `knowledge_max_tags_per_topic: 10`, `knowledge_stale_after_days: 90`, `knowledge_auto_archive_dead_paths: true`, `knowledge_git_timeout: 5.0`
+- **Security & isolation:** Blocks secret-token patterns on save; rejects traversal, `.git`, `AGENTS.md`, and escaping symlinks on both read and write; enforces `read-only` and `ask` confirmation guards; blocks writes in `--sandbox`/`--docker` unless `knowledge_allow_writes_in_sandbox: true` (and always blocks `scope="global"` writes in sandbox/docker/isolated runs); opts out by default under `AgentPreset(isolated=True)` and never accesses host `~/.microharness/knowledge/` when isolated.

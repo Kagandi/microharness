@@ -2324,6 +2324,8 @@ def create_plugin(ctx):
         self.assertEqual(bundled_dir.name, "plugins")
         self.assertTrue((bundled_dir / "mcp" / "plugin.json").is_file())
         self.assertTrue((bundled_dir / "background_shell" / "plugin.json").is_file())
+        self.assertTrue((bundled_dir / "worktree" / "plugin.json").is_file())
+        self.assertTrue((bundled_dir / "knowledge" / "plugin.json").is_file())
 
         for symbol in plugins_pkg.__all__:
             self.assertTrue(hasattr(plugins_pkg, symbol), f"Missing facade export: {symbol}")
